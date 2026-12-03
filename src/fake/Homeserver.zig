@@ -646,9 +646,14 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 /// device parts, and `POST /_fake/share-room-keys?user=ID` sends the
 /// room keys of the encrypted benchmark world to each device of the user
 /// that has uploaded its keys, `GET /_fake/to-device-count?sender=ID`
-/// counts the to-device messages the user has sent, and
+/// counts the to-device messages the user has sent,
 /// `POST /_fake/replay?room=ID` sends the room's newest message again
-/// under a new event id, as a hostile server may.
+/// under a new event id, as a hostile server may,
+/// `POST /_fake/hold-to-device?user=ID` keeps the user's to-device
+/// messages from now on out of every sync until
+/// `POST /_fake/release-to-device`, and
+/// `POST /_fake/rotation?room=ID&msgs=N` gives each Megolm session of the
+/// room N messages.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/inject")) {
@@ -688,6 +693,31 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         const replay = try world.repeatEvent(room) orelse return respondError(request, .bad_request, "M_UNKNOWN", "The room's newest event is no message");
         var response: [128]u8 = undefined;
         return respond(request, std.mem.print(&response, "{{\"event_id\":\"{s}\"}}", .{replay.id}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/hold-to-device")) {
+        var user_buffer: [256]u8 = undefined;
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const world = hs.lock();
+        defer hs.unlock();
+        try world.holdToDevice(user_id);
+        return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/release-to-device")) {
+        const world = hs.lock();
+        defer hs.unlock();
+        const count = try world.releaseToDevice();
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"released\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/rotation")) {
+        var room_buffer: [256]u8 = undefined;
+        const room_id = target.param("room", &room_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the room");
+        const msgs = if (target.param("msgs", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch return respondError(request, .bad_request, "M_INVALID_PARAM", "msgs is a count") else return respondError(request, .bad_request, "M_MISSING_PARAM", "Give msgs");
+        const world = hs.lock();
+        defer hs.unlock();
+        const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+        try world.setRotation(room, "@alice:fake.local", msgs);
+        return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/share-room-keys")) {
         var user_buffer: [256]u8 = undefined;
