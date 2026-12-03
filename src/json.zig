@@ -192,12 +192,29 @@ pub const Reader = struct {
     }
 };
 
+/// Room for the nesting of a small document read while a bigger one is
+/// being read, such as an event's content during a sync. Each reader keeps
+/// its nesting apart, since two scanners that shared one stack would
+/// overwrite each other's. 64 bytes hold 512 levels, and a document nested
+/// deeper fails with `error.OutOfMemory`, which a caller takes as content
+/// it cannot read.
+pub const Nesting = struct {
+    buffer: [64]u8 = undefined,
+
+    /// A reader over `input` that keeps its nesting in `n`, which must not
+    /// move while the reader is in use. The stack borrows the buffer, and
+    /// `Allocator.failing` refuses to grow it past.
+    pub fn reader(n: *Nesting, input: []const u8, arena: Allocator) Reader {
+        return .init(.failing, input, .{ .bytes = &n.buffer, .bit_len = 0 }, arena);
+    }
+};
+
 /// Reads the string at `path` in the object `document`, such as
 /// `&.{ "m.relates_to", "event_id" }`, or null when the path leads to no
 /// string. For the few fields of an event's content that the client reads.
-pub fn findString(gpa: Allocator, document: []const u8, path: []const []const u8, stack: *std.BitStackUnmanaged, arena: Allocator) Error!?[]const u8 {
-    var r: Reader = .init(gpa, document, stack.*, arena);
-    defer stack.* = r.finish();
+pub fn findString(document: []const u8, path: []const []const u8, arena: Allocator) Error!?[]const u8 {
+    var nesting: Nesting = .{};
+    var r = nesting.reader(document, arena);
     return findIn(&r, path);
 }
 
@@ -257,13 +274,11 @@ test findString {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const scratch = arena.allocator();
-    var stack: std.BitStackUnmanaged = .empty;
-    defer stack.deinit(gpa);
     const content =
         \\{"body": "hi", "m.relates_to": {"rel_type": "m.annotation", "event_id": "$abc", "key": "+1"}}
     ;
-    try std.testing.expectEqualStrings("$abc", (try findString(gpa, content, &.{ "m.relates_to", "event_id" }, &stack, scratch)).?);
-    try std.testing.expectEqualStrings("hi", (try findString(gpa, content, &.{"body"}, &stack, scratch)).?);
-    try std.testing.expectEqual(null, try findString(gpa, content, &.{"missing"}, &stack, scratch));
-    try std.testing.expectEqual(null, try findString(gpa, "[1]", &.{"body"}, &stack, scratch));
+    try std.testing.expectEqualStrings("$abc", (try findString(content, &.{ "m.relates_to", "event_id" }, scratch)).?);
+    try std.testing.expectEqualStrings("hi", (try findString(content, &.{"body"}, scratch)).?);
+    try std.testing.expectEqual(null, try findString(content, &.{"missing"}, scratch));
+    try std.testing.expectEqual(null, try findString("[1]", &.{"body"}, scratch));
 }

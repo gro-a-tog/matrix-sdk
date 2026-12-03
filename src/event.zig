@@ -186,7 +186,7 @@ fn keptContentKeys(event_type: []const u8) []const []const u8 {
 /// algorithm keeps, its content cut to the keys it keeps, and
 /// `unsigned.redacted_because` naming the redaction. `m.room.create`
 /// keeps its whole content, as room version 11 says.
-pub fn writeRedacted(w: *std.Io.Writer, event: Event, redaction_id: []const u8, gpa: std.mem.Allocator, stack: *std.BitStackUnmanaged, arena: std.mem.Allocator) (std.Io.Writer.Error || json.Error)!void {
+pub fn writeRedacted(w: *std.Io.Writer, event: Event, redaction_id: []const u8, arena: std.mem.Allocator) (std.Io.Writer.Error || json.Error)!void {
     try w.writeAll("{\"event_id\":");
     try json.writeString(w, event.id);
     try w.writeAll(",\"type\":");
@@ -205,8 +205,8 @@ pub fn writeRedacted(w: *std.Io.Writer, event: Event, redaction_id: []const u8, 
         const kept = keptContentKeys(event.type);
         try w.writeByte('{');
         if (kept.len != 0) {
-            var r: json.Reader = .init(gpa, event.content, stack.*, arena);
-            defer stack.* = r.finish();
+            var nesting: json.Nesting = .{};
+            var r = nesting.reader(event.content, arena);
             var first = true;
             if (try r.peek() == .object_begin) {
                 try r.beginObject();
@@ -232,8 +232,8 @@ pub fn writeRedacted(w: *std.Io.Writer, event: Event, redaction_id: []const u8, 
 
 /// The event a redaction removes: `content.redacts` from room version 11,
 /// or the top-level `redacts` before it.
-pub fn redactsId(event: Event, gpa: std.mem.Allocator, stack: *std.BitStackUnmanaged, arena: std.mem.Allocator) json.Error!?[]const u8 {
-    if (try json.findString(gpa, event.content, &.{"redacts"}, stack, arena)) |id| return id;
+pub fn redactsId(event: Event, arena: std.mem.Allocator) json.Error!?[]const u8 {
+    if (try json.findString(event.content, &.{"redacts"}, arena)) |id| return id;
     return event.redacts;
 }
 
@@ -267,7 +267,7 @@ test Event {
 
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try writeRedacted(&out.writer, event, "$r", gpa, &stack, arena.allocator());
+    try writeRedacted(&out.writer, event, "$r", arena.allocator());
     try std.testing.expectEqualStrings(
         \\{"event_id":"$e1","type":"m.room.message","sender":"@alice:example.org","origin_server_ts":1700000000000,"content":{},"unsigned":{"redacted_because":{"event_id":"$r"}}}
     , out.written());
@@ -290,7 +290,7 @@ test writeRedacted {
     };
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    try writeRedacted(&out.writer, member, "$r", gpa, &stack, arena.allocator());
+    try writeRedacted(&out.writer, member, "$r", arena.allocator());
     try std.testing.expectEqualStrings(
         \\{"event_id":"$m","type":"m.room.member","sender":"@bob:x","origin_server_ts":5,"state_key":"@bob:x","content":{"membership":"join"},"unsigned":{"redacted_because":{"event_id":"$r"}}}
     , out.written());

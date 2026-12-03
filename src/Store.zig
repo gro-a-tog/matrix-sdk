@@ -111,16 +111,15 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .put_value = "INSERT INTO value (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
     .delete_value = "DELETE FROM value WHERE key = ?1",
     .put_room =
-    \\INSERT INTO room (room_id, membership, name, topic, avatar_url, canonical_alias, encryption, heroes,
+    \\INSERT INTO room (id, room_id, membership, name, topic, avatar_url, canonical_alias, encryption, heroes,
     \\  joined, invited, notifications, highlights, latest_ts, latest_event, chunk, next_index)
-    \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
-    \\ON CONFLICT (room_id) DO UPDATE SET membership = excluded.membership, name = excluded.name,
+    \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+    \\ON CONFLICT (id) DO UPDATE SET membership = excluded.membership, name = excluded.name,
     \\  topic = excluded.topic, avatar_url = excluded.avatar_url, canonical_alias = excluded.canonical_alias,
     \\  encryption = excluded.encryption, heroes = excluded.heroes, joined = excluded.joined,
     \\  invited = excluded.invited, notifications = excluded.notifications, highlights = excluded.highlights,
     \\  latest_ts = excluded.latest_ts, latest_event = coalesce(excluded.latest_event, room.latest_event),
     \\  chunk = excluded.chunk, next_index = excluded.next_index
-    \\RETURNING id
     ,
     .load_rooms =
     \\SELECT id, room_id, membership, name, topic, avatar_url, canonical_alias, encryption, heroes,
@@ -255,19 +254,17 @@ pub const RoomRow = struct {
     next_index: i64,
 };
 
-/// Writes a room's row and returns its id. `latest_event` replaces the
-/// stored one when it is not null.
-pub fn putRoom(store: *Store, row: RoomRow, latest_event: ?[]const u8) Error!i64 {
-    const s = (try store.first(.put_room, .{
-        row.room_id,         row.membership, row.name,       row.topic,
-        row.avatar_url,      row.canonical_alias, row.encryption, row.heroes,
-        row.joined,          row.invited,    row.notifications, row.highlights,
-        row.latest_ts,       latest_event,   row.chunk,      row.next_index,
-    })) orelse return error.ConstraintFailed;
-    defer s.reset();
-    const id = try s.getColumn(i64, 0);
-    while (try s.step(&store.diagnostics)) {}
-    return id;
+/// Writes the row of the room `id`. The client numbers its rooms, so that
+/// a new room needs no read back. `latest_event` replaces the stored one
+/// when it is not null.
+pub fn putRoom(store: *Store, id: i64, row: RoomRow, latest_event: ?[]const u8) Error!void {
+    return store.run(.put_room, .{
+        id,                 row.room_id,    row.membership, row.name,
+        row.topic,          row.avatar_url, row.canonical_alias, row.encryption,
+        row.heroes,         row.joined,     row.invited,    row.notifications,
+        row.highlights,     row.latest_ts,  latest_event,   row.chunk,
+        row.next_index,
+    });
 }
 
 /// Calls `visitor.room(id, row)` for each stored room. The row's slices
@@ -451,7 +448,8 @@ test Store {
     try std.testing.expectEqualStrings("s1", token);
 
     try store.begin();
-    const room = try store.putRoom(.{
+    const room: i64 = 1;
+    try store.putRoom(room, .{
         .room_id = "!r:x",   .membership = 0, .name = "Garden", .topic = null, .avatar_url = null,
         .canonical_alias = null, .encryption = null, .heroes = "[]", .joined = 2, .invited = 0,
         .notifications = 1,  .highlights = 0, .latest_ts = 5,    .chunk = 0,   .next_index = 0,

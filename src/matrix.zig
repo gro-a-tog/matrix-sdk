@@ -18,6 +18,9 @@ pub const room = struct {
     pub const Timeline = @import("room/Timeline.zig");
 };
 pub const Store = @import("Store.zig");
+pub const sync = @import("sync.zig");
+pub const Changes = sync.Changes;
+pub const Client = @import("Client.zig");
 
 test {
     _ = json;
@@ -25,4 +28,6 @@ test {
     _ = Room;
     _ = room.Timeline;
     _ = Store;
+    _ = sync;
+    _ = Client;
 }
