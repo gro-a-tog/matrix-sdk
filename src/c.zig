@@ -207,6 +207,7 @@ comptime {
     std.debug.assert(@as(u16, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
     std.debug.assert(@as(u16, @bitCast(What{ .account_data = true })) == 1 << 10);
     std.debug.assert(@as(u16, @bitCast(What{ .decrypted = true })) == 1 << 11);
+    std.debug.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
@@ -302,6 +303,8 @@ fn loadRoom(h: *Handle, room: *Room) callconv(.c) Status {
 
 pub const SendState = enum(c_int) { remote = 0, sending = 1, sent = 2, failed = 3 };
 pub const Encryption = enum(c_int) { none = 0, decrypted = 1, missing_session = 2, failed = 3 };
+pub const Failure = enum(c_int) { none = 0, unsupported_algorithm = 1, bad_event = 2, mismatched = 3, bad_message = 4, replayed = 5 };
+pub const Withheld = enum(c_int) { none = 0, blacklisted = 1, unverified = 2, unauthorised = 3, unavailable = 4, no_olm = 5, other = 6 };
 pub const Relation = enum(c_int) { none = 0, annotation = 1, replace = 2, thread = 3, reply = 4, other = 5 };
 
 pub const TimelineItem = extern struct {
@@ -321,6 +324,12 @@ pub const TimelineItem = extern struct {
     is_redacted: bool,
     is_encrypted: bool,
     encryption: Encryption,
+    // Fields after this line came after the struct was first published,
+    // and stay at its end so that those before keep their offsets.
+    failure: Failure,
+    withheld: Withheld,
+    sender_device: String,
+    has_sender_device: bool,
 };
 
 fn timelineLen(room: *const Room) callconv(.c) usize {
@@ -365,6 +374,25 @@ fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callcon
             .missing_session => .missing_session,
             .failed => .failed,
         },
+        .failure = switch (e.failure) {
+            .none => .none,
+            .unsupported_algorithm => .unsupported_algorithm,
+            .bad_event => .bad_event,
+            .mismatched => .mismatched,
+            .bad_message => .bad_message,
+            .replayed => .replayed,
+        },
+        .withheld = switch (e.withheld) {
+            .none => .none,
+            .blacklisted => .blacklisted,
+            .unverified => .unverified,
+            .unauthorised => .unauthorised,
+            .unavailable => .unavailable,
+            .no_olm => .no_olm,
+            .other => .other,
+        },
+        .sender_device = .ofOptional(e.sender_device),
+        .has_sender_device = e.sender_device != null,
     };
     return .ok;
 }

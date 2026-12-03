@@ -35,6 +35,11 @@ devices: std.ArrayList(*Device) = .empty,
 /// To-device messages, in the order of the stream. A sync carries those
 /// after its `since`, as Synapse forgets those a later sync acknowledged.
 to_device: std.ArrayList(ToDevice) = .empty,
+/// The user whose to-device messages wait in `held_to_device`, kept from
+/// every sync until `releaseToDevice`, as a server slow to pass on a room
+/// key would.
+held_user: ?[]const u8 = null,
+held_to_device: std.ArrayList(ToDevice) = .empty,
 /// Each upload of a device's keys, which `device_lists.changed` reports.
 key_changes: std.ArrayList(KeyChange) = .empty,
 /// The `/sendToDevice` transactions done, as the token and the id joined.
@@ -149,6 +154,7 @@ pub fn deinit(world: *World) void {
     }
     world.devices.deinit(gpa);
     world.to_device.deinit(gpa);
+    world.held_to_device.deinit(gpa);
     world.key_changes.deinit(gpa);
     world.to_device_transactions.deinit(gpa);
     world.arena.deinit();
@@ -330,6 +336,20 @@ pub fn redact(world: *World, room: *Room, target: []const u8, sender: []const u8
     return &room.events.items[room.events.items.len - 1];
 }
 
+/// Adds the newest event of `room` again under a new id and timestamp,
+/// with its type, sender and content, as a hostile server may send an old
+/// message again. Returns null when the room has no event, or its newest
+/// is a state event or a redaction.
+pub fn repeatEvent(world: *World, room: *Room) Allocator.Error!?*const Event {
+    const newest = room.events.last() orelse return null;
+    if (newest.state_key != null or std.mem.eql(u8, newest.type, "m.room.redaction")) return null;
+    // A key outside a string has bare quotes, so the first ,"content": is
+    // the event's own, and the last ,"origin_server_ts": ends the content.
+    _, const rest = std.mem.cut(u8, newest.head, ",\"content\":").?;
+    const content, _ = std.mem.cutLast(u8, rest, ",\"origin_server_ts\":").?;
+    return try world.addEvent(room, .{ .type = newest.type, .sender = newest.sender, .content = content });
+}
+
 pub fn addReceipt(world: *World, room: *Room, user_id: []const u8, event_id: []const u8) Allocator.Error!void {
     world.stream += 1;
     try room.receipts.append(world.gpa, .{
@@ -452,15 +472,48 @@ pub fn sendToDevice(world: *World, sender: []const u8, event_type: []const u8, u
     const user = try world.dupe(user_id);
     const from = try world.dupe(sender);
     if (!std.mem.eql(u8, device_id, "*")) {
-        world.stream += 1;
-        try world.to_device.append(world.gpa, .{ .pos = world.stream, .sender = from, .user_id = user, .device_id = try world.dupe(device_id), .json = json });
-        return;
+        return world.queueToDevice(.{ .pos = 0, .sender = from, .user_id = user, .device_id = try world.dupe(device_id), .json = json });
     }
     for (world.devices.items) |d| {
         if (!std.mem.eql(u8, d.user_id, user_id)) continue;
-        world.stream += 1;
-        try world.to_device.append(world.gpa, .{ .pos = world.stream, .sender = from, .user_id = user, .device_id = d.device_id, .json = json });
+        try world.queueToDevice(.{ .pos = 0, .sender = from, .user_id = user, .device_id = d.device_id, .json = json });
     }
+}
+
+/// Puts `message` in the stream, or in `held_to_device` when its user's
+/// messages are held.
+fn queueToDevice(world: *World, message: ToDevice) Allocator.Error!void {
+    if (world.held_user) |held| if (std.mem.eql(u8, held, message.user_id)) {
+        return world.held_to_device.append(world.gpa, message);
+    };
+    world.stream += 1;
+    var sent = message;
+    sent.pos = world.stream;
+    try world.to_device.append(world.gpa, sent);
+}
+
+/// Keeps the to-device messages sent to `user_id` from now on out of every
+/// sync, until `releaseToDevice`.
+pub fn holdToDevice(world: *World, user_id: []const u8) Allocator.Error!void {
+    world.held_user = try world.dupe(user_id);
+}
+
+/// Puts the held to-device messages in the stream after everything sent
+/// so far, holds no more, and returns how many there were.
+pub fn releaseToDevice(world: *World) Allocator.Error!usize {
+    world.held_user = null;
+    const count = world.held_to_device.items.len;
+    for (world.held_to_device.items) |m| try world.queueToDevice(m);
+    world.held_to_device.clearRetainingCapacity();
+    return count;
+}
+
+/// Sets the Megolm settings of `room` to give each session `msgs`
+/// messages, with a new `m.room.encryption` from `sender`.
+pub fn setRotation(world: *World, room: *Room, sender: []const u8, msgs: u32) Allocator.Error!void {
+    var buffer: [128]u8 = undefined;
+    const content = std.mem.print(&buffer, "{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_ms\":604800000,\"rotation_period_msgs\":{d}}}", .{msgs}) catch unreachable;
+    _ = try world.addEvent(room, .{ .type = "m.room.encryption", .sender = sender, .state_key = "", .content = content });
 }
 
 /// How many to-device messages `sender` has sent.
@@ -1096,6 +1149,40 @@ test initSmall {
     const garden = join_rooms.get("!garden:fake.local").?.object;
     try std.testing.expectEqual(@as(usize, 20), garden.get("timeline").?.object.get("events").?.array.items.len);
     try std.testing.expect(garden.get("timeline").?.object.get("limited").?.bool);
+}
+
+test repeatEvent {
+    var world = try initSmall(std.testing.allocator);
+    defer world.deinit();
+    const room = world.findRoom("!garden:fake.local").?;
+    const first = try world.addEvent(room, .{ .type = "m.room.message", .sender = "@alice:fake.local", .content = "{\"body\":\"hello\",\"origin_server_ts\":1}" });
+    const first_id = first.id;
+    const first_head = first.head;
+    const again = (try world.repeatEvent(room)).?;
+    try std.testing.expect(!std.mem.eql(u8, first_id, again.id));
+    try std.testing.expectEqualStrings("@alice:fake.local", again.sender);
+    try std.testing.expect(std.mem.find(u8, again.head, ",\"content\":{\"body\":\"hello\",\"origin_server_ts\":1},") != null);
+    try std.testing.expect(!std.mem.eql(u8, first_head, again.head));
+    _ = try world.addEvent(room, .{ .type = "m.room.topic", .sender = "@alice:fake.local", .state_key = "", .content = "{\"topic\":\"t\"}" });
+    try std.testing.expectEqual(null, try world.repeatEvent(room));
+}
+
+test holdToDevice {
+    var world = try initSmall(std.testing.allocator);
+    defer world.deinit();
+    try world.sendToDevice("@alice:fake.local", "m.dummy", "@bob:fake.local", "BOB", "{}");
+    try world.holdToDevice("@bob:fake.local");
+    try world.sendToDevice("@alice:fake.local", "m.room_key", "@bob:fake.local", "BOB", "{}");
+    try world.sendToDevice("@bob:fake.local", "m.dummy", "@alice:fake.local", "ALICE", "{}");
+    try std.testing.expectEqual(@as(usize, 2), world.to_device.items.len);
+    const before = world.stream;
+    try std.testing.expectEqual(@as(usize, 1), try world.releaseToDevice());
+    const released = world.to_device.items[2];
+    try std.testing.expectEqualStrings("@bob:fake.local", released.user_id);
+    try std.testing.expect(std.mem.find(u8, released.json, "m.room_key") != null);
+    try std.testing.expect(released.pos > before);
+    try world.sendToDevice("@alice:fake.local", "m.dummy", "@bob:fake.local", "BOB", "{}");
+    try std.testing.expectEqual(@as(usize, 4), world.to_device.items.len);
 }
 
 test initBench {

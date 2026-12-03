@@ -131,7 +131,10 @@ enum {
     MATRIX_CHANGE_ACCOUNT_DATA = 1u << 10,
     /* Events the timeline held encrypted decrypted, as their room key
      * came. */
-    MATRIX_CHANGE_DECRYPTED = 1u << 11
+    MATRIX_CHANGE_DECRYPTED = 1u << 11,
+    /* Events that wait for their room key learnt that its sender withheld
+     * it: their item's withheld says why. */
+    MATRIX_CHANGE_WITHHELD = 1u << 12
 };
 
 typedef struct matrix_change {
@@ -210,6 +213,44 @@ typedef enum matrix_encryption {
     MATRIX_ENCRYPTION_FAILED = 3
 } matrix_encryption;
 
+/* Why an event of MATRIX_ENCRYPTION_FAILED will not decrypt. */
+typedef enum matrix_failure {
+    MATRIX_FAILURE_NONE = 0,
+    /* Its algorithm is not m.megolm.v1.aes-sha2. */
+    MATRIX_FAILURE_UNSUPPORTED_ALGORITHM = 1,
+    /* Its content lacks a field. */
+    MATRIX_FAILURE_BAD_EVENT = 2,
+    /* Its room key belongs to another room or sender, or came from a
+     * device that claimed another device's keys. */
+    MATRIX_FAILURE_MISMATCHED = 3,
+    /* The message failed its signature or MAC. */
+    MATRIX_FAILURE_BAD_MESSAGE = 4,
+    /* Another event decrypted the same message of its room key before:
+     * the server sent an old message again. */
+    MATRIX_FAILURE_REPLAYED = 5
+} matrix_failure;
+
+/* Why the sender withheld the room key that an event of
+ * MATRIX_ENCRYPTION_MISSING_SESSION waits for, as the code of an
+ * m.room_key.withheld notice says. */
+typedef enum matrix_withheld {
+    /* No notice came. */
+    MATRIX_WITHHELD_NONE = 0,
+    /* m.blacklisted: the sender refuses this device. */
+    MATRIX_WITHHELD_BLACKLISTED = 1,
+    /* m.unverified: the sender shares only with verified devices. */
+    MATRIX_WITHHELD_UNVERIFIED = 2,
+    /* m.unauthorised: this device may not have the key. */
+    MATRIX_WITHHELD_UNAUTHORISED = 3,
+    /* m.unavailable: the sender does not have the key. */
+    MATRIX_WITHHELD_UNAVAILABLE = 4,
+    /* m.no_olm: the sender could not start an Olm session with this
+     * device, as when the server held no one-time key for it. */
+    MATRIX_WITHHELD_NO_OLM = 5,
+    /* A code the specification does not name. */
+    MATRIX_WITHHELD_OTHER = 6
+} matrix_withheld;
+
 typedef enum matrix_relation {
     MATRIX_RELATION_NONE = 0,
     /* A reaction. */
@@ -246,6 +287,17 @@ typedef struct matrix_timeline_item {
      * to. */
     bool is_encrypted;
     matrix_encryption encryption;
+    /* The fields below came after the struct was first published, and
+     * stay at its end so that those above keep their offsets. */
+    /* Why a failed event failed. */
+    matrix_failure failure;
+    /* Why the sender withheld the room key a waiting event waits for. */
+    matrix_withheld withheld;
+    /* The device a decrypted event came from. has_sender_device is false
+     * when the client knows no device of the sender that holds the room
+     * key's keys, or the event did not decrypt. */
+    matrix_string sender_device;
+    bool has_sender_device;
 } matrix_timeline_item;
 
 /* The items of a room's timeline, oldest first. */

@@ -31,12 +31,19 @@ pub const Event = struct {
     transaction_id: ?[]const u8 = null,
     /// Whether `unsigned.redacted_because` is present.
     is_redacted: bool = false,
+    /// What the content of an `m.room.encrypted` event names, and nothing
+    /// for any other event.
+    encrypted: Encrypted = .{},
 
-    /// Reads the event whose object starts at the reader's position.
+    /// Reads the event whose object starts at the reader's position. The
+    /// content of an encrypted event is read as the reader passes over it,
+    /// when its type came first, as servers write it, and read once more
+    /// at the end when it came after.
     pub fn read(r: *json.Reader) json.Error!Event {
         _ = try r.peek();
         const start = r.scanner.cursor;
         var event: Event = .{ .raw = undefined };
+        var has_read_encrypted = false;
         try r.beginObject();
         while (try r.nextKey()) |key| {
             switch (fieldOf(key)) {
@@ -45,13 +52,28 @@ pub const Event = struct {
                 .sender => event.sender = try r.string(),
                 .state_key => event.state_key = try r.optionalString(),
                 .origin_server_ts => event.origin_server_ts = try r.int(i64),
-                .content => event.content = try r.raw(),
+                .content => if (event.isEncrypted()) {
+                    _ = try r.peek(); // Moves the cursor to the first byte of the content.
+                    const content_start = r.scanner.cursor;
+                    event.encrypted = try Encrypted.read(r);
+                    event.content = r.document()[content_start..r.scanner.cursor];
+                    has_read_encrypted = true;
+                } else {
+                    event.content = try r.raw();
+                },
                 .redacts => event.redacts = try r.optionalString(),
                 .unsigned => try readUnsigned(r, &event),
                 .other => try r.skip(),
             }
         }
         event.raw = r.document()[start..r.scanner.cursor];
+        if (!has_read_encrypted and event.isEncrypted()) {
+            // The reader is inside a bigger document, so this one keeps
+            // its own nesting. Content nested too deep names nothing.
+            var nesting: json.Nesting = .{};
+            var content = nesting.reader(event.content, r.arena);
+            event.encrypted = Encrypted.read(&content) catch .{};
+        }
         return event;
     }
 
@@ -76,6 +98,102 @@ pub const Event = struct {
 
     pub fn isEncrypted(event: Event) bool {
         return std.mem.eql(u8, event.type, "m.room.encrypted");
+    }
+};
+
+/// The algorithm of the Megolm sessions that encrypt room events.
+pub const megolm_algorithm = "m.megolm.v1.aes-sha2";
+
+/// What the content of an `m.room.encrypted` event names: enough to find
+/// the session that decrypts it and to decrypt it, which the reader notes
+/// in passing so that decrypting reads the content no second time. The
+/// slices point where the event's do.
+pub const Encrypted = struct {
+    /// Whether `algorithm` is `m.megolm.v1.aes-sha2`.
+    is_megolm: bool = false,
+    /// Whether the content has `m.relates_to`, which a relation keeps in
+    /// the clear.
+    has_relation: bool = false,
+    /// The id of the Megolm session in base64.
+    session_id: []const u8 = "",
+    /// The Megolm message in base64.
+    ciphertext: []const u8 = "",
+    /// The identity key of the sending device as the sender gives it,
+    /// which the specification deprecates and a notice that withholds
+    /// every key of a device names.
+    sender_key: []const u8 = "",
+
+    /// Reads the content that starts at the reader's position. Content
+    /// that is no object names nothing.
+    pub fn read(r: *json.Reader) json.Error!Encrypted {
+        var encrypted: Encrypted = .{};
+        if (try r.peek() != .object_begin) {
+            try r.skip();
+            return encrypted;
+        }
+        try r.beginObject();
+        while (try r.nextKey()) |key| {
+            switch (key.len) {
+                9 => if (std.mem.eql(u8, key, "algorithm")) {
+                    encrypted.is_megolm = std.mem.eql(u8, (try r.optionalString()) orelse "", megolm_algorithm);
+                    continue;
+                },
+                10 => if (std.mem.eql(u8, key, "session_id")) {
+                    encrypted.session_id = (try r.optionalString()) orelse "";
+                    continue;
+                } else if (std.mem.eql(u8, key, "ciphertext")) {
+                    // An Olm message's ciphertext is an object, which
+                    // names no Megolm message.
+                    encrypted.ciphertext = (try r.optionalString()) orelse "";
+                    continue;
+                } else if (std.mem.eql(u8, key, "sender_key")) {
+                    encrypted.sender_key = (try r.optionalString()) orelse "";
+                    continue;
+                },
+                12 => if (std.mem.eql(u8, key, "m.relates_to")) {
+                    encrypted.has_relation = true;
+                },
+                else => {},
+            }
+            try r.skip();
+        }
+        return encrypted;
+    }
+};
+
+/// Why a device sent no room key, as the `code` of an
+/// `m.room_key.withheld` notice says.
+pub const Withheld = enum(u8) {
+    /// No notice came.
+    none,
+    /// `m.blacklisted`: the sender refuses the device.
+    blacklisted,
+    /// `m.unverified`: the sender shares only with verified devices.
+    unverified,
+    /// `m.unauthorised`: the device may not have the key.
+    unauthorised,
+    /// `m.unavailable`: the sender does not have the key.
+    unavailable,
+    /// `m.no_olm`: the sender could not start an Olm session with the
+    /// device, as when the server held no one-time key for it.
+    no_olm,
+    /// A code the specification does not name.
+    other,
+
+    /// The reason that the notice's `code`, `text`, names.
+    pub fn parse(text: []const u8) Withheld {
+        inline for (.{ "blacklisted", "unverified", "unauthorised", "unavailable", "no_olm" }) |name| {
+            if (std.mem.eql(u8, text, "m." ++ name)) return @field(Withheld, name);
+        }
+        return .other;
+    }
+
+    /// The code as a notice writes it, or "" for `none` and `other`.
+    pub fn code(w: Withheld) []const u8 {
+        return switch (w) {
+            .none, .other => "",
+            inline else => |tag| "m." ++ @tagName(tag),
+        };
     }
 };
 
@@ -294,4 +412,35 @@ test writeRedacted {
     try std.testing.expectEqualStrings(
         \\{"event_id":"$m","type":"m.room.member","sender":"@bob:x","origin_server_ts":5,"state_key":"@bob:x","content":{"membership":"join"},"unsigned":{"redacted_because":{"event_id":"$r"}}}
     , out.written());
+}
+
+test Encrypted {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var stack: std.BitStackUnmanaged = .empty;
+    defer stack.deinit(gpa);
+    const content =
+        \\{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"AwgA","device_id":"D","sender_key":"Sk","session_id":"Id","m.relates_to":{"rel_type":"m.annotation"}}
+    ;
+    // The type before the content, as servers write events, and after it.
+    const docs = [_][]const u8{
+        "{\"type\":\"m.room.encrypted\",\"event_id\":\"$e\",\"content\":" ++ content ++ "}",
+        "{\"content\":" ++ content ++ ",\"event_id\":\"$e\",\"type\":\"m.room.encrypted\"}",
+    };
+    for (docs) |doc| {
+        var r: json.Reader = .init(gpa, doc, stack, arena.allocator());
+        const e = try Event.read(&r);
+        stack = r.finish();
+        try std.testing.expectEqualStrings(content, e.content);
+        try std.testing.expect(e.encrypted.is_megolm and e.encrypted.has_relation);
+        try std.testing.expectEqualStrings("Id", e.encrypted.session_id);
+        try std.testing.expectEqualStrings("AwgA", e.encrypted.ciphertext);
+        try std.testing.expectEqualStrings("Sk", e.encrypted.sender_key);
+    }
+    // Any other event names nothing.
+    var r: json.Reader = .init(gpa, "{\"type\":\"m.room.message\",\"content\":" ++ content ++ "}", stack, arena.allocator());
+    const plain = try Event.read(&r);
+    stack = r.finish();
+    try std.testing.expectEqualStrings("", plain.encrypted.session_id);
 }

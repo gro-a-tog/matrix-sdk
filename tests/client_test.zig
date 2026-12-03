@@ -801,3 +801,277 @@ test "a steady sync with encryption allocates nothing" {
     try expectEqual(allocations, counting.allocations);
     try expectEqual(bytes, counting.allocated_bytes);
 }
+
+// What end-to-end encryption must refuse, and how it recovers.
+
+/// The content of the event whose JSON without its closing brace is `head`,
+/// as the fake renders events.
+fn eventContent(head: []const u8) []const u8 {
+    const start = std.mem.find(u8, head, "\"content\":").? + "\"content\":".len;
+    const end = std.mem.find(u8, head, ",\"origin_server_ts\":").?;
+    return head[start..end];
+}
+
+/// The path of a store named `name` in `tmp`, in `buffer`.
+fn storePath(tmp: *const std.testing.TmpDir, name: []const u8, buffer: []u8) ![:0]const u8 {
+    return std.mem.printSentinel(buffer, ".zig-cache/tmp/{s}/{s}.db", .{ tmp.sub_path, name }, 0);
+}
+
+/// Counts the to-device messages that `sender` has sent through the server.
+fn countToDevice(s: *Server, sender: []const u8) usize {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    return world.countToDevice(sender);
+}
+
+/// Closes `c`, forgets its Olm sessions in its store at `path`, as a store
+/// restored from a backup would, and opens it again. `is_open` says
+/// whether `c` needs closing, when this fails half way.
+fn loseOlmSessions(c: *matrix.Client, is_open: *bool, path: [:0]const u8, pickle_key: []const u8) !void {
+    c.deinit();
+    is_open.* = false;
+    {
+        var store = try matrix.Store.open(path, .{});
+        defer store.close();
+        try store.db.exec("DELETE FROM olm_session", null);
+    }
+    c.* = try matrix.Client.init(gpa, io, .{ .store_path = path, .pickle_key = pickle_key });
+    is_open.* = true;
+}
+
+test "a Megolm message the server sends again under a new event id is refused, and the first still shows" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bob_buffer: [256]u8 = undefined;
+    const bob_path = try storePath(&tmp, "bob", &bob_buffer);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", bob_path);
+    var is_open = true;
+    defer if (is_open) b.deinit();
+
+    _ = try a.sendText(a.getRoom(vault_id).?, "pay bob ten", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("pay bob ten", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+
+    // The server repeats the ciphertext as a new event, with a new id and
+    // timestamp, as a hostile server could.
+    var content: []const u8 = undefined;
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const room = world.findRoom(vault_id).?;
+        content = try arena.allocator().dupe(u8, eventContent(room.events.items[room.events.items.len - 1].head));
+        _ = try world.addEvent(room, .{ .type = "m.room.encrypted", .sender = alice, .content = content });
+    }
+    _ = try b.sync(.{});
+    const vault = b.getRoom(vault_id).?;
+    const replay = vault.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Encryption.failed, replay.encryption);
+    try expectEqual(matrix.room.Timeline.Failure.replayed, replay.failure);
+    const first = vault.timeline.get(vault.timeline.len() - 2);
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, first.encryption);
+    try expectEqualStrings("pay bob ten", (try matrix.json.findString(first.content, &.{"body"}, arena.allocator())).?);
+
+    // What the session decrypted is in the store, so a restart refuses
+    // the next copy too.
+    b.deinit();
+    is_open = false;
+    b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
+    is_open = true;
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        _ = try world.addEvent(world.findRoom(vault_id).?, .{ .type = "m.room.encrypted", .sender = alice, .content = content });
+    }
+    _ = try b.sync(.{});
+    const again = b.getRoom(vault_id).?.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Failure.replayed, again.failure);
+}
+
+test "a room key whose claimed signing key is not its device's is refused" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    // A device of bob's that the test drives, and its session in the vault.
+    var bots: fake.Bots = .init(gpa);
+    defer bots.deinit();
+    var writing = writing: {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const device = try bots.addDevice(world, io, bob, "BOBBOT", 4);
+        break :writing try bots.startWriting(io, vault_id, device);
+    };
+    defer writing.deinit(gpa);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    // Alice learns bob's devices when she shares her own room key.
+    _ = try a.sendText(a.getRoom(vault_id).?, "hello bob", .{});
+    const alice_ed25519 = a.identityKeys().?.ed25519;
+
+    var content: std.Io.Writer.Allocating = .init(gpa);
+    defer content.deinit();
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try writing.say(world, world.findRoom(vault_id).?, &content, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"from the bot\"}");
+        // The key claims alice's signing key for the bot's device.
+        try bots.sendRoomKey(world, io, &writing, alice, a.device_id.?, alice_ed25519);
+    }
+    _ = try a.sync(.{});
+    const vault = a.getRoom(vault_id).?;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault.timeline.last().?.encryption);
+
+    // The same key with the device's own signing key is taken, and the
+    // event names the device it came from.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try bots.sendRoomKey(world, io, &writing, alice, a.device_id.?, &writing.device.ed25519);
+    }
+    _ = try a.sync(.{});
+    try expectEqualStrings("from the bot", try lastDecryptedBody(vault, arena.allocator()));
+    try expectEqualStrings("BOBBOT", vault.timeline.last().?.sender_device.?);
+}
+
+test "a wedged Olm session mends through m.dummy, at most once an hour" {
+    const s = try Server.start();
+    defer s.stop();
+    // Each message has a session of its own, whose key goes over Olm.
+    try setRotation(s, 1);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bob_buffer: [256]u8 = undefined;
+    const bob_path = try storePath(&tmp, "bob", &bob_buffer);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", bob_path);
+    var is_open = true;
+    defer if (is_open) b.deinit();
+
+    _ = try a.sendText(a.getRoom(vault_id).?, "one", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("one", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+    try expectEqual(@as(usize, 0), countToDevice(s, bob));
+
+    // Bob's device loses its session with alice's, and the next key comes
+    // over it.
+    try loseOlmSessions(&b, &is_open, bob_path, "bob");
+    _ = try a.sendText(a.getRoom(vault_id).?, "two", .{});
+    _ = try b.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, b.getRoom(vault_id).?.timeline.last().?.encryption);
+    // Bob's device started a new session and sent m.dummy over it.
+    try expectEqual(@as(usize, 1), countToDevice(s, bob));
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const m = world.to_device.items[world.to_device.items.len - 1];
+        try expectEqualStrings(bob, m.sender);
+        try expectEqualStrings(alice, m.user_id);
+        try expect(std.mem.find(u8, m.json, "\"type\":\"m.room.encrypted\"") != null);
+    }
+
+    // Alice's device takes the new session, and the next key comes over it.
+    _ = try a.sync(.{});
+    _ = try a.sendText(a.getRoom(vault_id).?, "three", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("three", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+
+    // Wedged again within the hour, bob's device sends no second m.dummy.
+    try loseOlmSessions(&b, &is_open, bob_path, "bob");
+    _ = try a.sendText(a.getRoom(vault_id).?, "four", .{});
+    _ = try b.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, b.getRoom(vault_id).?.timeline.last().?.encryption);
+    try expectEqual(@as(usize, 1), countToDevice(s, bob));
+}
+
+test "a device with no one-time key left is told m.no_olm, and its event says why" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const device = world.findDevice(bob, b.device_id.?).?;
+        device.one_time_keys.clearRetainingCapacity();
+        device.fallback_key = null;
+    }
+
+    _ = try a.sendText(a.getRoom(vault_id).?, "no key for bob", .{});
+    _ = try b.sync(.{});
+    const entry = b.getRoom(vault_id).?.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, entry.encryption);
+    try expectEqual(matrix.room.Timeline.Withheld.no_olm, entry.withheld);
+
+    // Alice's device tells bob's once, not with every message.
+    _ = try a.sendText(a.getRoom(vault_id).?, "still no key", .{});
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    var notices: usize = 0;
+    for (world.to_device.items) |m| {
+        if (std.mem.eql(u8, m.sender, alice) and std.mem.find(u8, m.json, "m.room_key.withheld") != null) {
+            try expectEqualStrings(bob, m.user_id);
+            try expect(std.mem.find(u8, m.json, "\"code\":\"m.no_olm\"") != null);
+            notices += 1;
+        }
+    }
+    try expectEqual(@as(usize, 1), notices);
+}
+
+test "after a sync whose transaction failed, the client decrypts again" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var bob_buffer: [256]u8 = undefined;
+    const bob_path = try storePath(&tmp, "bob", &bob_buffer);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", bob_path);
+    var is_open = true;
+    defer if (is_open) b.deinit();
+
+    _ = try a.sendText(a.getRoom(vault_id).?, "first", .{});
+    // The response breaks after bob's device has taken the Olm message and
+    // the room key in it, and the sync's transaction rolls back.
+    {
+        _ = s.hs.lock();
+        defer s.hs.unlock();
+        s.hs.corrupt_next_sync = true;
+    }
+    if (b.sync(.{})) |_| return error.TestUnexpectedResult else |_| {}
+    // The same messages come again, and decrypt from the state the store
+    // has, as memory now has it too.
+    _ = try b.sync(.{});
+    try expectEqualStrings("first", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+
+    // After a restart, the session from the store decrypts the next message.
+    b.deinit();
+    is_open = false;
+    b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
+    is_open = true;
+    _ = try a.sendText(a.getRoom(vault_id).?, "second", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("second", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+}

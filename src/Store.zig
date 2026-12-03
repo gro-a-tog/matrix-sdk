@@ -8,13 +8,23 @@
 //! it reaches an event an older chunk holds, the two chunks become one.
 //!
 //! With end-to-end encryption on, the store also keeps the device's Olm
-//! account, its Olm sessions, the Megolm sessions of rooms, the devices of
-//! the users it shares keys with, and beside each encrypted event what it
-//! decrypted to, or the session it waits for. Each session is a libolm
+//! account, its Olm sessions, the Megolm sessions of rooms with the
+//! fingerprints of the events each decrypted, the devices of the users it
+//! shares keys with, what each encrypted event decrypted to and from which
+//! device, and the sessions that events wait for. Each session is a libolm
 //! pickle, encrypted with the key the caller gives.
 //!
-//! Every statement is prepared once, when the store opens, and each sync
-//! writes in one transaction. Modelled on zig-sqlite3's `Database` and
+//! The event table has the same columns with encryption as without, since
+//! each column costs every event, and most events come in the clear. What
+//! an event decrypted to is a row of its own in `event_clear`. An event
+//! that waits for a session costs no row and no index entry: the store
+//! keeps one row for each room and session that events wait for, with the
+//! first and the last row of those events, and looks between them only
+//! when that session comes.
+//!
+//! Each statement is prepared the first time it runs and kept until the
+//! store closes, so that opening costs only the statements that run, and
+//! each sync writes in one transaction. Modelled on zig-sqlite3's `Database` and
 //! `Statement`, which it wraps, and on `std.enums.EnumArray` for the table
 //! of statements.
 
@@ -26,7 +36,10 @@ const sqlite = @import("sqlite");
 db: sqlite.Database,
 /// What SQLite said about the latest failure.
 diagnostics: sqlite.Diagnostics,
-statements: std.enums.EnumArray(Query, sqlite.Statement),
+/// The statements prepared so far, by name.
+statements: std.enums.EnumArray(Query, ?sqlite.Statement) = .initFill(null),
+/// Where `getWithheld` copies the code it read.
+code_buffer: [64]u8 = undefined,
 
 pub const Error = sqlite.Error || sqlite.Statement.ColumnError;
 
@@ -66,8 +79,7 @@ const schema =
     \\CREATE TABLE IF NOT EXISTS event (
     \\  id INTEGER PRIMARY KEY,
     \\  room INTEGER NOT NULL, chunk INTEGER NOT NULL, idx INTEGER NOT NULL,
-    \\  event_id TEXT NOT NULL, json TEXT NOT NULL,
-    \\  decrypted TEXT, missing_session TEXT
+    \\  event_id TEXT NOT NULL, json TEXT NOT NULL
     \\);
     \\CREATE UNIQUE INDEX IF NOT EXISTS event_by_id ON event (room, event_id);
     \\CREATE INDEX IF NOT EXISTS event_by_position ON event (chunk, idx);
@@ -99,25 +111,51 @@ const schema =
     \\  PRIMARY KEY (user_id, device_id)
     \\) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS tracked_user (user_id TEXT PRIMARY KEY, is_outdated INTEGER NOT NULL) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS event_clear (
+    \\  event INTEGER PRIMARY KEY, decrypted TEXT NOT NULL, sender_device TEXT
+    \\);
+    \\CREATE TABLE IF NOT EXISTS waiting_session (
+    \\  room INTEGER NOT NULL, session_id TEXT NOT NULL,
+    \\  first_event INTEGER NOT NULL, last_event INTEGER NOT NULL,
+    \\  PRIMARY KEY (room, session_id)
+    \\) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS megolm_seen (
+    \\  session_id TEXT NOT NULL, batch INTEGER NOT NULL, entries BLOB NOT NULL,
+    \\  PRIMARY KEY (session_id, batch)
+    \\) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS withheld (
+    \\  session_id TEXT NOT NULL, sender_key TEXT NOT NULL, room_id TEXT NOT NULL, sender_user TEXT NOT NULL, code TEXT NOT NULL,
+    \\  PRIMARY KEY (session_id, sender_key)
+    \\) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS told_no_olm (curve25519 TEXT PRIMARY KEY) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS olm_unwedged (sender_key TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
 ;
 
 /// The version of the schema in `PRAGMA user_version`, and the steps that
 /// bring an older store to it, one for each version. A store of version 0
 /// that has an event table was written before encryption; a new one gets
-/// every table from `schema` and needs no step.
-const schema_version = 1;
+/// every table from `schema` and needs no step. The steps run after
+/// `schema`, so the tables it adds are there for them.
+const schema_version = 2;
 const migrations = [schema_version][:0]const u8{
     // 0 to 1: what an encrypted event decrypted to, or the session it
     // waits for.
     \\ALTER TABLE event ADD COLUMN decrypted TEXT;
     \\ALTER TABLE event ADD COLUMN missing_session TEXT;
     ,
+    // 1 to 2: what an event decrypted to moves to a table of its own, and
+    // one row for each session that events wait for takes the place of a
+    // column and an index entry for each event.
+    \\DROP INDEX IF EXISTS event_by_missing_session;
+    \\INSERT INTO event_clear (event, decrypted)
+    \\  SELECT id, decrypted FROM event WHERE decrypted IS NOT NULL;
+    \\INSERT INTO waiting_session (room, session_id, first_event, last_event)
+    \\  SELECT room, missing_session, min(id), max(id) FROM event
+    \\  WHERE missing_session IS NOT NULL GROUP BY room, missing_session;
+    \\ALTER TABLE event DROP COLUMN decrypted;
+    \\ALTER TABLE event DROP COLUMN missing_session;
+    ,
 };
-
-/// Indexes on the columns that a migration may have added.
-const indexes =
-    \\CREATE INDEX IF NOT EXISTS event_by_missing_session ON event (room, missing_session) WHERE missing_session IS NOT NULL;
-;
 
 /// The statements the store runs, by name.
 pub const Query = enum {
@@ -139,8 +177,10 @@ pub const Query = enum {
     chunk_bounds,
     move_chunk,
     put_event,
+    put_clear,
     find_event,
     set_event_json,
+    delete_clear,
     load_events,
     put_receipt,
     load_receipts,
@@ -149,6 +189,18 @@ pub const Query = enum {
     get_state,
     set_event_decrypted,
     load_missing,
+    put_waiting,
+    get_waiting,
+    delete_waiting,
+    load_seen,
+    put_seen,
+    delete_seen,
+    put_withheld,
+    get_withheld,
+    has_told_no_olm,
+    put_told_no_olm,
+    get_unwedged,
+    put_unwedged,
     put_olm_session,
     load_olm_sessions,
     put_inbound_group_session,
@@ -200,13 +252,15 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .delete_chunk = "DELETE FROM chunk WHERE id = ?1",
     .chunk_bounds = "SELECT min(idx), max(idx) FROM event WHERE chunk = ?1",
     .move_chunk = "UPDATE event SET chunk = ?2, idx = idx + ?3 WHERE chunk = ?1",
-    .put_event =
-    \\INSERT INTO event (room, chunk, idx, event_id, json, decrypted, missing_session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-    \\ON CONFLICT DO NOTHING
-    ,
+    .put_event = "INSERT INTO event (room, chunk, idx, event_id, json) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT DO NOTHING",
+    .put_clear = "INSERT INTO event_clear (event, decrypted, sender_device) VALUES (?1, ?2, ?3)",
     .find_event = "SELECT chunk, idx, json FROM event WHERE room = ?1 AND event_id = ?2",
-    .set_event_json = "UPDATE event SET json = ?3, decrypted = NULL, missing_session = NULL WHERE room = ?1 AND event_id = ?2",
-    .load_events = "SELECT idx, json, decrypted FROM event WHERE chunk = ?1 AND idx < ?2 ORDER BY idx DESC LIMIT ?3",
+    .set_event_json = "UPDATE event SET json = ?3 WHERE room = ?1 AND event_id = ?2",
+    .delete_clear = "DELETE FROM event_clear WHERE event IN (SELECT id FROM event WHERE room = ?1 AND event_id = ?2)",
+    .load_events =
+    \\SELECT e.idx, e.json, c.decrypted, c.sender_device FROM event e LEFT JOIN event_clear c ON c.event = e.id
+    \\WHERE e.chunk = ?1 AND e.idx < ?2 ORDER BY e.idx DESC LIMIT ?3
+    ,
     .put_receipt =
     \\INSERT INTO receipt (room, user, type, event_id, ts) VALUES (?1, ?2, ?3, ?4, ?5)
     \\ON CONFLICT (room, user, type) DO UPDATE SET event_id = excluded.event_id, ts = excluded.ts
@@ -218,8 +272,47 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     ,
     .load_account_data = "SELECT type, json FROM account_data WHERE room = ?1",
     .get_state = "SELECT json FROM state WHERE room = ?1 AND type = ?2 AND state_key = ?3",
-    .set_event_decrypted = "UPDATE event SET decrypted = ?3, missing_session = NULL WHERE room = ?1 AND event_id = ?2",
-    .load_missing = "SELECT event_id, json FROM event WHERE room = ?1 AND missing_session = ?2",
+    .set_event_decrypted =
+    \\INSERT INTO event_clear (event, decrypted, sender_device)
+    \\  SELECT id, ?3, ?4 FROM event WHERE room = ?1 AND event_id = ?2
+    \\ON CONFLICT (event) DO UPDATE SET decrypted = excluded.decrypted, sender_device = excluded.sender_device
+    ,
+    // The rows between the first and the last waiting event, in the order
+    // of the table, which `+` keeps SQLite from taking the room's index
+    // for, and of those the room's that decrypted to nothing yet.
+    .load_missing =
+    \\SELECT e.event_id, e.json FROM event e
+    \\WHERE e.id BETWEEN ?2 AND ?3 AND +e.room = ?1
+    \\  AND NOT EXISTS (SELECT 1 FROM event_clear c WHERE c.event = e.id)
+    ,
+    .put_waiting =
+    \\INSERT INTO waiting_session (room, session_id, first_event, last_event) VALUES (?1, ?2, ?3, ?4)
+    \\ON CONFLICT (room, session_id) DO UPDATE SET first_event = min(first_event, excluded.first_event),
+    \\  last_event = max(last_event, excluded.last_event)
+    ,
+    .get_waiting = "SELECT first_event, last_event FROM waiting_session WHERE room = ?1 AND session_id = ?2",
+    .delete_waiting = "DELETE FROM waiting_session WHERE room = ?1 AND session_id = ?2",
+    .load_seen = "SELECT batch, entries FROM megolm_seen WHERE session_id = ?1",
+    .put_seen =
+    \\INSERT INTO megolm_seen (session_id, batch, entries) VALUES (?1, ?2, ?3)
+    \\ON CONFLICT (session_id, batch) DO UPDATE SET entries = excluded.entries
+    ,
+    .delete_seen = "DELETE FROM megolm_seen WHERE session_id = ?1",
+    .put_withheld =
+    \\INSERT INTO withheld (session_id, sender_key, room_id, sender_user, code) VALUES (?1, ?2, ?3, ?4, ?5)
+    \\ON CONFLICT (session_id, sender_key) DO UPDATE SET room_id = excluded.room_id,
+    \\  sender_user = excluded.sender_user, code = excluded.code
+    ,
+    // A notice for the session comes before one for every session of its
+    // device, whose session id is empty.
+    .get_withheld =
+    \\SELECT code FROM withheld WHERE session_id = ?1 OR (session_id = '' AND sender_key = ?2)
+    \\ORDER BY session_id DESC LIMIT 1
+    ,
+    .has_told_no_olm = "SELECT 1 FROM told_no_olm WHERE curve25519 = ?1",
+    .put_told_no_olm = "INSERT INTO told_no_olm (curve25519) VALUES (?1) ON CONFLICT DO NOTHING",
+    .get_unwedged = "SELECT at FROM olm_unwedged WHERE sender_key = ?1",
+    .put_unwedged = "INSERT INTO olm_unwedged (sender_key, at) VALUES (?1, ?2) ON CONFLICT (sender_key) DO UPDATE SET at = excluded.at",
     .put_olm_session =
     \\INSERT INTO olm_session (sender_key, session_id, pickle, last_used) VALUES (?1, ?2, ?3, ?4)
     \\ON CONFLICT (sender_key, session_id) DO UPDATE SET pickle = excluded.pickle, last_used = excluded.last_used
@@ -263,7 +356,7 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
 /// Opens the store in the file at `path`, or a new one, or a store in
 /// memory for ":memory:".
 pub fn open(path: [:0]const u8, options: Options) Error!Store {
-    var store: Store = .{ .db = undefined, .diagnostics = .{}, .statements = undefined };
+    var store: Store = .{ .db = undefined, .diagnostics = .{} };
     errdefer store.diagnostics.deinit();
     store.db = try .open(path, .{}, &store.diagnostics);
     errdefer store.db.close();
@@ -273,13 +366,16 @@ pub fn open(path: [:0]const u8, options: Options) Error!Store {
         .normal => "PRAGMA synchronous = NORMAL",
     }, &store.diagnostics);
     try store.migrate();
-    var prepared: usize = 0;
-    errdefer for (store.statements.values[0..prepared]) |s| s.finalize();
-    for (&store.statements.values, sql.values) |*statement, text| {
-        statement.* = try store.db.prepare(text, .{ .persistent = true }, &store.diagnostics);
-        prepared += 1;
-    }
     return store;
+}
+
+/// The prepared statement of `query`, which it prepares the first time.
+fn statement(store: *Store, query: Query) Error!sqlite.Statement {
+    const slot = store.statements.getPtr(query);
+    if (slot.*) |s| return s;
+    const s = try store.db.prepare(sql.get(query), .{ .persistent = true }, &store.diagnostics);
+    slot.* = s;
+    return s;
 }
 
 /// Brings the schema to `schema_version`: creates what is missing, and
@@ -298,17 +394,16 @@ fn migrate(store: *Store) Error!void {
         _ = try s.step(&store.diagnostics);
         break :blk s.getColumnInt(0) == 0;
     };
+    try store.db.exec(schema, &store.diagnostics);
     if (!is_new) {
         for (migrations[@intCast(version)..]) |step| try store.db.exec(step, &store.diagnostics);
     }
-    try store.db.exec(schema, &store.diagnostics);
-    try store.db.exec(indexes, &store.diagnostics);
     try store.db.setUserVersion(schema_version, &store.diagnostics);
     try store.db.exec("COMMIT", &store.diagnostics);
 }
 
 pub fn close(store: *Store) void {
-    for (store.statements.values) |s| s.finalize();
+    for (store.statements.values) |prepared| if (prepared) |s| s.finalize();
     store.db.close();
     store.diagnostics.deinit();
     store.* = undefined;
@@ -317,7 +412,7 @@ pub fn close(store: *Store) void {
 /// Runs `query` with `values` to its end. For statements that return no
 /// rows.
 fn run(store: *Store, query: Query, values: anytype) Error!void {
-    const s = store.statements.get(query);
+    const s = try store.statement(query);
     defer s.reset();
     try s.bindAll(values);
     while (try s.step(&store.diagnostics)) {}
@@ -326,7 +421,7 @@ fn run(store: *Store, query: Query, values: anytype) Error!void {
 /// Binds `values` to `query` and returns it at its first row, or null when
 /// it has none. The caller resets the statement once it has read the row.
 fn first(store: *Store, query: Query, values: anytype) Error!?sqlite.Statement {
-    const s = store.statements.get(query);
+    const s = try store.statement(query);
     errdefer s.reset();
     try s.bindAll(values);
     if (try s.step(&store.diagnostics)) return s;
@@ -402,7 +497,7 @@ pub fn putRoom(store: *Store, id: i64, row: RoomRow, latest_event: ?[]const u8) 
 /// Calls `visitor.room(id, row)` for each stored room. The row's slices
 /// are valid during the call only.
 pub fn loadRooms(store: *Store, visitor: anytype) !void {
-    const s = store.statements.get(.load_rooms);
+    const s = try store.statement(.load_rooms);
     defer s.reset();
     while (try s.step(&store.diagnostics)) {
         const id = try s.getColumn(i64, 0);
@@ -441,7 +536,7 @@ pub fn addState(store: *Store, room: i64, event_type: []const u8, state_key: []c
 /// Calls `visitor.member(user_id, json)` for each stored member event of
 /// `room`.
 pub fn loadMembers(store: *Store, room: i64, visitor: anytype) !void {
-    const s = store.statements.get(.load_members);
+    const s = try store.statement(.load_members);
     defer s.reset();
     try s.bindAll(.{room});
     while (try s.step(&store.diagnostics)) {
@@ -495,32 +590,60 @@ fn chunkBounds(store: *Store, chunk: i64) Error!?Bounds {
     return .{ .min = min, .max = (try s.getColumn(?i64, 1)).? };
 }
 
-/// What an encrypted event came to: the JSON it decrypted to, or the id of
-/// the Megolm session it waits for.
+/// What an encrypted event decrypted to, and the id of the device it came
+/// from, when known.
 pub const Decryption = struct {
     decrypted: ?[]const u8 = null,
-    missing_session: ?[]const u8 = null,
+    sender_device: ?[]const u8 = null,
 };
 
-/// Writes an event at `index` of `chunk`. Returns false when the store
-/// already has an event with its id in the room, and writes nothing then.
-pub fn putEvent(store: *Store, room: i64, chunk: i64, index: i64, event_id: []const u8, json: []const u8, decryption: Decryption) Error!bool {
-    try store.run(.put_event, .{ room, chunk, index, event_id, json, decryption.decrypted, decryption.missing_session });
-    return store.db.getChanges() == 1;
+/// Writes an event at `index` of `chunk`, and what it decrypted to.
+/// Returns the event's row, which `putWaiting` takes, or null when the
+/// store already has an event with its id in the room, and writes nothing
+/// then.
+pub fn putEvent(store: *Store, room: i64, chunk: i64, index: i64, event_id: []const u8, json: []const u8, decryption: Decryption) Error!?i64 {
+    try store.run(.put_event, .{ room, chunk, index, event_id, json });
+    if (store.db.getChanges() != 1) return null;
+    const row = store.db.getLastInsertRowId();
+    if (decryption.decrypted) |decrypted| try store.run(.put_clear, .{ row, decrypted, decryption.sender_device });
+    return row;
 }
 
-/// Records what the encrypted event `event_id` decrypted to, once the
-/// session it waited for came.
-pub fn setEventDecrypted(store: *Store, room: i64, event_id: []const u8, decrypted: []const u8) Error!void {
-    return store.run(.set_event_decrypted, .{ room, event_id, decrypted });
+/// Records what the encrypted event `event_id` decrypted to, and the
+/// device it came from when known, once the session it waited for came.
+pub fn setEventDecrypted(store: *Store, room: i64, event_id: []const u8, decrypted: []const u8, sender_device: ?[]const u8) Error!void {
+    return store.run(.set_event_decrypted, .{ room, event_id, decrypted, sender_device });
 }
 
-/// Calls `visitor.event(event_id, json)` for each event of `room` that
-/// waits for the Megolm session `session_id`.
-pub fn loadMissing(store: *Store, room: i64, session_id: []const u8, visitor: anytype) !void {
-    const s = store.statements.get(.load_missing);
+/// The rows of the first and the last event of a room that wait for a
+/// Megolm session, as `putEvent` returned them.
+pub const Waiting = struct { first_event: i64, last_event: i64 };
+
+/// Records that events of `room` between the rows `waiting` names wait for
+/// the Megolm session `session_id`, beside those recorded before.
+pub fn putWaiting(store: *Store, room: i64, session_id: []const u8, waiting: Waiting) Error!void {
+    return store.run(.put_waiting, .{ room, session_id, waiting.first_event, waiting.last_event });
+}
+
+/// Where the events of `room` that wait for the Megolm session
+/// `session_id` are, or null when none waits.
+pub fn getWaiting(store: *Store, room: i64, session_id: []const u8) Error!?Waiting {
+    const s = (try store.first(.get_waiting, .{ room, session_id })) orelse return null;
     defer s.reset();
-    try s.bindAll(.{ room, session_id });
+    return .{ .first_event = try s.getColumn(i64, 0), .last_event = try s.getColumn(i64, 1) };
+}
+
+pub fn deleteWaiting(store: *Store, room: i64, session_id: []const u8) Error!void {
+    return store.run(.delete_waiting, .{ room, session_id });
+}
+
+/// Calls `visitor.event(event_id, json)` for each event of `room` between
+/// the rows `waiting` names that decrypted to nothing yet, whichever
+/// session it waits for.
+pub fn loadMissing(store: *Store, room: i64, waiting: Waiting, visitor: anytype) !void {
+    const s = try store.statement(.load_missing);
+    defer s.reset();
+    try s.bindAll(.{ room, waiting.first_event, waiting.last_event });
     while (try s.step(&store.diagnostics)) {
         try visitor.event(try s.getColumn([]const u8, 0), try s.getColumn([]const u8, 1));
     }
@@ -541,19 +664,23 @@ pub fn findEvent(store: *Store, room: i64, event_id: []const u8, gpa: std.mem.Al
     return .{ .chunk = try s.getColumn(i64, 0), .index = try s.getColumn(i64, 1) };
 }
 
+/// Replaces the JSON of the event `event_id` of `room`, as a redaction
+/// does, and forgets what it decrypted to.
 pub fn setEventJson(store: *Store, room: i64, event_id: []const u8, json: []const u8) Error!void {
+    try store.run(.delete_clear, .{ room, event_id });
     return store.run(.set_event_json, .{ room, event_id, json });
 }
 
-/// Calls `visitor.event(index, json, decrypted)` for at most `limit`
-/// events of `chunk` before `before`, newest first. `decrypted` is what an
-/// encrypted event decrypted to, or null.
+/// Calls `visitor.event(index, json, decrypted, sender_device)` for at
+/// most `limit` events of `chunk` before `before`, newest first.
+/// `decrypted` is what an encrypted event decrypted to, or null, and
+/// `sender_device` the device it came from, or null when unknown.
 pub fn loadEvents(store: *Store, chunk: i64, before: i64, limit: usize, visitor: anytype) !void {
-    const s = store.statements.get(.load_events);
+    const s = try store.statement(.load_events);
     defer s.reset();
     try s.bindAll(.{ chunk, before, @as(i64, @intCast(limit)) });
     while (try s.step(&store.diagnostics)) {
-        try visitor.event(try s.getColumn(i64, 0), try s.getColumn([]const u8, 1), try s.getColumn(?[]const u8, 2));
+        try visitor.event(try s.getColumn(i64, 0), try s.getColumn([]const u8, 1), try s.getColumn(?[]const u8, 2), try s.getColumn(?[]const u8, 3));
     }
 }
 
@@ -564,7 +691,7 @@ pub fn putReceipt(store: *Store, room: i64, user_id: []const u8, receipt_type: [
 /// Calls `visitor.receipt(user_id, type, event_id, ts)` for each stored
 /// receipt of `room`.
 pub fn loadReceipts(store: *Store, room: i64, visitor: anytype) !void {
-    const s = store.statements.get(.load_receipts);
+    const s = try store.statement(.load_receipts);
     defer s.reset();
     try s.bindAll(.{room});
     while (try s.step(&store.diagnostics)) {
@@ -586,7 +713,7 @@ pub fn putAccountData(store: *Store, room: i64, event_type: []const u8, json: []
 /// Calls `visitor.accountData(type, json)` for each stored account data
 /// event of `room`, or the global ones for room 0.
 pub fn loadAccountData(store: *Store, room: i64, visitor: anytype) !void {
-    const s = store.statements.get(.load_account_data);
+    const s = try store.statement(.load_account_data);
     defer s.reset();
     try s.bindAll(.{room});
     while (try s.step(&store.diagnostics)) {
@@ -615,7 +742,7 @@ pub fn putOlmSession(store: *Store, sender_key: []const u8, session_id: []const 
 /// Calls `visitor.session(session_id, pickle, last_used)` for each Olm
 /// session with the device whose identity key is `sender_key`.
 pub fn loadOlmSessions(store: *Store, sender_key: []const u8, visitor: anytype) !void {
-    const s = store.statements.get(.load_olm_sessions);
+    const s = try store.statement(.load_olm_sessions);
     defer s.reset();
     try s.bindAll(.{sender_key});
     while (try s.step(&store.diagnostics)) {
@@ -687,7 +814,7 @@ pub fn putOutboundShare(store: *Store, room_id: []const u8, user_id: []const u8,
 /// Calls `visitor.share(user_id, device_id, curve25519)` for each device
 /// the room's Megolm session went to.
 pub fn loadOutboundShares(store: *Store, room_id: []const u8, visitor: anytype) !void {
-    const s = store.statements.get(.load_outbound_shares);
+    const s = try store.statement(.load_outbound_shares);
     defer s.reset();
     try s.bindAll(.{room_id});
     while (try s.step(&store.diagnostics)) {
@@ -706,7 +833,7 @@ pub fn deleteDevices(store: *Store, user_id: []const u8) Error!void {
 /// Calls `visitor.device(device_id, curve25519, ed25519)` for each device
 /// of `user_id`.
 pub fn loadDevices(store: *Store, user_id: []const u8, visitor: anytype) !void {
-    const s = store.statements.get(.load_devices);
+    const s = try store.statement(.load_devices);
     defer s.reset();
     try s.bindAll(.{user_id});
     while (try s.step(&store.diagnostics)) {
@@ -726,6 +853,70 @@ pub fn getTrackedUser(store: *Store, user_id: []const u8) Error!?bool {
     const s = (try store.first(.get_tracked_user, .{user_id})) orelse return null;
     defer s.reset();
     return try s.getColumn(bool, 0);
+}
+
+/// Calls `visitor.batch(number, entries)` for each batch of fingerprints
+/// of the Megolm session `session_id`.
+pub fn loadSeen(store: *Store, session_id: []const u8, visitor: anytype) !void {
+    const s = try store.statement(.load_seen);
+    defer s.reset();
+    try s.bindAll(.{session_id});
+    while (try s.step(&store.diagnostics)) {
+        try visitor.batch(try s.getColumn(i64, 0), (try s.getColumn(sqlite.Blob, 1)).bytes);
+    }
+}
+
+/// Writes a batch of fingerprints of the Megolm session `session_id`.
+pub fn putSeen(store: *Store, session_id: []const u8, batch: u32, entries: []const u8) Error!void {
+    return store.run(.put_seen, .{ session_id, @as(i64, batch), sqlite.Blob{ .bytes = entries } });
+}
+
+/// Forgets every batch of fingerprints of the Megolm session `session_id`,
+/// before they are written again as one.
+pub fn deleteSeen(store: *Store, session_id: []const u8) Error!void {
+    return store.run(.delete_seen, .{session_id});
+}
+
+/// Records an `m.room_key.withheld` notice: for the session `session_id`,
+/// or for every session of the device `sender_key` when it is empty.
+pub fn putWithheld(store: *Store, session_id: []const u8, sender_key: []const u8, room_id: []const u8, sender_user: []const u8, code: []const u8) Error!void {
+    return store.run(.put_withheld, .{ session_id, sender_key, room_id, sender_user, code });
+}
+
+/// The code of the notice that withheld the session `session_id`, or every
+/// session of the device `sender_key`, or null. Valid until the next call.
+pub fn getWithheld(store: *Store, session_id: []const u8, sender_key: []const u8) Error!?[]const u8 {
+    const s = (try store.first(.get_withheld, .{ session_id, sender_key })) orelse return null;
+    defer s.reset();
+    // The statement keeps the text until the reset, so it is copied out.
+    const code = try s.getColumn([]const u8, 0);
+    const n = @min(code.len, store.code_buffer.len);
+    @memcpy(store.code_buffer[0..n], code[0..n]);
+    return store.code_buffer[0..n];
+}
+
+/// Whether the device with the identity key `curve25519` was told that it
+/// gets no keys for want of an Olm session.
+pub fn hasToldNoOlm(store: *Store, curve25519: []const u8) Error!bool {
+    const s = (try store.first(.has_told_no_olm, .{curve25519})) orelse return false;
+    s.reset();
+    return true;
+}
+
+pub fn putToldNoOlm(store: *Store, curve25519: []const u8) Error!void {
+    return store.run(.put_told_no_olm, .{curve25519});
+}
+
+/// When the device last mended its Olm session with the device whose
+/// identity key is `sender_key`, in milliseconds, or null.
+pub fn getUnwedged(store: *Store, sender_key: []const u8) Error!?i64 {
+    const s = (try store.first(.get_unwedged, .{sender_key})) orelse return null;
+    defer s.reset();
+    return try s.getColumn(i64, 0);
+}
+
+pub fn putUnwedged(store: *Store, sender_key: []const u8, at: i64) Error!void {
+    return store.run(.put_unwedged, .{ sender_key, at });
 }
 
 /// Forgets the Olm sessions and the Megolm sessions for sending, which
@@ -752,11 +943,17 @@ test Store {
         .notifications = 1,  .highlights = 0, .latest_ts = 5,    .chunk = 0,   .next_index = 0,
     }, null);
     const older = try store.newChunk(room, "p1");
-    try std.testing.expect(try store.putEvent(room, older, 0, "$a", "{\"event_id\":\"$a\"}", .{}));
-    try std.testing.expect(try store.putEvent(room, older, 1, "$b", "{\"event_id\":\"$b\"}", .{}));
-    try std.testing.expect(!try store.putEvent(room, older, 2, "$b", "{}", .{}));
+    try std.testing.expect(try store.putEvent(room, older, 0, "$a", "{\"event_id\":\"$a\"}", .{}) != null);
+    const b = (try store.putEvent(room, older, 1, "$b", "{\"event_id\":\"$b\"}", .{ .decrypted = "{\"type\":\"m.room.message\"}", .sender_device = "D" })).?;
+    try std.testing.expectEqual(null, try store.putEvent(room, older, 2, "$b", "{}", .{}));
     const newer = try store.newChunk(room, "p2");
-    try std.testing.expect(try store.putEvent(room, newer, 0, "$c", "{\"event_id\":\"$c\"}", .{}));
+    const c = (try store.putEvent(room, newer, 0, "$c", "{\"event_id\":\"$c\"}", .{})).?;
+    try std.testing.expect(c > b);
+    // Events wait between the first and the last row recorded.
+    try store.putWaiting(room, "S", .{ .first_event = c, .last_event = c });
+    try store.putWaiting(room, "S", .{ .first_event = b, .last_event = b });
+    try std.testing.expectEqual(Waiting{ .first_event = b, .last_event = c }, (try store.getWaiting(room, "S")).?);
+    try std.testing.expectEqual(null, try store.getWaiting(room, "T"));
     try store.mergeChunks(gpa, older, newer);
     try store.commit();
 
@@ -771,12 +968,60 @@ test Store {
     defer seen.deinit(gpa);
     const Visitor = struct {
         list: *std.ArrayList(i64),
-        fn event(v: @This(), index: i64, json: []const u8, decrypted: ?[]const u8) !void {
+        fn event(v: @This(), index: i64, json: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
             _ = json;
-            _ = decrypted;
+            // Only $b, now at -1, decrypted, and from device D.
+            try std.testing.expectEqual(index == -1, decrypted != null);
+            if (sender_device) |device| try std.testing.expectEqualStrings("D", device);
             try v.list.append(std.testing.allocator, index);
         }
     };
     try store.loadEvents(newer, 1, 10, Visitor{ .list = &seen });
     try std.testing.expectEqualSlices(i64, &.{ 0, -1, -2 }, seen.items);
+
+    // A redaction forgets what the event decrypted to.
+    try store.setEventJson(room, "$b", "{\"event_id\":\"$b\",\"content\":{}}");
+    const Plain = struct {
+        fn event(_: @This(), _: i64, _: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
+            try std.testing.expectEqual(null, decrypted);
+            try std.testing.expectEqual(null, sender_device);
+        }
+    };
+    try store.loadEvents(newer, 1, 10, Plain{});
+}
+
+test "a store of version 1 moves what events decrypted to out of the event table" {
+    var store: Store = try .open(":memory:", .{});
+    defer store.close();
+    // What version 1 wrote: decryption in columns of the event table, and
+    // an index entry for each waiting event.
+    try store.db.exec(
+        \\DROP TABLE event; DROP TABLE event_clear; DROP TABLE waiting_session;
+        \\CREATE TABLE event (
+        \\  id INTEGER PRIMARY KEY,
+        \\  room INTEGER NOT NULL, chunk INTEGER NOT NULL, idx INTEGER NOT NULL,
+        \\  event_id TEXT NOT NULL, json TEXT NOT NULL,
+        \\  decrypted TEXT, missing_session TEXT
+        \\);
+        \\CREATE UNIQUE INDEX event_by_id ON event (room, event_id);
+        \\CREATE INDEX event_by_position ON event (chunk, idx);
+        \\CREATE INDEX event_by_missing_session ON event (room, missing_session) WHERE missing_session IS NOT NULL;
+        \\INSERT INTO event VALUES
+        \\  (1, 7, 1, 0, '$a', '{}', NULL, NULL), (2, 7, 1, 1, '$b', '{}', '{"type":"x"}', NULL),
+        \\  (3, 7, 1, 2, '$c', '{}', NULL, 'S'), (4, 7, 1, 3, '$d', '{}', NULL, 'T'),
+        \\  (5, 7, 1, 4, '$e', '{}', NULL, 'S');
+        \\PRAGMA user_version = 1;
+    , &store.diagnostics);
+    try store.migrate();
+    try std.testing.expectEqual(Waiting{ .first_event = 3, .last_event = 5 }, (try store.getWaiting(7, "S")).?);
+    try std.testing.expectEqual(Waiting{ .first_event = 4, .last_event = 4 }, (try store.getWaiting(7, "T")).?);
+    const Visitor = struct {
+        fn event(_: @This(), index: i64, _: []const u8, decrypted: ?[]const u8, _: ?[]const u8) !void {
+            if (index == 1) try std.testing.expectEqualStrings("{\"type\":\"x\"}", decrypted.?) else try std.testing.expectEqual(null, decrypted);
+        }
+    };
+    try store.loadEvents(1, 10, 10, Visitor{});
+    // The columns are gone, and with them their cost to each event.
+    try std.testing.expectError(error.SqlLogic, store.db.exec("SELECT missing_session FROM event", null));
+    try std.testing.expectEqual(@as(i32, schema_version), try store.db.getUserVersion(&store.diagnostics));
 }

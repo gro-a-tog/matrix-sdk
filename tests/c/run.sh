@@ -2,9 +2,9 @@
 # Builds tests/c/smoke.c with `zig cc` against the installed header and
 # library, once linked to the shared library and once to the static one,
 # and runs each against the fake homeserver; then builds tests/c/e2ee.c,
-# in which two clients exchange encrypted messages, and runs it. Run it
-# from the repository's root; any arguments go to `zig build`, such as
-# -Dolm-src=DIR. The binaries go to .zig-cache/c-smoke.
+# in which two clients exchange encrypted messages and one refuses a
+# replay, and runs it. Run it from the repository's root; any arguments
+# go to `zig build`. The binaries go to .zig-cache/c-smoke.
 set -eu
 zig build "$@"
 out=.zig-cache/c-smoke
@@ -34,5 +34,5 @@ ldd "$out/smoke-shared" | grep matrix-sdk
 echo "== static: no libmatrix-sdk to load"
 ldd "$out/smoke-static" | grep -c matrix-sdk || true
 "$out/smoke-static" "$url" alice wonderland
-echo "== e2ee: two clients exchange encrypted messages"
+echo "== e2ee: two clients exchange encrypted messages, and one refuses a replay"
 "$out/e2ee" "$url"

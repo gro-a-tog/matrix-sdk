@@ -16,8 +16,13 @@
 //! each encrypted event as it files it, and encrypts what it sends to an
 //! encrypted room after it has shared the room's key. An event whose key
 //! comes later decrypts when the key comes, and the sync reports it as a
-//! change of its room. `crypto.Machine` holds the keys and sessions; the
-//! client makes the requests that carry them.
+//! change of its room. A device that gets no key for want of an Olm
+//! session is told so with `m.room_key.withheld`, and a session that no
+//! longer decrypts is mended with a new one after the sync. Every
+//! transaction goes through `begin`, `commit` and `rollback`, so that a
+//! rolled-back sync leaves the device's sessions in memory as the store
+//! has them. `crypto.Machine` holds the keys and sessions; the client
+//! makes the requests that carry them.
 //!
 //! A client must not move once it has made a request, since the
 //! connections it keeps open point back at it, as those of a
@@ -103,6 +108,11 @@ user_ids: std.ArrayList([]const u8) = .empty,
 recipients: std.ArrayList(Machine.Recipient) = .empty,
 unshared: std.ArrayList(Machine.Recipient) = .empty,
 sent: std.ArrayList(Machine.Recipient) = .empty,
+/// The devices of a room that get no key for want of an Olm session, and
+/// have not been told.
+no_olm: std.ArrayList(Machine.Recipient) = .empty,
+/// The devices whose sessions the client mends after a sync.
+wedged: std.ArrayList(Machine.Wedged) = .empty,
 /// The content of an `m.room.encrypted` event being sent.
 encrypted: Io.Writer.Allocating,
 /// The sync filter, percent-encoded for the query.
@@ -268,6 +278,9 @@ fn deinitMemory(client: *Client) void {
     client.recipients.deinit(gpa);
     client.unshared.deinit(gpa);
     client.sent.deinit(gpa);
+    client.no_olm.deinit(gpa);
+    for (client.wedged.items) |w| gpa.free(w.user_id);
+    client.wedged.deinit(gpa);
     client.encrypted.deinit();
     if (client.crypto) |*m| m.deinit();
     gpa.free(client.filter);
@@ -401,6 +414,27 @@ pub fn getRoom(client: *const Client, room_id: []const u8) ?*Room {
 
 pub fn isLoggedIn(client: *const Client) bool {
     return client.access_token != null;
+}
+
+// Transactions.
+
+/// Starts a transaction of the store, which `commit` or `rollback` ends.
+fn begin(client: *Client) Store.Error!void {
+    return client.store.begin();
+}
+
+/// Commits the transaction, with what the device's sessions noted in it.
+fn commit(client: *Client) !void {
+    if (client.crypto) |*m| return m.commit(&client.store);
+    return client.store.commit();
+}
+
+/// Undoes the transaction, and forgets what memory holds beyond the store:
+/// the device's sessions, which come back from the store when next
+/// needed, and which sessions the rooms' waiting events were recorded for.
+fn rollback(client: *Client) void {
+    if (client.crypto) |*m| m.rollback(&client.store) else client.store.rollback();
+    for (client.rooms.values()) |r| r.waiting_sessions.clearRetainingCapacity();
 }
 
 // Requests.
@@ -634,15 +668,15 @@ pub fn setSession(client: *Client, user_id: []const u8, device_id: []const u8, a
     errdefer gpa.free(new_token);
     const new_authorization = try std.mem.concat(gpa, u8, &.{ "Bearer ", access_token });
     errdefer gpa.free(new_authorization);
-    try client.store.begin();
-    errdefer client.store.rollback();
+    try client.begin();
+    errdefer client.rollback();
     try client.store.putValue("user_id", user_id);
     try client.store.putValue("device_id", device_id);
     try client.store.putValue("access_token", access_token);
     // A restart then knows where the session lives, however the client
     // learnt it.
     if (client.homeserver) |url| try client.store.putValue("homeserver", url);
-    try client.store.commit();
+    try client.commit();
     client.clearSession();
     client.user_id = new_user;
     client.device_id = new_device;
@@ -707,11 +741,11 @@ pub fn whoami(client: *Client) !WhoAmI {
 pub fn logout(client: *Client) !void {
     _ = try client.beginUrl("/_matrix/client/v3/logout");
     try client.send(.POST, "{}", .token);
-    try client.store.begin();
-    errdefer client.store.rollback();
+    try client.begin();
+    errdefer client.rollback();
     try client.store.deleteValue("access_token");
     try client.store.deleteValue("device_id");
-    try client.store.commit();
+    try client.commit();
     client.clearSession();
 }
 
@@ -735,9 +769,10 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
     }
     try client.send(.GET, null, .token);
     const changes = try client.processSync();
-    if (client.crypto) |*m| if (m.needsUpload()) {
-        client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
-    };
+    if (client.crypto) |*m| {
+        if (m.needsUpload()) client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
+        if (m.wedged.items.len != 0) client.unwedge() catch |err| log.warn("could not mend a wedged session: {t}", .{err});
+    }
     return changes;
 }
 
@@ -752,13 +787,13 @@ fn processSync(client: *Client) !*const Changes {
 
     var r = client.readBody();
     defer client.json_stack = r.finish();
-    try client.store.begin();
-    errdefer client.store.rollback();
+    try client.begin();
+    errdefer client.rollback();
     const result = try client.parser.parse(gpa, &r, SyncSink{ .client = client });
     const next_batch = result.next_batch orelse return error.BadResponse;
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try client.store.putValue("next_batch", next_batch);
-    try client.store.commit();
+    try client.commit();
     client.next_batch.clearRetainingCapacity();
     try client.next_batch.appendSlice(gpa, next_batch);
     client.has_next_batch = true;
@@ -810,13 +845,67 @@ const SyncSink = struct {
 };
 
 /// Takes the room keys that a sync's to-device events carry, and decrypts
-/// the events that waited for them.
+/// the events that waited for them, and files the notices that say why a
+/// key will not come.
 fn applyToDevice(client: *Client, events: []const Event) !void {
     const m = if (client.crypto) |*m| m else return;
     for (events) |e| {
+        if (std.mem.eql(u8, e.type, "m.room_key.withheld")) {
+            const notice = (try m.receiveWithheld(&client.store, e)) orelse continue;
+            const r = client.rooms.get(notice.room_id) orelse continue;
+            if (notice.session_id) |*id| try client.markWithheld(r, id, notice.code);
+            continue;
+        }
         const key = (try m.receiveToDevice(&client.store, e)) orelse continue;
         const r = client.rooms.get(key.room_id) orelse continue;
         try client.decryptWaiting(r, &key.session_id);
+    }
+}
+
+/// Records why the waiting events of `r`'s timeline that wait for the
+/// session `session_id` will not decrypt, and reports it as a change of
+/// the room.
+fn markWithheld(client: *Client, r: *Room, session_id: []const u8, code: Machine.Withheld) !void {
+    var count: u32 = 0;
+    for (r.timeline.items.items, 0..) |item, i| {
+        if (item.encryption != .missing_session) continue;
+        // The timeline keeps no session id, so the content tells it, as
+        // the reader notes it.
+        const raw = item.raw.slice(r.timeline.bytes.items);
+        var nesting: json.Nesting = .{};
+        var reader = nesting.reader(raw, client.arena.allocator());
+        const e = Event.read(&reader) catch continue;
+        if (!std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
+        r.timeline.setWithheld(i, code);
+        count += 1;
+    }
+    if (count != 0) try client.noteChange(r, .{ .withheld = true }, 0);
+}
+
+/// Notes that the event in the store's row `row` of `r` waits for the
+/// session `session_id`, for `saveWaiting` to record.
+fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey, row: i64) !void {
+    for (r.waiting_sessions.items) |*w| if (std.mem.eql(u8, &w.session_id, session_id)) {
+        if (row < w.first_event) {
+            w.first_event = row;
+            w.is_saved = false;
+        }
+        if (row > w.last_event) {
+            w.last_event = row;
+            w.is_saved = false;
+        }
+        return;
+    };
+    try r.waiting_sessions.append(client.gpa, .{ .session_id = session_id.*, .first_event = row, .last_event = row, .is_saved = false });
+}
+
+/// Records in the store, with one row for each session, what `noteWaiting`
+/// noted of `r` since the last time.
+fn saveWaiting(client: *Client, r: *Room) !void {
+    for (r.waiting_sessions.items) |*w| {
+        if (w.is_saved) continue;
+        try client.store.putWaiting(r.store_id, &w.session_id, .{ .first_event = w.first_event, .last_event = w.last_event });
+        w.is_saved = true;
     }
 }
 
@@ -830,11 +919,13 @@ const Waiting = struct { start: usize, id_len: usize, len: usize };
 fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     const gpa = client.gpa;
     const m = &client.crypto.?;
+    // Most room keys come before any event waits for them.
+    const waiting = (try client.store.getWaiting(r.store_id, session_id)) orelse return;
     // The rows are read before any changes, since a statement that steps
-    // over an index may skip a row whose key changes under it.
+    // over rows may skip one that changes under it.
     client.stored_json.clearRetainingCapacity();
     client.waiting.clearRetainingCapacity();
-    try client.store.loadMissing(r.store_id, session_id, struct {
+    try client.store.loadMissing(r.store_id, waiting, struct {
         client: *Client,
         pub fn event(v: @This(), event_id: []const u8, raw: []const u8) !void {
             const c = v.client;
@@ -845,6 +936,7 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     }{ .client = client });
     const arena = client.arena.allocator();
     var count: u32 = 0;
+    var still_waiting = false;
     for (client.waiting.items) |w| {
         const bytes = client.stored_json.items[w.start..];
         const event_id = bytes[0..w.id_len];
@@ -853,15 +945,22 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
         var nesting: json.Nesting = .{};
         var reader = nesting.reader(raw, arena);
         const e = Event.read(&reader) catch continue;
-        const d = switch (try m.decryptRoomEvent(&client.store, r.id, e.sender, e.content)) {
+        // Between the rows wait the events of other sessions too.
+        if (!e.isEncrypted() or !std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
+        const d = switch (try m.decryptRoomEvent(&client.store, r.id, e)) {
             .decrypted => |d| d,
-            .missing_session => continue,
+            .missing_session => {
+                // The key reaches only from a later message on.
+                still_waiting = true;
+                continue;
+            },
             .failed => |failure| {
                 log.debug("{s} of {s} does not decrypt: {t}", .{ event_id, r.id, failure });
+                if (r.timeline.find(event_id, r.timeline.len())) |index| r.timeline.items.items[index].failure = timelineFailure(failure);
                 continue;
             },
         };
-        try client.store.setEventDecrypted(r.store_id, event_id, d.plaintext);
+        try client.store.setEventDecrypted(r.store_id, event_id, d.plaintext, d.sender_device);
         const index = r.timeline.find(event_id, r.timeline.len()) orelse continue;
         const relation = try client.readRelation(d.content);
         try r.timeline.setDecrypted(gpa, index, .{
@@ -869,8 +968,16 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
             .plaintext = d.plaintext,
             .type = d.type,
             .content = d.content,
+            .sender_device = d.sender_device,
         }, if (relation.kind != .none) relation else null);
         count += 1;
+    }
+    if (!still_waiting) {
+        try client.store.deleteWaiting(r.store_id, session_id);
+        for (r.waiting_sessions.items, 0..) |*w, i| if (std.mem.eql(u8, &w.session_id, session_id)) {
+            _ = r.waiting_sessions.swapRemove(i);
+            break;
+        };
     }
     if (count != 0) try client.noteDecrypted(r, count);
 }
@@ -1076,14 +1183,16 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         if (may_repeat and r.timeline.find(e.id, 2 * update.timeline.len) != null) continue;
         const position: Timeline.Position = .{ .chunk = r.chunk, .index = r.next_index };
         const d = try client.decryptEvent(r, e);
-        if (!try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) continue;
+        const row = (try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) orelse continue;
+        if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         r.next_index += 1;
-        try r.timeline.append(gpa, e, try client.relationOf(e.content, d.clear), position, d.clear);
+        try r.timeline.append(gpa, e, try client.relationOf(e, d.clear), position, d.clear);
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
         added += 1;
         if (e.state_key != null) try client.applyState(r, e, what);
         if (std.mem.eql(u8, e.type, "m.room.redaction")) try client.applyRedaction(r, e);
     }
+    try client.saveWaiting(r);
     if (added != 0) what.timeline = true;
     return added;
 }
@@ -1108,15 +1217,20 @@ const Decrypting = struct {
     /// The Megolm session an encrypted event waits for.
     missing_session: ?EncodedKey = null,
 
-    /// What the store keeps of it, valid while `d` and the decrypted
-    /// plaintext are.
+    /// What the store keeps of it, valid while the decrypted plaintext
+    /// is.
     fn forStore(d: *const Decrypting) Store.Decryption {
-        return .{
-            .decrypted = if (d.clear.encryption == .decrypted) d.clear.plaintext else null,
-            .missing_session = if (d.missing_session) |*id| id else null,
-        };
+        if (d.clear.encryption != .decrypted) return .{};
+        return .{ .decrypted = d.clear.plaintext, .sender_device = d.clear.sender_device };
     }
 };
+
+/// The timeline's name for why an event will never decrypt.
+fn timelineFailure(failure: Machine.Failure) Timeline.Failure {
+    return switch (failure) {
+        inline else => |tag| @field(Timeline.Failure, @tagName(tag)),
+    };
+}
 
 /// Decrypts `e` when it came encrypted. What it decrypted to stays valid
 /// until the next decryption.
@@ -1125,24 +1239,34 @@ fn decryptEvent(client: *Client, r: *const Room, e: Event) !Decrypting {
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
         var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };
-        const id = Machine.sessionIdOf(e.content, client.arena.allocator()) orelse return d;
+        const id = e.encrypted.session_id;
         if (id.len == @sizeOf(EncodedKey)) d.missing_session = id[0..@sizeOf(EncodedKey)].*;
         return d;
     };
-    return switch (try m.decryptRoomEvent(&client.store, r.id, e.sender, e.content)) {
-        .decrypted => |d| .{ .clear = .{ .encryption = .decrypted, .plaintext = d.plaintext, .type = d.type, .content = d.content } },
-        .missing_session => |id| .{ .clear = .{ .encryption = .missing_session }, .missing_session = id },
+    return switch (try m.decryptRoomEvent(&client.store, r.id, e)) {
+        .decrypted => |d| .{ .clear = .{
+            .encryption = .decrypted,
+            .plaintext = d.plaintext,
+            .type = d.type,
+            .content = d.content,
+            .sender_device = d.sender_device,
+        } },
+        .missing_session => |missing| .{
+            .clear = .{ .encryption = .missing_session, .withheld = missing.withheld },
+            .missing_session = missing.session_id,
+        },
         .failed => |failure| failed: {
             log.debug("{s} of {s} does not decrypt: {t}", .{ e.id, r.id, failure });
-            break :failed .{ .clear = .{ .encryption = .failed } };
+            break :failed .{ .clear = .{ .encryption = .failed, .failure = timelineFailure(failure) } };
         },
     };
 }
 
 /// The relation an event declares in its content, or for an encrypted
 /// event that declares none outside, in what it decrypted to.
-fn relationOf(client: *Client, content: []const u8, clear: Timeline.Clear) !Relation {
-    const relation = try client.readRelation(content);
+fn relationOf(client: *Client, e: Event, clear: Timeline.Clear) !Relation {
+    // The reader saw whether an encrypted event's content relates.
+    const relation = if (e.isEncrypted() and !e.encrypted.has_relation) Relation{} else try client.readRelation(e.content);
     if (relation.kind != .none or clear.encryption != .decrypted) return relation;
     return client.readRelation(clear.content);
 }
@@ -1154,18 +1278,27 @@ const PendingClear = struct {
     plaintext: Timeline.Span = .{},
     type: Timeline.Span = .{},
     content: Timeline.Span = .{},
+    /// Empty when the device is unknown.
+    sender_device: Timeline.Span = .{},
+    failure: Timeline.Failure = .none,
+    withheld: Machine.Withheld = .none,
 };
 
 /// Keeps what an event of a page decrypted to until the page is read.
 fn addPending(client: *Client, clear: Timeline.Clear) !void {
     const gpa = client.gpa;
-    var p: PendingClear = .{ .encryption = clear.encryption };
+    var p: PendingClear = .{ .encryption = clear.encryption, .failure = clear.failure, .withheld = clear.withheld };
     if (clear.encryption == .decrypted) {
         const base = client.plain_bytes.items.len;
         try client.plain_bytes.appendSlice(gpa, clear.plaintext);
         p.plaintext = .{ .start = @intCast(base), .len = @intCast(clear.plaintext.len) };
         p.type = try client.keepField(base, clear.plaintext, clear.type);
         p.content = try client.keepField(base, clear.plaintext, clear.content);
+        if (clear.sender_device) |device| {
+            const start = client.plain_bytes.items.len;
+            try client.plain_bytes.appendSlice(gpa, device);
+            p.sender_device = .{ .start = @intCast(start), .len = @intCast(device.len) };
+        }
     }
     try client.pending.append(gpa, p);
 }
@@ -1192,13 +1325,16 @@ fn buildClears(client: *Client) Allocator.Error!void {
         .plaintext = p.plaintext.slice(b),
         .type = p.type.slice(b),
         .content = p.content.slice(b),
+        .sender_device = if (p.sender_device.len != 0) p.sender_device.slice(b) else null,
+        .failure = p.failure,
+        .withheld = p.withheld,
     });
 }
 
 /// The `type` and `content` of a plaintext the store kept, which the client
-/// decrypted before.
-fn clearOf(client: *Client, plaintext: []const u8) Timeline.Clear {
-    var clear: Timeline.Clear = .{ .encryption = .decrypted, .plaintext = plaintext, .content = "{}" };
+/// decrypted before from `sender_device`.
+fn clearOf(client: *Client, plaintext: []const u8, sender_device: ?[]const u8) Timeline.Clear {
+    var clear: Timeline.Clear = .{ .encryption = .decrypted, .plaintext = plaintext, .content = "{}", .sender_device = sender_device };
     var nesting: json.Nesting = .{};
     var r = nesting.reader(plaintext, client.arena.allocator());
     readClear(&r, &clear) catch return .{ .encryption = .failed };
@@ -1219,11 +1355,34 @@ fn readClear(r: *json.Reader, clear: *Timeline.Clear) json.Error!void {
 fn readRelation(client: *Client, content: []const u8) !Relation {
     // Most events relate to nothing, and a search for the key costs less
     // than a parse.
-    if (std.mem.find(u8, content, "m.relates_to") == null) return .{};
+    if (!mayRelate(content)) return .{};
     var nesting: json.Nesting = .{};
     var r = nesting.reader(content, client.arena.allocator());
     // Content that cannot be read relates to nothing.
     return Relation.read(&r) catch .{};
+}
+
+/// Whether `content` has the bytes `m.relates_to`. It looks for the key's
+/// `_`, which content seldom has, with `std.mem.findScalarPos`, which
+/// compares many bytes at once. `std.mem.find` would fill a table of 256
+/// entries for each event before it searched.
+fn mayRelate(content: []const u8) bool {
+    const key = "m.relates_to";
+    const underscore = comptime std.mem.findScalar(u8, key, '_').?;
+    var from: usize = underscore;
+    while (std.mem.findScalarPos(u8, content, from, '_')) |at| : (from = at + 1) {
+        const start = at - underscore;
+        if (start + key.len <= content.len and std.mem.eql(u8, content[start..][0..key.len], key)) return true;
+    }
+    return false;
+}
+
+test mayRelate {
+    try std.testing.expect(mayRelate("{\"m.relates_to\":{}}"));
+    try std.testing.expect(mayRelate("m.relates_to"));
+    try std.testing.expect(!mayRelate("{\"body\":\"a_b\",\"m.relates_t\":1}"));
+    try std.testing.expect(!mayRelate("_to"));
+    try std.testing.expect(!mayRelate(""));
 }
 
 /// Removes the content of the event that `redaction` redacts, in memory
@@ -1400,20 +1559,22 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
     for (r.members.keys(), r.members.values()) |user_id, member| {
         if (member.membership == .join) try client.user_ids.append(gpa, user_id);
     }
-    {
-        try store.begin();
-        errdefer store.rollback();
+    // A message after the first in a room finds every member followed and
+    // the session current, and opens no transaction for either.
+    if (!m.isTracking(client.user_ids.items)) {
+        try client.begin();
+        errdefer client.rollback();
         try m.trackUsers(store, client.user_ids.items);
-        try store.commit();
+        try client.commit();
     }
     client.payload.clearRetainingCapacity();
     if (try m.writeKeysQuery(store, &client.payload.writer, client.user_ids.items) != 0) {
         _ = try client.beginUrl("/_matrix/client/v3/keys/query");
         try client.send(.POST, client.payload.written(), .token);
-        try store.begin();
-        errdefer store.rollback();
+        try client.begin();
+        errdefer client.rollback();
         try m.receiveKeysQuery(store, client.body.written());
-        try store.commit();
+        try client.commit();
     }
 
     client.recipients.clearRetainingCapacity();
@@ -1421,11 +1582,11 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
         const user = try m.getUser(store, user_id);
         for (user.devices.items) |*device| try client.recipients.append(gpa, .{ .user_id = user_id, .device = device });
     }
-    const out = out: {
-        try store.begin();
-        errdefer store.rollback();
+    const out = m.currentOutbound(r.id, settings, client.recipients.items) orelse out: {
+        try client.begin();
+        errdefer client.rollback();
         const out = try m.outboundSession(store, r.id, settings, client.recipients.items);
-        try store.commit();
+        try client.commit();
         break :out out;
     };
     client.unshared.clearRetainingCapacity();
@@ -1435,20 +1596,21 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
     if (client.unshared.items.len == 0) return out;
 
     client.payload.clearRetainingCapacity();
-    if (try m.writeKeysClaim(store, &client.payload.writer, client.unshared.items) != 0) {
+    if (try m.writeKeysClaim(store, &client.payload.writer, client.unshared.items, .lacking_session) != 0) {
         _ = try client.beginUrl("/_matrix/client/v3/keys/claim");
         try client.send(.POST, client.payload.written(), .token);
-        try store.begin();
-        errdefer store.rollback();
+        try client.begin();
+        errdefer client.rollback();
         try m.receiveKeysClaim(store, client.body.written());
-        try store.commit();
+        try client.commit();
     }
+    try client.tellNoOlm(m, out);
     client.payload.clearRetainingCapacity();
     {
-        try store.begin();
-        errdefer store.rollback();
+        try client.begin();
+        errdefer client.rollback();
         try m.writeRoomKeyMessages(store, &client.payload.writer, out, client.unshared.items, &client.sent);
-        try store.commit();
+        try client.commit();
     }
     if (client.sent.items.len == 0) return out;
     var txn_buffer: [64]u8 = undefined;
@@ -1456,11 +1618,107 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
     const w = try client.beginUrl("/_matrix/client/v3/sendToDevice/m.room.encrypted/");
     writeSegment(w, txn) catch return error.OutOfMemory;
     try client.send(.PUT, client.payload.written(), .token);
-    try store.begin();
-    errdefer store.rollback();
+    try client.begin();
+    errdefer client.rollback();
     try m.markShared(store, out, client.sent.items);
-    try store.commit();
+    try client.commit();
     return out;
+}
+
+/// Tells each device of `unshared` that the device has no Olm session
+/// with, as when the server held no one-time key for it, that it gets no
+/// key: `m.room_key.withheld` with `m.no_olm`, once for each device, as
+/// other clients send it.
+fn tellNoOlm(client: *Client, m: *Machine, out: *const Machine.Outbound) !void {
+    const gpa = client.gpa;
+    const store = &client.store;
+    client.no_olm.clearRetainingCapacity();
+    for (client.unshared.items) |rc| {
+        if (try m.hasOlmSession(store, rc.device.curve25519)) continue;
+        if (try m.hasToldNoOlm(store, rc.device.curve25519)) continue;
+        try client.no_olm.append(gpa, rc);
+    }
+    if (client.no_olm.items.len == 0) return;
+    client.payload.clearRetainingCapacity();
+    try m.writeNoOlmMessages(&client.payload.writer, out, client.no_olm.items);
+    var txn_buffer: [64]u8 = undefined;
+    const txn = client.newTransactionId(&txn_buffer);
+    const w = try client.beginUrl("/_matrix/client/v3/sendToDevice/m.room_key.withheld/");
+    writeSegment(w, txn) catch return error.OutOfMemory;
+    try client.send(.PUT, client.payload.written(), .token);
+    try client.begin();
+    errdefer client.rollback();
+    try m.markToldNoOlm(store, client.no_olm.items);
+    try client.commit();
+}
+
+/// Mends the Olm sessions that a sync found wedged: for each device whose
+/// message did not decrypt, at most once an hour, claims a new one-time
+/// key, starts a new session, and sends an `m.dummy` over it, so that the
+/// other device takes up the new session, as other clients do.
+fn unwedge(client: *Client) !void {
+    const m = &client.crypto.?;
+    const store = &client.store;
+    const gpa = client.gpa;
+    for (client.wedged.items) |w| gpa.free(w.user_id);
+    client.wedged.clearRetainingCapacity();
+    try m.takeWedged(store, &client.wedged);
+    for (client.wedged.items) |w| {
+        client.unwedgeOne(m, w) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => log.warn("could not mend the session with a device of {s}: {t}", .{ w.user_id, err }),
+        };
+    }
+}
+
+fn unwedgeOne(client: *Client, m: *Machine, w: Machine.Wedged) !void {
+    const store = &client.store;
+    var device = try m.findDevice(store, w.user_id, w.curve25519);
+    if (device == null) {
+        // The device is new: ask for its keys, which name its id.
+        try m.markOutdated(store, w.user_id);
+        client.payload.clearRetainingCapacity();
+        if (try m.writeKeysQuery(store, &client.payload.writer, &.{w.user_id}) != 0) {
+            _ = try client.beginUrl("/_matrix/client/v3/keys/query");
+            try client.send(.POST, client.payload.written(), .token);
+            try client.begin();
+            errdefer client.rollback();
+            try m.receiveKeysQuery(store, client.body.written());
+            try client.commit();
+        }
+        device = try m.findDevice(store, w.user_id, w.curve25519);
+    }
+    const rc: Machine.Recipient = .{ .user_id = w.user_id, .device = device orelse return error.UnknownDevice };
+    {
+        try client.begin();
+        errdefer client.rollback();
+        try m.noteUnwedged(store, w.curve25519);
+        try client.commit();
+    }
+    client.payload.clearRetainingCapacity();
+    _ = try m.writeKeysClaim(store, &client.payload.writer, &.{rc}, .every);
+    _ = try client.beginUrl("/_matrix/client/v3/keys/claim");
+    try client.send(.POST, client.payload.written(), .token);
+    const sessions_before = try m.countOlmSessions(store, w.curve25519);
+    {
+        try client.begin();
+        errdefer client.rollback();
+        try m.receiveKeysClaim(store, client.body.written());
+        try client.commit();
+    }
+    if (try m.countOlmSessions(store, w.curve25519) == sessions_before) return error.NoOneTimeKey;
+    client.payload.clearRetainingCapacity();
+    {
+        try client.begin();
+        errdefer client.rollback();
+        if (!try m.writeDummyMessage(store, &client.payload.writer, rc)) return error.NoOneTimeKey;
+        try client.commit();
+    }
+    var txn_buffer: [64]u8 = undefined;
+    const txn = client.newTransactionId(&txn_buffer);
+    const url = try client.beginUrl("/_matrix/client/v3/sendToDevice/m.room.encrypted/");
+    writeSegment(url, txn) catch return error.OutOfMemory;
+    try client.send(.PUT, client.payload.written(), .token);
 }
 
 /// Reads every member of `r` but those who left, which the client must
@@ -1481,15 +1739,15 @@ fn fetchMembers(client: *Client, r: *Room) !void {
             if (std.mem.eql(u8, key, "chunk")) try readEvents(gpa, &reader, &client.events) else try reader.skip();
         }
     }
-    try client.store.begin();
-    errdefer client.store.rollback();
+    try client.begin();
+    errdefer client.rollback();
     for (client.events.items) |e| {
         const key = e.state_key orelse continue;
         if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
         try client.store.putState(r.store_id, e.type, key, e.raw);
         _ = try client.applyMember(r, key, e.content);
     }
-    try client.store.commit();
+    try client.commit();
     r.has_all_members = true;
 }
 
@@ -1626,18 +1884,21 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
     client.loaded.clearRetainingCapacity();
     const Visitor = struct {
         client: *Client,
-        pub fn event(v: @This(), index: i64, raw: []const u8, decrypted: ?[]const u8) !void {
+        pub fn event(v: @This(), index: i64, raw: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
             const c = v.client;
             const plaintext = decrypted orelse "";
+            const device = sender_device orelse "";
             try c.loaded.append(c.gpa, .{
                 .start = c.stored_json.items.len,
                 .len = raw.len,
                 .plaintext_len = plaintext.len,
+                .device_len = device.len,
                 .index = index,
                 .is_decrypted = decrypted != null,
             });
             try c.stored_json.appendSlice(c.gpa, raw);
             try c.stored_json.appendSlice(c.gpa, plaintext);
+            try c.stored_json.appendSlice(c.gpa, device);
         }
     };
     try client.store.loadEvents(oldest.chunk, oldest.index, limit, Visitor{ .client = client });
@@ -1648,6 +1909,10 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
     client.pending.clearRetainingCapacity();
     client.plain_bytes.clearRetainingCapacity();
     const arena = client.arena.allocator();
+    // A transaction starts at the first event that decrypts now, which
+    // notes its message index.
+    var is_writing = false;
+    errdefer if (is_writing) client.rollback();
     for (client.loaded.items) |loaded| {
         const raw = client.stored_json.items[loaded.start..][0..loaded.len];
         var reader: json.Reader = .init(gpa, raw, client.json_stack, arena);
@@ -1657,17 +1922,30 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
         try client.events.append(gpa, e);
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = loaded.index });
         if (loaded.is_decrypted) {
-            try client.addPending(client.clearOf(client.stored_json.items[loaded.start + loaded.len ..][0..loaded.plaintext_len]));
+            const plaintext = client.stored_json.items[loaded.start + loaded.len ..][0..loaded.plaintext_len];
+            const device = client.stored_json.items[loaded.start + loaded.len + loaded.plaintext_len ..][0..loaded.device_len];
+            try client.addPending(client.clearOf(plaintext, if (device.len != 0) device else null));
         } else if (e.isEncrypted()) {
             // An event the store holds encrypted decrypts now when its
             // session came while its room was not in memory.
+            if (!is_writing and client.crypto != null) {
+                try client.begin();
+                is_writing = true;
+            }
             const d = try client.decryptEvent(r, e);
-            if (d.clear.encryption == .decrypted) try client.store.setEventDecrypted(r.store_id, e.id, d.clear.plaintext);
+            if (d.clear.encryption == .decrypted) try client.store.setEventDecrypted(r.store_id, e.id, d.clear.plaintext, d.clear.sender_device);
             try client.addPending(d.clear);
         } else try client.addPending(.{});
     }
+    if (is_writing) {
+        is_writing = false;
+        client.commit() catch |err| {
+            client.rollback();
+            return err;
+        };
+    }
     try client.buildClears();
-    for (client.events.items, client.clears.items) |e, clear| try client.relations.append(gpa, try client.relationOf(e.content, clear));
+    for (client.events.items, client.clears.items) |e, clear| try client.relations.append(gpa, try client.relationOf(e, clear));
     try r.timeline.prepend(gpa, client.events.items, client.relations.items, client.positions.items, client.clears.items);
     return client.events.items.len;
 }
@@ -1678,6 +1956,9 @@ const Loaded = struct {
     start: usize,
     len: usize,
     plaintext_len: usize,
+    /// The length of the id of the device it came from, after the
+    /// plaintext, or 0 when unknown.
+    device_len: usize,
     index: i64,
     is_decrypted: bool,
 };
@@ -1715,8 +1996,8 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         }
     }
 
-    try client.store.begin();
-    errdefer client.store.rollback();
+    try client.begin();
+    errdefer client.rollback();
     var kept: usize = 0;
     var merged = false;
     client.relations.clearRetainingCapacity();
@@ -1727,7 +2008,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         if (e.id.len == 0) continue;
         const index = oldest.index - 1 - @as(i64, @intCast(kept));
         const d = try client.decryptEvent(r, e);
-        if (!try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) {
+        const row = (try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) orelse {
             // The store has this event: the gap is closed. An older chunk
             // that holds it joins this one.
             const found = (try client.store.findEvent(r.store_id, e.id, gpa, null)).?;
@@ -1736,12 +2017,14 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
                 merged = true;
             }
             break;
-        }
+        };
+        if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         client.events.items[kept] = e;
         try client.addPending(d.clear);
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = index });
         kept += 1;
     }
+    try client.saveWaiting(r);
     const is_start = !merged and end == null;
     if (!merged) try client.store.setChunkToken(oldest.chunk, end);
     for (client.parser.state.items) |e| {
@@ -1750,9 +2033,9 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         try client.store.addState(r.store_id, e.type, key, e.raw);
         if (r.members.get(key) == null) _ = try client.applyMember(r, key, e.content);
     }
-    try client.store.commit();
+    try client.commit();
     try client.buildClears();
-    for (client.events.items[0..kept], client.clears.items) |e, clear| try client.relations.append(gpa, try client.relationOf(e.content, clear));
+    for (client.events.items[0..kept], client.clears.items) |e, clear| try client.relations.append(gpa, try client.relationOf(e, clear));
     try r.timeline.prepend(gpa, client.events.items[0..kept], client.relations.items, client.positions.items, client.clears.items);
     return .{ .count = kept, .is_start = is_start, .merged = merged };
 }
@@ -1760,8 +2043,8 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
 fn readEvents(gpa: Allocator, reader: *json.Reader, list: *std.ArrayList(Event)) !void {
     if (try reader.peek() != .array_begin) return reader.skip();
     try reader.beginArray();
-    while (try reader.hasNextItem()) {
-        if (try reader.peek() != .object_begin) {
+    while (try reader.nextItem()) |item| {
+        if (item != .object_begin) {
             try reader.skip();
             continue;
         }

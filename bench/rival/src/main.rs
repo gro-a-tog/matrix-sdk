@@ -9,10 +9,15 @@
 //!     rival interop URL DIR
 //!                          bob in the small world's encrypted vault: sends a
 //!                          message, then waits for alice's and decrypts it
+//!     rival interop-late URL DIR
+//!                          bob in the vault, a step for each line on stdin:
+//!                          sessions that rotate, and room keys that come late
 //!
-//! `interop` is no measure. It shows that matrix-rust-sdk and ours speak
-//! the same encryption: `.audit/probes/sdk-e2ee/interop.sh` runs it beside
-//! the command-line client as alice.
+//! `interop` and `interop-late` are no measure. They show that
+//! matrix-rust-sdk and ours speak the same encryption:
+//! `.audit/probes/sdk-e2ee/interop.sh` and
+//! `.audit/probes/sdk-harden/interop.sh` run them beside the command-line
+//! client as alice.
 //!
 //! The client uses matrix-sdk's SQLite store in DIR/rust, with its default
 //! settings, and the event cache that sync fills. `sync` keeps the session
@@ -28,7 +33,11 @@ use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::{SyncSettings, SyncToken};
 use matrix_sdk::ruma::api::client::filter::FilterDefinition;
 use matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter;
+use matrix_sdk::deserialized_responses::TimelineEvent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::AnySyncTimelineEvent;
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{room_id, UInt};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::Client;
@@ -240,6 +249,113 @@ async fn interop(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
     std::process::exit(1);
 }
 
+/// Prints a line at once, for the script that waits for it.
+fn say(line: &str) {
+    println!("{line}");
+    std::io::stdout().flush().unwrap();
+}
+
+/// Prints what bob makes of a message in the vault, and returns whether it
+/// decrypted.
+fn show(event: &TimelineEvent) -> bool {
+    let sender: String = event.raw().get_field("sender").unwrap().unwrap_or_default();
+    let content: serde_json::Value = event.raw().get_field("content").unwrap().unwrap_or_default();
+    match event.encryption_info() {
+        Some(info) => {
+            say(&format!(
+                "bob sees {sender}: {} (session {}, device {})",
+                content["body"].as_str().unwrap_or("?"),
+                info.session_id().unwrap_or("?"),
+                info.sender_device.as_ref().map_or("unknown", |d| d.as_str())
+            ));
+            true
+        }
+        None => {
+            let event_id: String = event.raw().get_field("event_id").unwrap().unwrap_or_default();
+            say(&format!(
+                "bob cannot decrypt {sender}'s {event_id} yet (session {})",
+                content["session_id"].as_str().unwrap_or("?")
+            ));
+            false
+        }
+    }
+}
+
+/// Bob in the small world's encrypted vault, doing a step for each line on
+/// stdin, beside `.audit/probes/sdk-harden/interop.sh`, which drives alice
+/// and the fake: `send` sends four messages; `read` prints every message
+/// in the vault with its session until four of alice's decrypted; `late`
+/// sends one more; `wait` prints alice's next message, which waits for its
+/// key; `retry` syncs and decrypts that message again; `quit` ends.
+async fn interop_late(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
+    let client = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    client.matrix_auth().login_username("bob", "builder").send().await?;
+    let settings = SyncSettings::default().timeout(Duration::ZERO);
+    client.sync_once(settings.clone()).await?;
+    let vault_id = room_id!("!vault:fake.local");
+    let vault = client.get_room(vault_id).unwrap();
+    say("bob logged in");
+    let mut waiting: Option<Raw<AnySyncTimelineEvent>> = None;
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        match line.as_str() {
+            "send" => {
+                for i in 1..=4 {
+                    vault.send(RoomMessageEventContent::text_plain(format!("rust {i}"))).await?;
+                }
+                say("bob sent 4");
+            }
+            "read" | "wait" => {
+                let deadline = Instant::now() + Duration::from_secs(120);
+                let mut decrypted = 0;
+                'sync: while Instant::now() < deadline {
+                    let response = client.sync_once(settings.clone().timeout(Duration::from_secs(5))).await?;
+                    let Some(room) = response.rooms.joined.get(vault_id) else { continue };
+                    for event in &room.timeline.events {
+                        let sender: String = event.raw().get_field("sender").unwrap().unwrap_or_default();
+                        let Some(kind) = event.raw().get_field::<String>("type").unwrap() else { continue };
+                        if kind != "m.room.encrypted" && event.encryption_info().is_none() {
+                            continue;
+                        }
+                        let is_decrypted = show(event);
+                        if sender != "@alice:fake.local" {
+                            continue;
+                        }
+                        if line == "wait" {
+                            waiting = Some(event.raw().clone());
+                            break 'sync;
+                        }
+                        if is_decrypted {
+                            decrypted += 1;
+                            if decrypted == 4 {
+                                break 'sync;
+                            }
+                        }
+                    }
+                }
+                say(if line == "wait" { "bob has alice's message" } else { "bob read" });
+            }
+            "late" => {
+                vault.send(RoomMessageEventContent::text_plain("rust late")).await?;
+                say("bob sent rust late");
+            }
+            "retry" => {
+                client.sync_once(settings.clone()).await?;
+                let raw = waiting.as_ref().expect("wait comes before retry");
+                let event = vault.decrypt_event(raw.cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(), None).await?;
+                show(&event);
+                say("bob retried");
+            }
+            "quit" => break,
+            other => {
+                eprintln!("unknown step {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn open(counter: &Counter, dir: &Path) -> matrix_sdk::Result<()> {
     let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("session.json")).unwrap()).unwrap();
     let session: MatrixSession = serde_json::from_value(saved["session"].clone()).unwrap();
@@ -278,8 +394,9 @@ fn main() {
             Some("open") | Some("e2ee-open") if args.len() == 3 => open(&counter, Path::new(&args[2])).await,
             Some("e2ee") if args.len() == 4 => e2ee(&counter, &args[2], Path::new(&args[3])).await,
             Some("interop") if args.len() == 4 => interop(&args[2], Path::new(&args[3])).await,
+            Some("interop-late") if args.len() == 4 => interop_late(&args[2], Path::new(&args[3])).await,
             _ => {
-                eprintln!("usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | interop URL DIR", args[0]);
+                eprintln!("usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | interop URL DIR | interop-late URL DIR", args[0]);
                 std::process::exit(2);
             }
         }
