@@ -1,0 +1,6 @@
+/* The symbols of libmatrix-sdk.so: the header's functions, and none of
+ * the SQLite inside it, which a program may also link in its own version. */
+MATRIX_SDK_0 {
+    global: matrix_*;
+    local: *;
+};

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Builds tests/c/smoke.c with `zig cc` against the installed header and
+# library, once linked to the shared library and once to the static one,
+# and runs each against the fake homeserver. Run it from the repository's
+# root. The binaries go to .zig-cache/c-smoke.
+set -eu
+zig build
+out=.zig-cache/c-smoke
+mkdir -p "$out"
+pc=zig-out/lib/pkgconfig/matrix-sdk.pc
+lib=$(cd zig-out/lib && pwd)
+
+# shellcheck disable=SC2046 # pkg-config prints flags to split.
+zig cc -o "$out/smoke-shared" tests/c/smoke.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
+# shellcheck disable=SC2046
+zig cc -o "$out/smoke-static" tests/c/smoke.c $(pkg-config --cflags "$pc") \
+    "$lib/libmatrix-sdk.a" "$lib/libsqlite3.a" $(pkg-config --static --libs-only-l "$pc" | sed 's/-lmatrix-sdk//; s/-lsqlite3//')
+
+fifo="$out/fake.out"
+rm -f "$fifo"
+zig-out/bin/matrix-fake > "$fifo" &
+fake=$!
+trap 'kill $fake 2>/dev/null' EXIT
+until grep -q listening "$fifo" 2>/dev/null; do sleep 0.1; done
+url=$(sed -n 's/^listening on //p' "$fifo")
+
+echo "== shared: ldd names libmatrix-sdk"
+ldd "$out/smoke-shared" | grep matrix-sdk
+"$out/smoke-shared" "$url" alice wonderland
+echo "== static: no libmatrix-sdk to load"
+ldd "$out/smoke-static" | grep -c matrix-sdk || true
+"$out/smoke-static" "$url" alice wonderland

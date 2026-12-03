@@ -1,0 +1,434 @@
+//! The C API of `include/matrix-sdk.h`, over `Client`. Each function here
+//! has a Zig name and is exported under the header's name, which carries
+//! the library's prefix, as `lib/c.zig` of Zig's own libc exports its
+//! functions with `@export` under their C names. Unlike `lib/c.zig`, the
+//! symbols are strong and visible, since they are the library's interface.
+//!
+//! A `matrix_client` is a `Handle`: the client, the `Io` it runs on, and
+//! the buffers that hold the strings it lends to C.
+
+const std = @import("std");
+const Io = std.Io;
+const matrix = @import("matrix.zig");
+const Client = matrix.Client;
+const Room = matrix.Room;
+const Store = matrix.Store;
+const What = matrix.Changes.What;
+
+const gpa = std.heap.c_allocator;
+
+const Handle = struct {
+    threaded: Io.Threaded,
+    client: Client,
+    /// The last failure, as `lastError` returns it.
+    error_text: Io.Writer.Allocating,
+    /// A display name.
+    text: Io.Writer.Allocating,
+    /// The bytes of the last download.
+    media: Io.Writer.Allocating,
+
+    /// Records `err` for `lastError` and returns its status.
+    fn fail(h: *Handle, err: anyerror) Status {
+        const status = statusOf(err);
+        h.error_text.clearRetainingCapacity();
+        const w = &h.error_text.writer;
+        const d = &h.client.diagnostics;
+        const from_server = switch (status) {
+            .unauthorized, .forbidden, .not_found, .rate_limited, .server => d.status != 0,
+            else => false,
+        };
+        (if (from_server) w.print("{f}", .{d}) else w.writeAll(@errorName(err))) catch {};
+        return status;
+    }
+};
+
+pub const Status = enum(c_int) {
+    ok = 0,
+    out_of_memory = 1,
+    invalid_argument = 2,
+    no_homeserver = 3,
+    not_logged_in = 4,
+    unauthorized = 5,
+    forbidden = 6,
+    not_found = 7,
+    rate_limited = 8,
+    server = 9,
+    network = 10,
+    store = 11,
+    other = 12,
+};
+
+fn statusOf(err: anyerror) Status {
+    return switch (err) {
+        error.OutOfMemory, error.WriteFailed => .out_of_memory,
+        error.NoHomeserver => .no_homeserver,
+        error.NotLoggedIn => .not_logged_in,
+        error.Unauthorized => .unauthorized,
+        error.Forbidden => .forbidden,
+        error.NotFound, error.UnknownRoom => .not_found,
+        error.RateLimited => .rate_limited,
+        error.ServerError, error.BadResponse, error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken => .server,
+        error.InvalidUrl => .invalid_argument,
+        error.ConnectionRefused,
+        error.ConnectionResetByPeer,
+        error.ConnectionTimedOut,
+        error.NetworkUnreachable,
+        error.HostUnreachable,
+        error.UnknownHostName,
+        error.TemporaryNameServerFailure,
+        error.NameServerFailure,
+        error.HostLacksNetworkAddresses,
+        error.TlsInitializationFailed,
+        error.ReadFailed,
+        error.EndOfStream,
+        error.HttpConnectionClosing,
+        => .network,
+        else => if (isIn(Store.Error, err)) .store else .other,
+    };
+}
+
+fn isIn(comptime E: type, err: anyerror) bool {
+    const names = @typeInfo(E).error_set.error_names orelse return false;
+    for (names) |name| {
+        if (std.mem.eql(u8, name, @errorName(err))) return true;
+    }
+    return false;
+}
+
+pub const String = extern struct {
+    ptr: [*]const u8,
+    len: usize,
+
+    const empty: String = .of("");
+
+    fn of(s: []const u8) String {
+        return .{ .ptr = s.ptr, .len = s.len };
+    }
+
+    fn ofOptional(s: ?[]const u8) String {
+        return .of(s orelse "");
+    }
+};
+
+pub const ClientOptions = extern struct {
+    store_path: ?[*:0]const u8,
+    homeserver: ?[*:0]const u8,
+    timeline_limit: u32,
+    load_all_members: bool,
+    relaxed_durability: bool,
+};
+
+fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const o: ClientOptions = if (options) |p| p.* else std.mem.zeroes(ClientOptions);
+    const h = gpa.create(Handle) catch return .out_of_memory;
+    h.threaded = .init(gpa, .{});
+    // The client is started in place, since the `Io` it keeps points at
+    // `threaded`, and a client that has made a request must not move.
+    h.client = Client.init(gpa, h.threaded.io(), .{
+        .store_path = if (o.store_path) |p| std.mem.span(p) else ":memory:",
+        .homeserver = if (o.homeserver) |p| std.mem.span(p) else null,
+        .timeline_limit = if (o.timeline_limit == 0) 50 else o.timeline_limit,
+        .lazy_load_members = !o.load_all_members,
+        .durability = if (o.relaxed_durability) .normal else .full,
+    }) catch |err| {
+        h.threaded.deinit();
+        gpa.destroy(h);
+        return statusOf(err);
+    };
+    h.error_text = .init(gpa);
+    h.text = .init(gpa);
+    h.media = .init(gpa);
+    out.* = h;
+    return .ok;
+}
+
+fn clientFree(handle: ?*Handle) callconv(.c) void {
+    const h = handle orelse return;
+    h.client.deinit();
+    h.error_text.deinit();
+    h.text.deinit();
+    h.media.deinit();
+    h.threaded.deinit();
+    gpa.destroy(h);
+}
+
+fn lastError(h: *const Handle) callconv(.c) String {
+    return .of(h.error_text.writer.buffered());
+}
+
+fn discover(h: *Handle, server_name: [*:0]const u8) callconv(.c) Status {
+    h.client.discover(std.mem.span(server_name)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn login(h: *Handle, user: [*:0]const u8, password: [*:0]const u8) callconv(.c) Status {
+    h.client.login(.{ .user = std.mem.span(user), .password = std.mem.span(password) }) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn logout(h: *Handle) callconv(.c) Status {
+    h.client.logout() catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn isLoggedIn(h: *const Handle) callconv(.c) bool {
+    return h.client.isLoggedIn();
+}
+
+fn userId(h: *const Handle) callconv(.c) String {
+    return .ofOptional(h.client.user_id);
+}
+
+pub const Change = extern struct {
+    room: *Room,
+    what: u32,
+    new_events: u32,
+};
+
+comptime {
+    // The header's MATRIX_CHANGE_ flags are the bits of `What`.
+    std.debug.assert(@as(u16, @bitCast(What{ .joined = true })) == 1 << 0);
+    std.debug.assert(@as(u16, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
+    std.debug.assert(@as(u16, @bitCast(What{ .account_data = true })) == 1 << 10);
+}
+
+fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
+    _ = h.client.sync(.{ .timeout_ms = timeout_ms }) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn changeCount(h: *const Handle) callconv(.c) usize {
+    return h.client.changes.rooms.items.len;
+}
+
+fn changeAt(h: *const Handle, index: usize, result: ?*Change) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const rooms = h.client.changes.rooms.items;
+    if (index >= rooms.len) return .invalid_argument;
+    const change = rooms[index];
+    out.* = .{
+        .room = change.room,
+        .what = @as(u16, @bitCast(change.what)),
+        .new_events = change.new_events,
+    };
+    return .ok;
+}
+
+fn roomCount(h: *const Handle) callconv(.c) usize {
+    return h.client.rooms.count();
+}
+
+fn roomAt(h: *const Handle, index: usize) callconv(.c) ?*Room {
+    const rooms = h.client.rooms.values();
+    return if (index < rooms.len) rooms[index] else null;
+}
+
+fn getRoom(h: *const Handle, room_id: [*:0]const u8) callconv(.c) ?*Room {
+    return h.client.getRoom(std.mem.span(room_id));
+}
+
+pub const Membership = enum(c_int) { join = 0, invite = 1, leave = 2, knock = 3, ban = 4 };
+
+pub const RoomInfo = extern struct {
+    id: String,
+    name: String,
+    topic: String,
+    avatar_url: String,
+    canonical_alias: String,
+    membership: Membership,
+    is_encrypted: bool,
+    joined_member_count: u32,
+    invited_member_count: u32,
+    notification_count: u32,
+    highlight_count: u32,
+    timeline_len: usize,
+};
+
+fn roomGetInfo(room: *const Room, result: ?*RoomInfo) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    out.* = .{
+        .id = .of(room.id),
+        .name = .ofOptional(room.name),
+        .topic = .ofOptional(room.topic),
+        .avatar_url = .ofOptional(room.avatar_url),
+        .canonical_alias = .ofOptional(room.canonical_alias),
+        .membership = switch (room.membership) {
+            .join => .join,
+            .invite => .invite,
+            .leave => .leave,
+            .knock => .knock,
+            .ban => .ban,
+        },
+        .is_encrypted = room.isEncrypted(),
+        .joined_member_count = room.joined_member_count,
+        .invited_member_count = room.invited_member_count,
+        .notification_count = room.notification_count,
+        .highlight_count = room.highlight_count,
+        .timeline_len = room.timeline.len(),
+    };
+    return .ok;
+}
+
+fn roomDisplayName(h: *Handle, room: *const Room, result: ?*String) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    h.text.clearRetainingCapacity();
+    room.writeDisplayName(&h.text.writer) catch return h.fail(error.OutOfMemory);
+    out.* = .of(h.text.written());
+    return .ok;
+}
+
+fn loadRoom(h: *Handle, room: *Room) callconv(.c) Status {
+    h.client.load(room) catch |err| return h.fail(err);
+    return .ok;
+}
+
+pub const SendState = enum(c_int) { remote = 0, sending = 1, sent = 2, failed = 3 };
+pub const Relation = enum(c_int) { none = 0, annotation = 1, replace = 2, thread = 3, reply = 4, other = 5 };
+
+pub const TimelineItem = extern struct {
+    event_id: String,
+    type: String,
+    sender: String,
+    state_key: String,
+    has_state_key: bool,
+    content: String,
+    raw: String,
+    transaction_id: String,
+    origin_server_ts: i64,
+    relation: Relation,
+    relates_to: String,
+    relation_key: String,
+    send_state: SendState,
+    is_redacted: bool,
+    is_encrypted: bool,
+};
+
+fn timelineLen(room: *const Room) callconv(.c) usize {
+    return room.timeline.len();
+}
+
+fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    if (index >= room.timeline.len()) return .invalid_argument;
+    const e = room.timeline.get(index);
+    out.* = .{
+        .event_id = .of(e.id),
+        .type = .of(e.type),
+        .sender = .of(e.sender),
+        .state_key = .ofOptional(e.state_key),
+        .has_state_key = e.state_key != null,
+        .content = .of(e.content),
+        .raw = .of(e.raw),
+        .transaction_id = .of(e.transaction_id),
+        .origin_server_ts = e.origin_server_ts,
+        .relation = switch (e.relation.kind) {
+            .none => .none,
+            .annotation => .annotation,
+            .replace => .replace,
+            .thread => .thread,
+            .reply => .reply,
+            .other => .other,
+        },
+        .relates_to = .of(e.relation.event_id),
+        .relation_key = .of(e.relation.key),
+        .send_state = switch (e.send_state) {
+            .remote => .remote,
+            .sending => .sending,
+            .sent => .sent,
+            .failed => .failed,
+        },
+        .is_redacted = e.is_redacted,
+        .is_encrypted = e.isEncrypted(),
+    };
+    return .ok;
+}
+
+fn paginateBack(h: *Handle, room: *Room, limit: u32, count: ?*u32, is_start: ?*bool) callconv(.c) Status {
+    const page = h.client.paginateBack(room, limit) catch |err| return h.fail(err);
+    if (count) |p| p.* = @intCast(page.count);
+    if (is_start) |p| p.* = page.is_start;
+    return .ok;
+}
+
+fn optionalSpan(s: ?[*:0]const u8) ?[]const u8 {
+    return if (s) |p| std.mem.span(p) else null;
+}
+
+fn sendText(h: *Handle, room: *Room, body: [*:0]const u8, transaction_id: ?[*:0]const u8, event_id: ?*String) callconv(.c) Status {
+    const id = h.client.sendText(room, std.mem.span(body), .{ .transaction_id = optionalSpan(transaction_id) }) catch |err| return h.fail(err);
+    if (event_id) |p| p.* = .of(id);
+    return .ok;
+}
+
+fn react(h: *Handle, room: *Room, event_id: [*:0]const u8, key: [*:0]const u8, reaction_id: ?*String) callconv(.c) Status {
+    const id = h.client.react(room, std.mem.span(event_id), std.mem.span(key)) catch |err| return h.fail(err);
+    if (reaction_id) |p| p.* = .of(id);
+    return .ok;
+}
+
+fn redact(h: *Handle, room: *Room, event_id: [*:0]const u8, reason: ?[*:0]const u8, redaction_id: ?*String) callconv(.c) Status {
+    const id = h.client.redact(room, std.mem.span(event_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    if (redaction_id) |p| p.* = .of(id);
+    return .ok;
+}
+
+fn sendReadReceipt(h: *Handle, room: *Room, event_id: [*:0]const u8) callconv(.c) Status {
+    h.client.sendReadReceipt(room, std.mem.span(event_id)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn download(h: *Handle, uri: [*:0]const u8, width: u32, height: u32, bytes: ?*String, content_type: ?*String) callconv(.c) Status {
+    h.media.clearRetainingCapacity();
+    const w = &h.media.writer;
+    const media = (if (width != 0 and height != 0)
+        h.client.downloadThumbnail(std.mem.span(uri), .{ .width = width, .height = height }, w)
+    else
+        h.client.download(std.mem.span(uri), w)) catch |err| return h.fail(err);
+    if (bytes) |p| p.* = .of(h.media.written());
+    if (content_type) |p| p.* = .of(media.content_type);
+    return .ok;
+}
+
+comptime {
+    for (.{
+        .{ &clientNew, "matrix_client_new" },
+        .{ &clientFree, "matrix_client_free" },
+        .{ &lastError, "matrix_client_last_error" },
+        .{ &discover, "matrix_client_discover" },
+        .{ &login, "matrix_client_login" },
+        .{ &logout, "matrix_client_logout" },
+        .{ &isLoggedIn, "matrix_client_is_logged_in" },
+        .{ &userId, "matrix_client_user_id" },
+        .{ &sync, "matrix_client_sync" },
+        .{ &changeCount, "matrix_client_change_count" },
+        .{ &changeAt, "matrix_client_change_at" },
+        .{ &roomCount, "matrix_client_room_count" },
+        .{ &roomAt, "matrix_client_room_at" },
+        .{ &getRoom, "matrix_client_get_room" },
+        .{ &roomGetInfo, "matrix_room_get_info" },
+        .{ &roomDisplayName, "matrix_client_room_display_name" },
+        .{ &loadRoom, "matrix_client_load_room" },
+        .{ &timelineLen, "matrix_room_timeline_len" },
+        .{ &timelineItem, "matrix_room_timeline_item" },
+        .{ &paginateBack, "matrix_client_paginate_back" },
+        .{ &sendText, "matrix_client_send_text" },
+        .{ &react, "matrix_client_react" },
+        .{ &redact, "matrix_client_redact" },
+        .{ &sendReadReceipt, "matrix_client_send_read_receipt" },
+        .{ &download, "matrix_client_download" },
+    }) |entry| @export(entry[0], .{ .name = entry[1] });
+}
+
+test "a client without a homeserver says so through the C API" {
+    var h: *Handle = undefined;
+    try std.testing.expectEqual(Status.ok, clientNew(null, &h));
+    defer clientFree(h);
+    try std.testing.expect(!isLoggedIn(h));
+    try std.testing.expectEqual(@as(usize, 0), roomCount(h));
+    try std.testing.expectEqual(null, roomAt(h, 0));
+    try std.testing.expectEqual(Status.no_homeserver, login(h, "alice", "wonderland"));
+    const e = lastError(h);
+    try std.testing.expectEqualStrings("NoHomeserver", e.ptr[0..e.len]);
+    try std.testing.expectEqual(Status.invalid_argument, clientNew(null, null));
+}
