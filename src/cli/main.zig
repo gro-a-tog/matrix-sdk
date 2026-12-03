@@ -1,0 +1,136 @@
+//! A small Matrix client on the command line. It keeps its session and
+//! rooms in a store file, so each command is one run of the program:
+//!
+//!     matrix [--store PATH] [--homeserver URL] login USER PASSWORD
+//!     matrix [--store PATH] sync [--timeout MS]
+//!     matrix [--store PATH] rooms
+//!     matrix [--store PATH] timeline ROOM [COUNT]
+//!     matrix [--store PATH] send ROOM TEXT
+//!     matrix [--store PATH] logout
+//!
+//! The store is `matrix.db` unless `--store` names another. `rooms` reads
+//! the store alone and sends no request. `timeline` prints the newest
+//! COUNT events of ROOM, 20 by default, from the store and then from the
+//! server.
+//!
+//! Modelled on the `main` of `matrix-fake`, which takes
+//! `std.process.Init` and writes to a streaming `std.Io.File` writer.
+
+const std = @import("std");
+const matrix = @import("matrix");
+
+const Command = enum { login, sync, rooms, timeline, send, logout };
+
+pub fn main(init: std.process.Init) !void {
+    const gpa = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var options: matrix.Client.Options = .{ .store_path = "matrix.db" };
+    var i: usize = 1;
+    while (i + 1 < args.len and std.mem.startsWith(u8, args[i], "--")) : (i += 2) {
+        if (std.mem.eql(u8, args[i], "--store")) {
+            options.store_path = args[i + 1];
+        } else if (std.mem.eql(u8, args[i], "--homeserver")) {
+            options.homeserver = args[i + 1];
+        } else usage(args[0]);
+    }
+    if (i == args.len) usage(args[0]);
+    const command = std.meta.stringToEnum(Command, args[i]) orelse usage(args[0]);
+    const rest = args[i + 1 ..];
+
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
+    const out = &stdout.interface;
+    defer out.flush() catch {};
+
+    var client = try matrix.Client.init(gpa, io, options);
+    defer client.deinit();
+    run(&client, command, rest, out) catch |err| {
+        out.flush() catch {};
+        if (err == error.Usage) usage(args[0]);
+        if (client.diagnostics.status != 0) {
+            std.process.fatal("{t} failed: {t} ({f})", .{ command, err, client.diagnostics });
+        }
+        std.process.fatal("{t} failed: {t}", .{ command, err });
+    };
+}
+
+fn run(client: *matrix.Client, command: Command, args: []const [:0]const u8, out: *std.Io.Writer) !void {
+    switch (command) {
+        .login => {
+            if (args.len != 2) return error.Usage;
+            try client.login(.{ .user = args[0], .password = args[1] });
+            try out.print("logged in as {s}, device {s}\n", .{ client.user_id.?, client.device_id.? });
+        },
+        .sync => {
+            var timeout_ms: u32 = 0;
+            if (args.len == 2 and std.mem.eql(u8, args[0], "--timeout")) {
+                timeout_ms = try std.fmt.parseInt(u32, args[1], 10);
+            } else if (args.len != 0) return error.Usage;
+            const changes = try client.sync(.{ .timeout_ms = timeout_ms });
+            try out.print("{s} sync: {d} rooms changed\n", .{ if (changes.is_initial) "first" else "incremental", changes.rooms.items.len });
+            for (changes.rooms.items) |change| {
+                try out.print("  {s}  {f}: {f}", .{ change.room.id, change.room, change.what });
+                if (change.new_events != 0) try out.print(", {d} new events", .{change.new_events});
+                try out.writeByte('\n');
+            }
+        },
+        .rooms => {
+            if (args.len != 0) return error.Usage;
+            for (client.rooms.values()) |room| {
+                // A name made of members' names needs the members, which
+                // the store gives only to a loaded room.
+                try client.load(room);
+                try out.print("{s}  {f}  {t}", .{ room.id, room, room.membership });
+                if (room.isEncrypted()) try out.writeAll("  encrypted");
+                if (room.notification_count != 0) try out.print("  {d} unread", .{room.notification_count});
+                try out.writeByte('\n');
+            }
+        },
+        .timeline => {
+            if (args.len != 1 and args.len != 2) return error.Usage;
+            const room = client.getRoom(args[0]) orelse return error.UnknownRoom;
+            const count = if (args.len == 2) try std.fmt.parseInt(usize, args[1], 10) else 20;
+            try client.load(room);
+            while (room.timeline.len() < count) {
+                const page = try client.paginateBack(room, count - room.timeline.len());
+                if (page.is_start or page.count == 0) break;
+            }
+            const len = room.timeline.len();
+            for (len -| count..len) |index| try printEntry(out, room.timeline.get(index));
+        },
+        .send => {
+            if (args.len != 2) return error.Usage;
+            const room = client.getRoom(args[0]) orelse return error.UnknownRoom;
+            const event_id = try client.sendText(room, args[1], .{});
+            try out.print("sent {s}\n", .{event_id});
+        },
+        .logout => {
+            if (args.len != 0) return error.Usage;
+            try client.logout();
+            try out.writeAll("logged out\n");
+        },
+    }
+}
+
+fn printEntry(out: *std.Io.Writer, e: matrix.room.Timeline.Entry) !void {
+    var buffer: [512]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buffer);
+    try out.print("{d}  {s}  ", .{ e.origin_server_ts, e.sender });
+    if (e.is_redacted) return out.writeAll("(redacted)\n");
+    if (e.isEncrypted()) return out.writeAll("(encrypted)\n");
+    if (e.state_key != null) return out.print("* {s}\n", .{e.type});
+    if (std.mem.eql(u8, e.type, "m.room.message")) {
+        const body = matrix.json.findString(e.content, &.{"body"}, fba.allocator()) catch null;
+        return out.print("{s}\n", .{body orelse "(no body)"});
+    }
+    if (std.mem.eql(u8, e.type, "m.reaction")) return out.print("reacts {s} to {s}\n", .{ e.relation.key, e.relation.event_id });
+    try out.print("({s})\n", .{e.type});
+}
+
+fn usage(argv0: []const u8) noreturn {
+    std.process.fatal(
+        \\usage: {s} [--store PATH] [--homeserver URL] COMMAND
+        \\  login USER PASSWORD | sync [--timeout MS] | rooms | timeline ROOM [COUNT] | send ROOM TEXT | logout
+    , .{argv0});
+}

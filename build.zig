@@ -82,6 +82,18 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&runEachTime(b, client_tests).step);
 
+    const cli = b.addExecutable(.{
+        .name = "matrix",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "matrix", .module = matrix }},
+        }),
+    });
+    b.installArtifact(cli);
+    b.step("cli", "Build the command-line client into zig-out/bin").dependOn(&b.addInstallArtifact(cli, .{}).step);
+
     const fake_exe = b.addExecutable(.{
         .name = "matrix-fake",
         .root_module = b.createModule(.{

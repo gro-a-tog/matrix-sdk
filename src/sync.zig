@@ -60,6 +60,19 @@ pub const Changes = struct {
         pub fn merge(a: What, b: What) What {
             return @bitCast(@as(u16, @bitCast(a)) | @as(u16, @bitCast(b)));
         }
+
+        /// Writes the names of the flags that are set, joined by commas.
+        pub fn format(what: What, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            var is_first = true;
+            inline for (comptime std.meta.fieldNames(What)) |name| {
+                if (comptime name[0] == '_') continue;
+                if (@field(what, name)) {
+                    if (!is_first) try w.writeByte(',');
+                    is_first = false;
+                    try w.writeAll(name);
+                }
+            }
+        }
     };
 
     pub fn deinit(changes: *Changes, gpa: Allocator) void {
@@ -323,4 +336,11 @@ test Parser {
     try std.testing.expectEqualStrings("s2", next_batch.?);
     try std.testing.expectEqual(@as(usize, 2), sink.rooms);
     try std.testing.expectEqual(@as(usize, 1), sink.account_data);
+}
+
+test "What.format" {
+    var buffer: [64]u8 = undefined;
+    const what: Changes.What = .{ .timeline = true, .receipts = true };
+    try std.testing.expectEqualStrings("timeline,receipts", try std.mem.print(&buffer, "{f}", .{what}));
+    try std.testing.expectEqualStrings("", try std.mem.print(&buffer, "{f}", .{Changes.What{}}));
 }
