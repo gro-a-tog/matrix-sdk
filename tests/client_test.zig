@@ -326,8 +326,11 @@ test "a sent message shows at once, then once after the sync" {
     try expectEqual(matrix.room.Timeline.SendState.sent, echo.send_state);
     try expectEqualStrings(sent, echo.id);
 
+    // The sync brings the event with the transaction id, which turns the
+    // echo into the server's event.
     const changes = try c.sync(.{});
-    try expectEqual(@as(u32, 1), changes.get(chat).?.new_events);
+    const change = changes.get(chat) orelse return error.EchoNotReplaced;
+    try expectEqual(@as(u32, 1), change.new_events);
     try expectEqual(before + 1, chat.timeline.len());
     try expectEqual(@as(usize, 1), countEvent(chat, sent));
     try expectEqual(matrix.room.Timeline.SendState.remote, chat.timeline.last().?.send_state);
