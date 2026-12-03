@@ -105,6 +105,40 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(fake_exe);
     b.step("fake", "Build the fake homeserver into zig-out/bin").dependOn(&b.addInstallArtifact(fake_exe, .{}).step);
+
+    // The benchmark: the Zig harness and the fake homeserver built fast,
+    // and matrix-rust-sdk's harness built by cargo in bench/rival/target.
+    // No other step depends on this one, so only it builds the rival.
+    const bench_step = b.step("bench", "Build the benchmark's programs into zig-out/bench, and the rival with cargo");
+    const bench_bindings = b.dependency("sqlite_bindings", .{ .target = target, .optimize = .fast });
+    const bench_matrix = b.createModule(.{
+        .root_source_file = b.path("src/matrix.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+        .imports = &.{.{ .name = "sqlite", .module = bench_bindings.module("sqlite") }},
+    });
+    const bench_fake = b.createModule(.{ .root_source_file = b.path("src/fake/root.zig"), .target = target, .optimize = .fast });
+    const bench_dir: std.Build.InstallDir = .{ .custom = "bench" };
+    for ([_]struct { []const u8, []const u8, []const u8, *std.Build.Module }{
+        .{ "matrix-bench", "bench/main.zig", "matrix", bench_matrix },
+        .{ "matrix-fake", "src/fake/main.zig", "fake", bench_fake },
+    }) |program| {
+        const exe = b.addExecutable(.{
+            .name = program[0],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(program[1]),
+                .target = target,
+                .optimize = .fast,
+                .imports = &.{.{ .name = program[2], .module = program[3] }},
+            }),
+        });
+        bench_step.dependOn(&b.addInstallArtifact(exe, .{ .dest_dir = .{ .override = bench_dir } }).step);
+    }
+    const cargo = b.addSystemCommand(&.{ "cargo", "build", "--release", "--quiet", "--manifest-path" });
+    cargo.addFileArg(b.path("bench/rival/Cargo.toml"));
+    cargo.has_side_effects = true;
+    bench_step.dependOn(&cargo.step);
 }
 
 /// A run of `tests` that goes again each time it is asked and prints its
