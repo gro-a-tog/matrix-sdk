@@ -59,7 +59,10 @@ pub const Changes = struct {
         account_data: bool = false,
         /// Events that waited for their room key decrypted.
         decrypted: bool = false,
-        _: u4 = 0,
+        /// Events that wait for their room key learnt that its sender
+        /// withheld it, and why.
+        withheld: bool = false,
+        _: u3 = 0,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;

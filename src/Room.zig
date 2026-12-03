@@ -64,6 +64,10 @@ is_loaded: bool = false,
 has_all_members: bool = false,
 /// Where the room's entry is in the changes of the sync being processed.
 change_index: ?u32 = null,
+/// The Megolm sessions, in base64, that the store records events of the
+/// room as waiting for, as far as this client wrote or found them, so
+/// that a sync of many waiting events writes one row for each session.
+waiting_sessions: std.ArrayList([43]u8) = .empty,
 
 pub const Membership = enum(u8) {
     join,
@@ -129,6 +133,7 @@ pub fn deinit(room: *Room, gpa: Allocator) void {
     }
     room.account_data.deinit(gpa);
     room.timeline.deinit(gpa);
+    room.waiting_sessions.deinit(gpa);
     gpa.destroy(room);
 }
 
