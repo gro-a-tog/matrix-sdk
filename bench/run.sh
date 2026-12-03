@@ -20,8 +20,10 @@
 # matrix-sdk's e2e-encryption, and matrix-bench gives its client a pickle
 # key.
 #
-# Build with `-Dolm-src=DIR` by setting ZIG_BUILD_FLAGS, as when olm's
-# own checkout is in the middle of a change.
+# To measure against another checkout of olm, such as a branch, run this
+# script in a worktree of this repository whose sibling `olm` is that
+# checkout: build.zig.zon names olm by the path ../olm, and `zig build
+# --fork` replaces only a dependency that has a hash.
 set -eu
 rounds=${1:-5}
 out=${2:-.verify/bench/$(date +%Y%m%d-%H%M%S)}

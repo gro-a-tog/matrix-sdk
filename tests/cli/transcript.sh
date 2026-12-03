@@ -5,8 +5,7 @@
 # logout; then bob and alice as devices with pickle keys, one from a file
 # and one from the environment, sending and decrypting in the encrypted
 # room. Run it from the repository's root; any arguments go to
-# `zig build`, such as -Dolm-src=DIR. The stores go to a fresh directory
-# under .zig-cache.
+# `zig build`. The stores go to a fresh directory under .zig-cache.
 set -u
 zig build "$@" || exit 1
 dir=.zig-cache/cli-transcript
