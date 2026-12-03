@@ -65,7 +65,7 @@ pub const Device = struct {
 pub const OneTimeKey = struct { id: []const u8, json: []const u8 };
 
 /// A message for one device: the whole event, as JSON.
-pub const ToDevice = struct { pos: u64, user_id: []const u8, device_id: []const u8, json: []const u8 };
+pub const ToDevice = struct { pos: u64, sender: []const u8, user_id: []const u8, device_id: []const u8, json: []const u8 };
 
 pub const KeyChange = struct { pos: u64, user_id: []const u8 };
 
@@ -450,16 +450,26 @@ pub fn sendToDevice(world: *World, sender: []const u8, event_type: []const u8, u
     w.writer.writeByte('}') catch return error.OutOfMemory;
     const json = w.written();
     const user = try world.dupe(user_id);
+    const from = try world.dupe(sender);
     if (!std.mem.eql(u8, device_id, "*")) {
         world.stream += 1;
-        try world.to_device.append(world.gpa, .{ .pos = world.stream, .user_id = user, .device_id = try world.dupe(device_id), .json = json });
+        try world.to_device.append(world.gpa, .{ .pos = world.stream, .sender = from, .user_id = user, .device_id = try world.dupe(device_id), .json = json });
         return;
     }
     for (world.devices.items) |d| {
         if (!std.mem.eql(u8, d.user_id, user_id)) continue;
         world.stream += 1;
-        try world.to_device.append(world.gpa, .{ .pos = world.stream, .user_id = user, .device_id = d.device_id, .json = json });
+        try world.to_device.append(world.gpa, .{ .pos = world.stream, .sender = from, .user_id = user, .device_id = d.device_id, .json = json });
     }
+}
+
+/// How many to-device messages `sender` has sent.
+pub fn countToDevice(world: *const World, sender: []const u8) usize {
+    var count: usize = 0;
+    for (world.to_device.items) |m| {
+        if (std.mem.eql(u8, m.sender, sender)) count += 1;
+    }
+    return count;
 }
 
 /// Records a `/sendToDevice` transaction, and returns whether it was done
@@ -592,6 +602,8 @@ pub const SyncRequest = struct {
     since: ?u64,
     timeline_limit: u32 = 10,
     lazy_load_members: bool = false,
+    /// Whether the filter lets any room through.
+    has_rooms: bool = true,
 };
 
 /// Whether a sync from `since` has anything to say to `session`.
@@ -628,7 +640,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
     try world.writeDeviceParts(w, request, scratch);
     try w.writeAll("\"rooms\":{\"join\":{");
     var first_room = true;
-    for (world.rooms.items) |room| {
+    if (request.has_rooms) for (world.rooms.items) |room| {
         const membership = room.membershipOf(user_id) orelse continue;
         if (!std.mem.eql(u8, membership, "join")) continue;
         if (!is_initial and !roomHasNews(room, user_id, since)) continue;
@@ -637,7 +649,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
         try writeString(w, room.id);
         try w.writeByte(':');
         try world.writeJoinedRoom(w, room, request, scratch);
-    }
+    };
     try w.writeAll("},\"invite\":{");
     first_room = true;
     for (world.rooms.items) |room| {

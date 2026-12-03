@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
 const World = @import("World.zig");
+const Bots = @import("Bots.zig");
 
 gpa: Allocator,
 io: Io,
@@ -33,6 +34,9 @@ last_since: ?u64 = null,
 sync_count: u32 = 0,
 /// Each request on one line, method and target, when not null.
 request_log: ?*Io.Writer = null,
+/// The other users' devices of the encrypted benchmark world, which
+/// `POST /_fake/share-room-keys` sends room keys from.
+bots: ?*Bots = null,
 
 const Connection = struct {
     stream: Io.net.Stream,
@@ -351,19 +355,31 @@ fn handleLogin(hs: *Homeserver, request: *http.Server.Request, body: []const u8,
 }
 
 /// What the client's filter asks of a sync.
-fn readFilter(gpa: Allocator, text: []const u8) struct { u32, bool } {
+/// What a sync's filter asks of the response.
+const SyncFilter = struct {
+    timeline_limit: u32 = 10,
+    lazy_load_members: bool = false,
+    /// False for a filter whose `room.rooms` is an empty list, which asks
+    /// for no room, as a client syncs only to send what it must first.
+    has_rooms: bool = true,
+};
+
+fn readFilter(gpa: Allocator, text: []const u8) SyncFilter {
     const Filter = struct {
         room: ?struct {
+            rooms: ?[]const []const u8 = null,
             timeline: ?struct { limit: ?u32 = null } = null,
             state: ?struct { lazy_load_members: ?bool = null } = null,
         } = null,
     };
-    const parsed = std.json.parseFromSlice(Filter, gpa, text, .{ .ignore_unknown_fields = true }) catch return .{ 10, false };
+    const parsed = std.json.parseFromSlice(Filter, gpa, text, .{ .ignore_unknown_fields = true }) catch return .{};
     defer parsed.deinit();
-    const room = parsed.value.room orelse return .{ 10, false };
-    const limit = if (room.timeline) |t| t.limit orelse 10 else 10;
-    const lazy = if (room.state) |s| s.lazy_load_members orelse false else false;
-    return .{ limit, lazy };
+    const room = parsed.value.room orelse return .{};
+    return .{
+        .timeline_limit = if (room.timeline) |t| t.limit orelse 10 else 10,
+        .lazy_load_members = if (room.state) |s| s.lazy_load_members orelse false else false,
+        .has_rooms = if (room.rooms) |r| r.len != 0 else true,
+    };
 }
 
 fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, session: World.Session, response: *Io.Writer.Allocating, scratch: *std.ArrayList([]const u8)) HandleError!void {
@@ -374,7 +390,7 @@ fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, se
     else
         null;
     const timeout_ms: u64 = if (target.param("timeout", &buffer)) |t| std.fmt.parseInt(u64, t, 10) catch 0 else 0;
-    const limit, const lazy = if (target.param("filter", &buffer)) |f| readFilter(hs.gpa, f) else .{ 10, false };
+    const filter: SyncFilter = if (target.param("filter", &buffer)) |f| readFilter(hs.gpa, f) else .{};
 
     hs.mutex.lockUncancelable(io);
     defer hs.mutex.unlock(io);
@@ -387,7 +403,7 @@ fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         }
     };
     response.clearRetainingCapacity();
-    try hs.world.writeSync(&response.writer, .{ .session = session, .since = since, .timeline_limit = limit, .lazy_load_members = lazy }, scratch);
+    try hs.world.writeSync(&response.writer, .{ .session = session, .since = since, .timeline_limit = filter.timeline_limit, .lazy_load_members = filter.lazy_load_members, .has_rooms = filter.has_rooms }, scratch);
     if (hs.drop_next_sync) {
         hs.drop_next_sync = false;
         // The head promises the whole body, and half of it comes.
@@ -615,8 +631,11 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 }
 
 /// The routes that drive the fake: `POST /_fake/inject?events=N&rooms=M`
-/// adds messages, and `POST /_fake/drop-next-sync` cuts the next sync's
-/// response in half.
+/// adds messages, `POST /_fake/drop-next-sync` cuts the next sync's
+/// response in half, and `POST /_fake/share-room-keys?user=ID` sends the
+/// room keys of the encrypted benchmark world to each device of the user
+/// that has uploaded its keys, and `GET /_fake/to-device-count?sender=ID`
+/// counts the to-device messages the user has sent.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/inject")) {
@@ -632,6 +651,28 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         defer hs.unlock();
         hs.drop_next_sync = true;
         return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/to-device-count")) {
+        var user_buffer: [256]u8 = undefined;
+        const sender = target.param("sender", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the sender");
+        const count = hs.lock().countToDevice(sender);
+        hs.unlock();
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/share-room-keys")) {
+        var user_buffer: [256]u8 = undefined;
+        const bots = hs.bots orelse return respondError(request, .not_found, "M_NOT_FOUND", "This world has no room keys to share");
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const world = hs.lock();
+        const count = bots.shareRoomKeys(world, hs.io, user_id) catch |err| {
+            hs.unlock();
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return respondError(request, .bad_request, "M_UNKNOWN", @errorName(err));
+        };
+        hs.unlock();
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"shared\":{d}}}", .{count}) catch unreachable, .ok);
     }
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized fake request");
 }

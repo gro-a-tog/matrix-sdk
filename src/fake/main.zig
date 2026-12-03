@@ -2,12 +2,13 @@
 //! 127.0.0.1, prints the line `listening on http://127.0.0.1:PORT`, and
 //! serves until it is killed.
 //!
-//!     matrix-fake [--port N] [--world small|bench] [--rooms N] [--messages N]
-//!                 [--deep-messages N] [--members N] [--log]
+//!     matrix-fake [--port N] [--world small|bench|bench-e2ee] [--rooms N]
+//!                 [--messages N] [--deep-messages N] [--members N] [--log]
 //!
 //! The small world is the tests' (alice, password "wonderland"). The bench
-//! world is the benchmark's, 500 rooms by default. `--log` prints each
-//! request.
+//! world is the benchmark's, 500 rooms by default, and the bench-e2ee world
+//! the encryption benchmark's, 50 encrypted rooms by default, whose other
+//! users' devices are `fake.Bots`. `--log` prints each request.
 
 const std = @import("std");
 const fake = @import("fake");
@@ -17,8 +18,10 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     var port: u16 = 0;
-    var is_bench = false;
+    const Kind = enum { small, bench, @"bench-e2ee" };
+    var kind: Kind = .small;
     var options: fake.World.BenchOptions = .{};
+    var e2ee_options: fake.Bots.Options = .{};
     var is_logging = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -33,22 +36,38 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, arg, "--port")) {
             port = std.fmt.parseInt(u16, value, 10) catch usage(args[0]);
         } else if (std.mem.eql(u8, arg, "--world")) {
-            if (std.mem.eql(u8, value, "bench")) is_bench = true else if (!std.mem.eql(u8, value, "small")) usage(args[0]);
+            kind = std.meta.stringToEnum(Kind, value) orelse usage(args[0]);
         } else if (std.mem.eql(u8, arg, "--rooms")) {
             options.rooms = std.fmt.parseInt(u32, value, 10) catch usage(args[0]);
+            e2ee_options.rooms = options.rooms;
         } else if (std.mem.eql(u8, arg, "--messages")) {
             options.messages = std.fmt.parseInt(u32, value, 10) catch usage(args[0]);
+            e2ee_options.messages = options.messages;
         } else if (std.mem.eql(u8, arg, "--deep-messages")) {
             options.deep_messages = std.fmt.parseInt(u32, value, 10) catch usage(args[0]);
+            e2ee_options.deep_messages = options.deep_messages;
         } else if (std.mem.eql(u8, arg, "--members")) {
             options.members = std.fmt.parseInt(u32, value, 10) catch usage(args[0]);
+            e2ee_options.members = options.members;
         } else usage(args[0]);
     }
 
-    var world = if (is_bench) try fake.World.initBench(gpa, options) else try fake.World.initSmall(gpa);
+    var bots: fake.Bots = .init(gpa);
+    defer bots.deinit();
+    var world = switch (kind) {
+        .small => try fake.World.initSmall(gpa),
+        .bench => try fake.World.initBench(gpa, options),
+        .@"bench-e2ee" => blk: {
+            var world: fake.World = .init(gpa);
+            errdefer world.deinit();
+            try bots.fillWorld(&world, io, e2ee_options);
+            break :blk world;
+        },
+    };
     defer world.deinit();
     const hs = try fake.Homeserver.start(gpa, io, &world, port);
     defer hs.stop();
+    if (kind == .@"bench-e2ee") hs.bots = &bots;
 
     var buffer: [256]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
@@ -60,5 +79,5 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(argv0: []const u8) noreturn {
-    std.process.fatal("usage: {s} [--port N] [--world small|bench] [--rooms N] [--messages N] [--deep-messages N] [--members N] [--log]", .{argv0});
+    std.process.fatal("usage: {s} [--port N] [--world small|bench|bench-e2ee] [--rooms N] [--messages N] [--deep-messages N] [--members N] [--log]", .{argv0});
 }
