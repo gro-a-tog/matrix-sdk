@@ -2,10 +2,13 @@
 # Drives the command-line client against the fake homeserver and prints
 # each command with what it printed: login, sync, rooms from the store, a
 # timeline, a send, the sync that brings its echo, an encrypted room, and
-# logout. Run it from the repository's root. The store goes to a fresh
-# directory under .zig-cache.
+# logout; then bob and alice as devices with pickle keys, one from a file
+# and one from the environment, sending and decrypting in the encrypted
+# room. Run it from the repository's root; any arguments go to
+# `zig build`, such as -Dolm-src=DIR. The stores go to a fresh directory
+# under .zig-cache.
 set -u
-zig build || exit 1
+zig build "$@" || exit 1
 dir=.zig-cache/cli-transcript
 rm -rf "$dir"
 mkdir -p "$dir"
@@ -31,3 +34,28 @@ step timeline '!garden:fake.local' 3
 step timeline '!vault:fake.local' 3
 step logout
 step sync
+
+# Two devices of end-to-end encryption.
+printf 'bob key\n' > "$dir/bob.key"
+bob() {
+    echo "\$ matrix --pickle-key-file bob.key $*"
+    zig-out/bin/matrix --store "$dir/bob.db" --pickle-key-file "$dir/bob.key" "$@" 2>&1
+    status=$?
+    [ "$status" -eq 0 ] || echo "(exit $status)"
+}
+alice() {
+    echo "\$ MATRIX_PICKLE_KEY=... matrix $*"
+    MATRIX_PICKLE_KEY='alice key' zig-out/bin/matrix --store "$dir/alice-e2ee.db" "$@" 2>&1
+    status=$?
+    [ "$status" -eq 0 ] || echo "(exit $status)"
+}
+bob --homeserver "$url" login bob builder
+bob sync
+alice --homeserver "$url" login alice wonderland
+alice sync
+alice send '!vault:fake.local' 'a secret from the command line'
+bob sync
+bob timeline '!vault:fake.local' 2
+bob send '!vault:fake.local' 'and one back'
+alice sync
+alice timeline '!vault:fake.local' 3

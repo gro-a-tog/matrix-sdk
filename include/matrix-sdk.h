@@ -6,6 +6,12 @@
  * rooms and their timelines in a SQLite store, so that a program shows its
  * rooms before the first sync returns.
  *
+ * Given a pickle key, a client is also a device of end-to-end encryption:
+ * it decrypts the events of encrypted rooms as they come, and encrypts
+ * what it sends there. It keeps its keys and sessions in the store,
+ * encrypted with the pickle key. Every other device counts as
+ * unverified.
+ *
  * Strings that the library returns are borrowed: a matrix_string points
  * into memory the client owns, is not terminated by a zero byte, and stays
  * valid until the next call that takes the client. Print one with
@@ -48,7 +54,12 @@ typedef enum matrix_status {
     MATRIX_ERROR_SERVER = 9,
     MATRIX_ERROR_NETWORK = 10,
     MATRIX_ERROR_STORE = 11,
-    MATRIX_ERROR_OTHER = 12
+    MATRIX_ERROR_OTHER = 12,
+    /* The room is encrypted, and the client was made with no pickle
+     * key. */
+    MATRIX_ERROR_NO_ENCRYPTION = 13,
+    /* The store's keys do not open with the pickle key given. */
+    MATRIX_ERROR_BAD_PICKLE_KEY = 14
 } matrix_status;
 
 typedef struct matrix_string {
@@ -72,6 +83,13 @@ typedef struct matrix_client_options {
      * the machine may lose the last sync, which the next sync brings
      * again. */
     bool relaxed_durability;
+    /* The key that encrypts the device's keys and sessions in the store,
+     * pickle_key_len bytes, which the client copies. NULL leaves
+     * end-to-end encryption off: encrypted events stay encrypted, and
+     * sending to an encrypted room fails with MATRIX_ERROR_NO_ENCRYPTION.
+     * The same key must open the same store each time. */
+    const uint8_t *pickle_key;
+    size_t pickle_key_len;
 } matrix_client_options;
 
 /* Opens the store and reads the session and the rooms from it. */
@@ -89,6 +107,9 @@ matrix_status matrix_client_login(matrix_client *client, const char *user, const
 matrix_status matrix_client_logout(matrix_client *client);
 bool matrix_client_is_logged_in(const matrix_client *client);
 matrix_string matrix_client_user_id(const matrix_client *client);
+/* The device's identity keys in unpadded base64, once the client has a
+ * session and a pickle key. Either pointer may be NULL. */
+matrix_status matrix_client_identity_keys(matrix_client *client, matrix_string *curve25519, matrix_string *ed25519);
 
 /* What changed in a room. */
 enum {
@@ -107,7 +128,10 @@ enum {
     MATRIX_CHANGE_RECEIPTS = 1u << 7,
     MATRIX_CHANGE_TYPING = 1u << 8,
     MATRIX_CHANGE_UNREAD = 1u << 9,
-    MATRIX_CHANGE_ACCOUNT_DATA = 1u << 10
+    MATRIX_CHANGE_ACCOUNT_DATA = 1u << 10,
+    /* Events the timeline held encrypted decrypted, as their room key
+     * came. */
+    MATRIX_CHANGE_DECRYPTED = 1u << 11
 };
 
 typedef struct matrix_change {
@@ -116,6 +140,8 @@ typedef struct matrix_change {
     uint32_t what;
     /* How many events the timeline gained. */
     uint32_t new_events;
+    /* How many events already in the timeline decrypted. */
+    uint32_t decrypted_events;
 } matrix_change;
 
 /* Asks the server for what happened since the last sync and files it.
@@ -147,7 +173,8 @@ typedef struct matrix_room_info {
     matrix_string avatar_url;
     matrix_string canonical_alias;
     matrix_membership membership;
-    /* Its events come encrypted, and the timeline keeps them so. */
+    /* Its events come encrypted, and a client with a pickle key decrypts
+     * them. */
     bool is_encrypted;
     uint32_t joined_member_count;
     uint32_t invited_member_count;
@@ -170,6 +197,18 @@ typedef enum matrix_send_state {
     MATRIX_SEND_STATE_SENT = 2,
     MATRIX_SEND_STATE_FAILED = 3
 } matrix_send_state;
+
+typedef enum matrix_encryption {
+    /* The event came in the clear. */
+    MATRIX_ENCRYPTION_NONE = 0,
+    /* It came encrypted, and type and content are what it decrypted to. */
+    MATRIX_ENCRYPTION_DECRYPTED = 1,
+    /* It came encrypted, and waits for the room key that decrypts it, or
+     * for a client with a pickle key. */
+    MATRIX_ENCRYPTION_MISSING_SESSION = 2,
+    /* It came encrypted and will not decrypt. */
+    MATRIX_ENCRYPTION_FAILED = 3
+} matrix_encryption;
 
 typedef enum matrix_relation {
     MATRIX_RELATION_NONE = 0,
@@ -202,8 +241,11 @@ typedef struct matrix_timeline_item {
     matrix_string relation_key;
     matrix_send_state send_state;
     bool is_redacted;
-    /* An m.room.encrypted event, kept as the server sent it. */
+    /* The event came encrypted: raw is the event as the server sent it,
+     * and encryption says whether type and content are what it decrypted
+     * to. */
     bool is_encrypted;
+    matrix_encryption encryption;
 } matrix_timeline_item;
 
 /* The items of a room's timeline, oldest first. */

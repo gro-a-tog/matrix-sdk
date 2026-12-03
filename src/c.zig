@@ -56,6 +56,8 @@ pub const Status = enum(c_int) {
     network = 10,
     store = 11,
     other = 12,
+    no_encryption = 13,
+    bad_pickle_key = 14,
 };
 
 fn statusOf(err: anyerror) Status {
@@ -69,6 +71,8 @@ fn statusOf(err: anyerror) Status {
         error.RateLimited => .rate_limited,
         error.ServerError, error.BadResponse, error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken => .server,
         error.InvalidUrl => .invalid_argument,
+        error.EncryptionUnavailable => .no_encryption,
+        error.BadPickleKey, error.AuthenticationFailed => .bad_pickle_key,
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
         error.ConnectionTimedOut,
@@ -116,6 +120,8 @@ pub const ClientOptions = extern struct {
     timeline_limit: u32,
     load_all_members: bool,
     relaxed_durability: bool,
+    pickle_key: ?[*]const u8,
+    pickle_key_len: usize,
 };
 
 fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Status {
@@ -131,6 +137,7 @@ fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Sta
         .timeline_limit = if (o.timeline_limit == 0) 50 else o.timeline_limit,
         .lazy_load_members = !o.load_all_members,
         .durability = if (o.relaxed_durability) .normal else .full,
+        .pickle_key = if (o.pickle_key) |p| p[0..o.pickle_key_len] else null,
     }) catch |err| {
         h.threaded.deinit();
         gpa.destroy(h);
@@ -180,10 +187,18 @@ fn userId(h: *const Handle) callconv(.c) String {
     return .ofOptional(h.client.user_id);
 }
 
+fn identityKeys(h: *Handle, curve25519: ?*String, ed25519: ?*String) callconv(.c) Status {
+    const keys = h.client.identityKeys() orelse return h.fail(if (h.client.crypto == null) error.EncryptionUnavailable else error.NotLoggedIn);
+    if (curve25519) |p| p.* = .of(keys.curve25519);
+    if (ed25519) |p| p.* = .of(keys.ed25519);
+    return .ok;
+}
+
 pub const Change = extern struct {
     room: *Room,
     what: u32,
     new_events: u32,
+    decrypted_events: u32,
 };
 
 comptime {
@@ -191,6 +206,7 @@ comptime {
     std.debug.assert(@as(u16, @bitCast(What{ .joined = true })) == 1 << 0);
     std.debug.assert(@as(u16, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
     std.debug.assert(@as(u16, @bitCast(What{ .account_data = true })) == 1 << 10);
+    std.debug.assert(@as(u16, @bitCast(What{ .decrypted = true })) == 1 << 11);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
@@ -211,6 +227,7 @@ fn changeAt(h: *const Handle, index: usize, result: ?*Change) callconv(.c) Statu
         .room = change.room,
         .what = @as(u16, @bitCast(change.what)),
         .new_events = change.new_events,
+        .decrypted_events = change.decrypted_events,
     };
     return .ok;
 }
@@ -284,6 +301,7 @@ fn loadRoom(h: *Handle, room: *Room) callconv(.c) Status {
 }
 
 pub const SendState = enum(c_int) { remote = 0, sending = 1, sent = 2, failed = 3 };
+pub const Encryption = enum(c_int) { none = 0, decrypted = 1, missing_session = 2, failed = 3 };
 pub const Relation = enum(c_int) { none = 0, annotation = 1, replace = 2, thread = 3, reply = 4, other = 5 };
 
 pub const TimelineItem = extern struct {
@@ -302,6 +320,7 @@ pub const TimelineItem = extern struct {
     send_state: SendState,
     is_redacted: bool,
     is_encrypted: bool,
+    encryption: Encryption,
 };
 
 fn timelineLen(room: *const Room) callconv(.c) usize {
@@ -340,6 +359,12 @@ fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callcon
         },
         .is_redacted = e.is_redacted,
         .is_encrypted = e.isEncrypted(),
+        .encryption = switch (e.encryption) {
+            .none => .none,
+            .decrypted => .decrypted,
+            .missing_session => .missing_session,
+            .failed => .failed,
+        },
     };
     return .ok;
 }
@@ -400,6 +425,7 @@ comptime {
         .{ &logout, "matrix_client_logout" },
         .{ &isLoggedIn, "matrix_client_is_logged_in" },
         .{ &userId, "matrix_client_user_id" },
+        .{ &identityKeys, "matrix_client_identity_keys" },
         .{ &sync, "matrix_client_sync" },
         .{ &changeCount, "matrix_client_change_count" },
         .{ &changeAt, "matrix_client_change_at" },
@@ -431,4 +457,23 @@ test "a client without a homeserver says so through the C API" {
     const e = lastError(h);
     try std.testing.expectEqualStrings("NoHomeserver", e.ptr[0..e.len]);
     try std.testing.expectEqual(Status.invalid_argument, clientNew(null, null));
+    // A client made with no pickle key has no identity keys.
+    try std.testing.expectEqual(Status.no_encryption, identityKeys(h, null, null));
+}
+
+test "a client with a pickle key has identity keys once it has a session" {
+    var options = std.mem.zeroes(ClientOptions);
+    const key = "a key\x00with a zero byte";
+    options.pickle_key = key;
+    options.pickle_key_len = key.len;
+    var h: *Handle = undefined;
+    try std.testing.expectEqual(Status.ok, clientNew(&options, &h));
+    defer clientFree(h);
+    try std.testing.expectEqual(Status.not_logged_in, identityKeys(h, null, null));
+    try h.client.setSession("@alice:x", "DEVICE", "token");
+    var curve25519: String = undefined;
+    var ed25519: String = undefined;
+    try std.testing.expectEqual(Status.ok, identityKeys(h, &curve25519, &ed25519));
+    try std.testing.expectEqual(@as(usize, 43), curve25519.len);
+    try std.testing.expectEqual(@as(usize, 43), ed25519.len);
 }
