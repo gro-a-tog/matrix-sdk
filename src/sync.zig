@@ -30,9 +30,14 @@ pub const Changes = struct {
         what: What,
         /// How many events the timeline gained.
         new_events: u32 = 0,
-        /// How many events already in the timeline decrypted, as their
-        /// room key came.
+        /// How many stored events decrypted as their room key came, in
+        /// the timeline or, for a room whose timeline does not hold them,
+        /// in the store alone.
         decrypted_events: u32 = 0,
+        /// How many decrypted events had their sender's device checked, as
+        /// its keys came after them: each now names its device, or failed
+        /// as `mismatched`.
+        checked_events: u32 = 0,
     };
 
     /// What changed in a room.
@@ -57,12 +62,18 @@ pub const Changes = struct {
         /// The unread notification or highlight count.
         unread: bool = false,
         account_data: bool = false,
-        /// Events that waited for their room key decrypted.
+        /// Events that waited for their room key decrypted, in the timeline
+        /// or in the store.
         decrypted: bool = false,
         /// Events that wait for their room key learnt that its sender
         /// withheld it, and why.
         withheld: bool = false,
-        _: u3 = 0,
+        /// Events that decrypted before their sender's device was known
+        /// had it checked, once its keys came: they name the device, or
+        /// failed as `mismatched` when its keys were not those the room
+        /// key claimed.
+        checked: bool = false,
+        _: u2 = 0,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;

@@ -20,6 +20,15 @@
  *
  * One client is used by one thread at a time. Every call that talks to the
  * server blocks until the server answers.
+ *
+ * Each struct the library fills starts with size_t size, which the caller
+ * sets to the size of the struct before the call, as in
+ * matrix_timeline_item item = { .size = sizeof item };
+ * The library writes no more than that and sets size to how much it
+ * wrote. A struct grows only at its end, so a program built with an older
+ * header works with a newer library, which leaves the fields it does not
+ * know of alone, and a program built with a newer header learns from size
+ * which fields an older library filled.
  */
 #ifndef MATRIX_SDK_H
 #define MATRIX_SDK_H
@@ -134,17 +143,27 @@ enum {
     MATRIX_CHANGE_DECRYPTED = 1u << 11,
     /* Events that wait for their room key learnt that its sender withheld
      * it: their item's withheld says why. */
-    MATRIX_CHANGE_WITHHELD = 1u << 12
+    MATRIX_CHANGE_WITHHELD = 1u << 12,
+    /* Decrypted events whose room key came from a device the client did
+     * not know had the device checked once its keys came: each names its
+     * sender_device now, or failed as MATRIX_FAILURE_MISMATCHED when the
+     * device's keys showed the key forged. */
+    MATRIX_CHANGE_CHECKED = 1u << 13
 };
 
 typedef struct matrix_change {
+    size_t size;
     matrix_room *room;
     /* MATRIX_CHANGE_ flags. */
     uint32_t what;
     /* How many events the timeline gained. */
     uint32_t new_events;
-    /* How many events already in the timeline decrypted. */
+    /* How many stored events decrypted as their room key came, in the
+     * timeline or, for a room whose timeline does not hold them, in the
+     * store alone. */
     uint32_t decrypted_events;
+    /* How many decrypted events had their sender's device checked. */
+    uint32_t checked_events;
 } matrix_change;
 
 /* Asks the server for what happened since the last sync and files it.
@@ -169,6 +188,7 @@ typedef enum matrix_membership {
 } matrix_membership;
 
 typedef struct matrix_room_info {
+    size_t size;
     matrix_string id;
     /* Empty when the room has none. */
     matrix_string name;
@@ -263,6 +283,7 @@ typedef enum matrix_relation {
 } matrix_relation;
 
 typedef struct matrix_timeline_item {
+    size_t size;
     /* Empty for a message still being sent. */
     matrix_string event_id;
     matrix_string type;
@@ -287,15 +308,15 @@ typedef struct matrix_timeline_item {
      * to. */
     bool is_encrypted;
     matrix_encryption encryption;
-    /* The fields below came after the struct was first published, and
-     * stay at its end so that those above keep their offsets. */
     /* Why a failed event failed. */
     matrix_failure failure;
     /* Why the sender withheld the room key a waiting event waits for. */
     matrix_withheld withheld;
     /* The device a decrypted event came from. has_sender_device is false
      * when the client knows no device of the sender that holds the room
-     * key's keys, or the event did not decrypt. */
+     * key's keys, or the event did not decrypt. The client asks for the
+     * sender's devices after the sync that brought such an event, and a
+     * change with MATRIX_CHANGE_CHECKED reports what their keys said. */
     matrix_string sender_device;
     bool has_sender_device;
 } matrix_timeline_item;

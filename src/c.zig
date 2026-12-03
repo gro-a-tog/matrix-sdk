@@ -6,6 +6,12 @@
 //!
 //! A `matrix_client` is a `Handle`: the client, the `Io` it runs on, and
 //! the buffers that hold the strings it lends to C.
+//!
+//! Each struct the library writes into starts with its size, which the
+//! caller sets and `writeSized` reads before it writes, as Linux reads the
+//! `size` of `perf_event_attr` and `sched_attr` (`std.os.linux`): a struct
+//! grows at its end, and a program built with an older header keeps
+//! working with a newer library, and the other way round.
 
 const std = @import("std");
 const Io = std.Io;
@@ -194,11 +200,29 @@ fn identityKeys(h: *Handle, curve25519: ?*String, ed25519: ?*String) callconv(.c
     return .ok;
 }
 
+/// Copies `value` into the caller's `out`: no more bytes than the
+/// caller's `size`, which names the size of the struct it was built with,
+/// and `size` set to how many, as Linux copies a `perf_event_attr` back.
+/// A caller built with an older header passes a smaller struct, whose end
+/// this leaves alone; one built with a newer header learns from `size`
+/// which of its fields this library wrote.
+fn writeSized(comptime T: type, out: *T, value: T) Status {
+    const size = out.size;
+    if (size < @sizeOf(usize)) return .invalid_argument;
+    const n = @min(size, @sizeOf(T));
+    var v = value;
+    v.size = n;
+    @memcpy(std.mem.asBytes(out)[0..n], std.mem.asBytes(&v)[0..n]);
+    return .ok;
+}
+
 pub const Change = extern struct {
+    size: usize = @sizeOf(Change),
     room: *Room,
     what: u32,
     new_events: u32,
     decrypted_events: u32,
+    checked_events: u32,
 };
 
 comptime {
@@ -208,6 +232,7 @@ comptime {
     std.debug.assert(@as(u16, @bitCast(What{ .account_data = true })) == 1 << 10);
     std.debug.assert(@as(u16, @bitCast(What{ .decrypted = true })) == 1 << 11);
     std.debug.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
+    std.debug.assert(@as(u16, @bitCast(What{ .checked = true })) == 1 << 13);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
@@ -224,13 +249,13 @@ fn changeAt(h: *const Handle, index: usize, result: ?*Change) callconv(.c) Statu
     const rooms = h.client.changes.rooms.items;
     if (index >= rooms.len) return .invalid_argument;
     const change = rooms[index];
-    out.* = .{
+    return writeSized(Change, out, .{
         .room = change.room,
         .what = @as(u16, @bitCast(change.what)),
         .new_events = change.new_events,
         .decrypted_events = change.decrypted_events,
-    };
-    return .ok;
+        .checked_events = change.checked_events,
+    });
 }
 
 fn roomCount(h: *const Handle) callconv(.c) usize {
@@ -249,6 +274,7 @@ fn getRoom(h: *const Handle, room_id: [*:0]const u8) callconv(.c) ?*Room {
 pub const Membership = enum(c_int) { join = 0, invite = 1, leave = 2, knock = 3, ban = 4 };
 
 pub const RoomInfo = extern struct {
+    size: usize = @sizeOf(RoomInfo),
     id: String,
     name: String,
     topic: String,
@@ -265,7 +291,7 @@ pub const RoomInfo = extern struct {
 
 fn roomGetInfo(room: *const Room, result: ?*RoomInfo) callconv(.c) Status {
     const out = result orelse return .invalid_argument;
-    out.* = .{
+    return writeSized(RoomInfo, out, .{
         .id = .of(room.id),
         .name = .ofOptional(room.name),
         .topic = .ofOptional(room.topic),
@@ -284,8 +310,7 @@ fn roomGetInfo(room: *const Room, result: ?*RoomInfo) callconv(.c) Status {
         .notification_count = room.notification_count,
         .highlight_count = room.highlight_count,
         .timeline_len = room.timeline.len(),
-    };
-    return .ok;
+    });
 }
 
 fn roomDisplayName(h: *Handle, room: *const Room, result: ?*String) callconv(.c) Status {
@@ -308,6 +333,7 @@ pub const Withheld = enum(c_int) { none = 0, blacklisted = 1, unverified = 2, un
 pub const Relation = enum(c_int) { none = 0, annotation = 1, replace = 2, thread = 3, reply = 4, other = 5 };
 
 pub const TimelineItem = extern struct {
+    size: usize = @sizeOf(TimelineItem),
     event_id: String,
     type: String,
     sender: String,
@@ -324,8 +350,6 @@ pub const TimelineItem = extern struct {
     is_redacted: bool,
     is_encrypted: bool,
     encryption: Encryption,
-    // Fields after this line came after the struct was first published,
-    // and stay at its end so that those before keep their offsets.
     failure: Failure,
     withheld: Withheld,
     sender_device: String,
@@ -340,7 +364,7 @@ fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callcon
     const out = result orelse return .invalid_argument;
     if (index >= room.timeline.len()) return .invalid_argument;
     const e = room.timeline.get(index);
-    out.* = .{
+    return writeSized(TimelineItem, out, .{
         .event_id = .of(e.id),
         .type = .of(e.type),
         .sender = .of(e.sender),
@@ -393,8 +417,7 @@ fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callcon
         },
         .sender_device = .ofOptional(e.sender_device),
         .has_sender_device = e.sender_device != null,
-    };
-    return .ok;
+    });
 }
 
 fn paginateBack(h: *Handle, room: *Room, limit: u32, count: ?*u32, is_start: ?*bool) callconv(.c) Status {

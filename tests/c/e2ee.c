@@ -1,15 +1,20 @@
 /*
  * Two clients exchange messages in an encrypted room through the C API
  * alone: alice sends, and bob's client decrypts it, from a device it does
- * not know yet, since bob has never asked for alice's devices. The server
- * sends alice's message again under a new event id, and bob's client
- * refuses it as a replay while the first copy still shows. Bob answers,
- * and alice's client, which asked for bob's devices when it sent, names
- * the device the answer came from. Each client has a pickle key, and so a
- * device for end-to-end encryption. tests/c/run.sh builds it against the
- * installed header and library and runs it against the fake homeserver,
- * whose "!vault:fake.local" is encrypted and holds alice and bob, and
- * whose POST /_fake/replay sends a room's newest message again.
+ * not know yet: bob's client asks for alice's devices after that sync, and
+ * the server holds back her keys. The server sends alice's message again
+ * under a new event id, and bob's client refuses it as a replay while the
+ * first copy still shows. Then alice's keys reach the server, and bob's
+ * next sync checks the message against them and names her device, a
+ * change flagged MATRIX_CHANGE_CHECKED. Bob answers, and alice's client,
+ * which asked for bob's devices when it sent, names the device the answer
+ * came from. Each client has a pickle key, and so a device for end-to-end
+ * encryption. tests/c/run.sh builds it against the installed header and
+ * library and runs it against the fake homeserver, whose
+ * "!vault:fake.local" is encrypted and holds alice and bob, whose POST
+ * /_fake/replay sends a room's newest message again, and whose POST
+ * /_fake/hide-keys and /_fake/show-keys hold a user's device keys back
+ * from /keys/query and give them back.
  *
  *     e2ee URL
  */
@@ -66,8 +71,12 @@ static matrix_client *start(const char *url, const char *user, const char *passw
  * is_device_known says the client knows it. */
 static void expect_decrypted(matrix_client *client, size_t index, const char *who, const char *body, bool is_device_known) {
     matrix_room *vault = matrix_client_get_room(client, vault_id);
-    matrix_timeline_item item;
+    matrix_timeline_item item = {.size = sizeof item};
     check(client, matrix_room_timeline_item(vault, index, &item), "timeline item");
+    if (item.size != sizeof item) {
+        fprintf(stderr, "the library wrote %zu bytes of a %zu-byte item\n", item.size, sizeof item);
+        exit(1);
+    }
     printf("%s sees %.*s from %.*s on %s%.*s, encryption %d: %.*s\n", who, (int)item.type.len, item.type.ptr,
            (int)item.sender.len, item.sender.ptr, item.has_sender_device ? "device " : "an unknown device",
            (int)item.sender_device.len, item.sender_device.ptr, (int)item.encryption, (int)item.content.len,
@@ -81,6 +90,18 @@ static void expect_decrypted(matrix_client *client, size_t index, const char *wh
         fprintf(stderr, "%s's item should %s its sender device\n", who, is_device_known ? "name" : "not name");
         exit(1);
     }
+}
+
+/* The vault's change in the client's last sync, which must be there. */
+static matrix_change vault_change(matrix_client *client) {
+    matrix_room *vault = matrix_client_get_room(client, vault_id);
+    for (size_t i = 0; i < matrix_client_change_count(client); i++) {
+        matrix_change change = {.size = sizeof change};
+        check(client, matrix_client_change_at(client, i, &change), "change");
+        if (change.room == vault) return change;
+    }
+    fprintf(stderr, "the sync did not change the vault\n");
+    exit(1);
 }
 
 static size_t newest(matrix_client *client) {
@@ -128,6 +149,7 @@ int main(int argc, char **argv) {
     matrix_client *alice = start(argv[1], "alice", "wonderland");
     matrix_client *bob = start(argv[1], "bob", "builder");
 
+    post(argv[1], "/_fake/hide-keys?user=%40alice%3Afake.local");
     matrix_string event_id;
     check(alice, matrix_client_send_text(alice, matrix_client_get_room(alice, vault_id), "a secret from C", NULL, &event_id), "send");
     printf("alice sent %.*s\n", (int)event_id.len, event_id.ptr);
@@ -138,7 +160,7 @@ int main(int argc, char **argv) {
      * hostile server could. Bob refuses the copy, and the first stays. */
     post(argv[1], "/_fake/replay?room=%21vault%3Afake.local");
     check(bob, matrix_client_sync(bob, 0), "sync");
-    matrix_timeline_item replay;
+    matrix_timeline_item replay = {.size = sizeof replay};
     check(bob, matrix_room_timeline_item(matrix_client_get_room(bob, vault_id), newest(bob), &replay), "timeline item");
     printf("bob sees the copy %.*s with encryption %d and failure %d\n", (int)replay.event_id.len, replay.event_id.ptr,
            (int)replay.encryption, (int)replay.failure);
@@ -148,6 +170,18 @@ int main(int argc, char **argv) {
     }
     expect_decrypted(bob, newest(bob) - 1, "bob", "a secret from C", false);
 
+    /* Alice's keys reach the server, and bob's client checks her message
+     * against them in the next sync. */
+    post(argv[1], "/_fake/show-keys?user=%40alice%3Afake.local");
+    check(bob, matrix_client_sync(bob, 0), "sync");
+    matrix_change change = vault_change(bob);
+    printf("bob's sync checked %u events of the vault, flags %#x\n", change.checked_events, change.what);
+    if (!(change.what & MATRIX_CHANGE_CHECKED) || change.checked_events != 1) {
+        fprintf(stderr, "bob's sync did not check alice's message\n");
+        return 1;
+    }
+    expect_decrypted(bob, newest(bob) - 1, "bob", "a secret from C", true);
+
     check(bob, matrix_client_send_text(bob, matrix_client_get_room(bob, vault_id), "and one back", NULL, &event_id), "send");
     printf("bob sent %.*s\n", (int)event_id.len, event_id.ptr);
     check(alice, matrix_client_sync(alice, 0), "sync");
@@ -155,6 +189,6 @@ int main(int argc, char **argv) {
 
     matrix_client_free(alice);
     matrix_client_free(bob);
-    printf("both decrypted, bob refused the replay, and alice named bob's device\n");
+    printf("both decrypted, bob refused the replay and checked alice's device later, and alice named bob's device\n");
     return 0;
 }

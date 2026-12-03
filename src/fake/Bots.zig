@@ -143,12 +143,25 @@ pub const Writing = struct {
 
     /// Adds an event of `event_type` with `content`, encrypted, to `room`.
     pub fn say(writing: *Writing, world: *World, room: *World.Room, content_buffer: *Writer.Allocating, event_type: []const u8, content: []const u8) !void {
+        return writing.write(world, room, content_buffer, event_type, content, false);
+    }
+
+    /// Adds an event as `say` does, with its signature spoiled, as a member
+    /// who holds the session's key but not its signing key would write it:
+    /// its MAC holds, and only the check of its signature refuses it.
+    pub fn sayForged(writing: *Writing, world: *World, room: *World.Room, content_buffer: *Writer.Allocating, event_type: []const u8, content: []const u8) !void {
+        return writing.write(world, room, content_buffer, event_type, content, true);
+    }
+
+    fn write(writing: *Writing, world: *World, room: *World.Room, content_buffer: *Writer.Allocating, event_type: []const u8, content: []const u8, is_forged: bool) !void {
         const gpa = world.gpa;
         writing.plaintext.clearRetainingCapacity();
         const p = &writing.plaintext.writer;
         try p.print("{{\"type\":\"{s}\",\"content\":{s},\"room_id\":\"{s}\"}}", .{ event_type, content, room.id });
         try writing.message.resize(gpa, writing.session.encryptedLength(writing.plaintext.written().len));
         const encrypted = try writing.session.encrypt(writing.plaintext.written(), writing.message.items);
+        // The signature is the message's last 64 bytes.
+        if (is_forged) encrypted[encrypted.len - 1] ^= 0x01;
         content_buffer.clearRetainingCapacity();
         const w = &content_buffer.writer;
         try w.writeAll("{\"algorithm\":\"" ++ megolm_algorithm ++ "\",\"ciphertext\":\"");
