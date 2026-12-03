@@ -330,6 +330,20 @@ pub fn redact(world: *World, room: *Room, target: []const u8, sender: []const u8
     return &room.events.items[room.events.items.len - 1];
 }
 
+/// Adds the newest event of `room` again under a new id and timestamp,
+/// with its type, sender and content, as a hostile server may send an old
+/// message again. Returns null when the room has no event, or its newest
+/// is a state event or a redaction.
+pub fn repeatEvent(world: *World, room: *Room) Allocator.Error!?*const Event {
+    const newest = room.events.last() orelse return null;
+    if (newest.state_key != null or std.mem.eql(u8, newest.type, "m.room.redaction")) return null;
+    // A key outside a string has bare quotes, so the first ,"content": is
+    // the event's own, and the last ,"origin_server_ts": ends the content.
+    _, const rest = std.mem.cut(u8, newest.head, ",\"content\":").?;
+    const content, _ = std.mem.cutLast(u8, rest, ",\"origin_server_ts\":").?;
+    return try world.addEvent(room, .{ .type = newest.type, .sender = newest.sender, .content = content });
+}
+
 pub fn addReceipt(world: *World, room: *Room, user_id: []const u8, event_id: []const u8) Allocator.Error!void {
     world.stream += 1;
     try room.receipts.append(world.gpa, .{
@@ -1096,6 +1110,22 @@ test initSmall {
     const garden = join_rooms.get("!garden:fake.local").?.object;
     try std.testing.expectEqual(@as(usize, 20), garden.get("timeline").?.object.get("events").?.array.items.len);
     try std.testing.expect(garden.get("timeline").?.object.get("limited").?.bool);
+}
+
+test repeatEvent {
+    var world = try initSmall(std.testing.allocator);
+    defer world.deinit();
+    const room = world.findRoom("!garden:fake.local").?;
+    const first = try world.addEvent(room, .{ .type = "m.room.message", .sender = "@alice:fake.local", .content = "{\"body\":\"hello\",\"origin_server_ts\":1}" });
+    const first_id = first.id;
+    const first_head = first.head;
+    const again = (try world.repeatEvent(room)).?;
+    try std.testing.expect(!std.mem.eql(u8, first_id, again.id));
+    try std.testing.expectEqualStrings("@alice:fake.local", again.sender);
+    try std.testing.expect(std.mem.find(u8, again.head, ",\"content\":{\"body\":\"hello\",\"origin_server_ts\":1},") != null);
+    try std.testing.expect(!std.mem.eql(u8, first_head, again.head));
+    _ = try world.addEvent(room, .{ .type = "m.room.topic", .sender = "@alice:fake.local", .state_key = "", .content = "{\"topic\":\"t\"}" });
+    try std.testing.expectEqual(null, try world.repeatEvent(room));
 }
 
 test initBench {

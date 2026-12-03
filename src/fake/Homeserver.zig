@@ -645,8 +645,10 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 /// response in half, `POST /_fake/corrupt-next-sync` breaks it after its
 /// device parts, and `POST /_fake/share-room-keys?user=ID` sends the
 /// room keys of the encrypted benchmark world to each device of the user
-/// that has uploaded its keys, and `GET /_fake/to-device-count?sender=ID`
-/// counts the to-device messages the user has sent.
+/// that has uploaded its keys, `GET /_fake/to-device-count?sender=ID`
+/// counts the to-device messages the user has sent, and
+/// `POST /_fake/replay?room=ID` sends the room's newest message again
+/// under a new event id, as a hostile server may.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/inject")) {
@@ -676,6 +678,16 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         hs.unlock();
         var response: [64]u8 = undefined;
         return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/replay")) {
+        var room_buffer: [256]u8 = undefined;
+        const room_id = target.param("room", &room_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the room");
+        const world = hs.lock();
+        defer hs.unlock();
+        const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+        const replay = try world.repeatEvent(room) orelse return respondError(request, .bad_request, "M_UNKNOWN", "The room's newest event is no message");
+        var response: [128]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"event_id\":\"{s}\"}}", .{replay.id}) catch unreachable, .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/share-room-keys")) {
         var user_buffer: [256]u8 = undefined;
