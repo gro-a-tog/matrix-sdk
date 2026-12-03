@@ -1,0 +1,85 @@
+# matrix-sdk
+
+A Matrix client library in Zig, with a C API. It logs in to a homeserver,
+syncs, keeps rooms and their timelines in SQLite, sends messages and pages
+back. A restart opens from the store before the first sync returns.
+
+It builds with Zig master and no other tool. SQLite comes from the forge's
+`sqlite` and `zig-sqlite3`, fetched by commit.
+
+## Build
+
+    zig build            # libraries, header, pkg-config file, programs
+    zig build test       # unit tests, the C API's, and the client against the fake homeserver
+
+`zig build` installs into `zig-out`:
+
+- `lib/libmatrix-sdk.so` and `lib/libmatrix-sdk.a`, with `lib/libsqlite3.a`
+  beside the static library;
+- `include/matrix-sdk.h`;
+- `lib/pkgconfig/matrix-sdk.pc`;
+- `bin/matrix`, the command-line client, and `bin/matrix-fake`, the fake
+  homeserver.
+
+## From Zig
+
+```zig
+const matrix = @import("matrix");
+
+var client = try matrix.Client.init(gpa, io, .{ .store_path = "alice.db", .homeserver = "https://matrix.example.org" });
+defer client.deinit();
+if (!client.isLoggedIn()) try client.login(.{ .user = "alice", .password = password });
+while (true) {
+    const changes = try client.sync(.{ .timeout_ms = 30_000 });
+    for (changes.rooms.items) |change| {
+        // change.room changed in the ways change.what lists.
+    }
+}
+```
+
+A client must not move once it has made a request.
+
+## From C
+
+```c
+#include <matrix-sdk.h>
+
+matrix_client_options options = {0};
+options.store_path = "alice.db";
+options.homeserver = "https://matrix.example.org";
+matrix_client *client;
+matrix_client_new(&options, &client);
+matrix_client_login(client, "alice", password);
+matrix_client_sync(client, 0);
+for (size_t i = 0; i < matrix_client_room_count(client); i++) { /* ... */ }
+matrix_client_free(client);
+```
+
+Build with `pkg-config --cflags --libs matrix-sdk`, or with `--static` for
+the static library. `tests/c/run.sh` builds `tests/c/smoke.c` both ways
+with `zig cc` and runs it against the fake homeserver.
+
+## The fake homeserver
+
+`zig-out/bin/matrix-fake` serves the part of the client-server API the
+library uses, from a world it builds in memory, on 127.0.0.1. It prints
+`listening on http://127.0.0.1:PORT`. The small world has alice (password
+`wonderland`) in four rooms. `--world bench` builds the benchmark's 500
+rooms. The tests start it in their own process.
+
+## The command-line client
+
+    matrix --homeserver http://127.0.0.1:PORT login alice wonderland
+    matrix sync
+    matrix rooms
+    matrix timeline '!garden:fake.local' 20
+    matrix send '!garden:fake.local' 'hello'
+
+`tests/cli/transcript.sh` runs these against the fake homeserver.
+
+## Benchmark
+
+`bench/run.sh` times this library and matrix-rust-sdk against the same
+fake homeserver, and `bench/summarize.py` prints the table.
+`zig build bench` builds both sides; it is the only step that runs cargo.
+The results are in `.audit/probes/sdk-core/README.md`.

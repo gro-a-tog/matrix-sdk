@@ -1,0 +1,886 @@
+//! What the fake homeserver knows: its users and their sessions, its rooms
+//! and their events in the order of one stream, receipts, typing, account
+//! data and media. `Homeserver` serves it, and the fixtures at the end
+//! fill it: a small world for the tests and a big one for the benchmark.
+//!
+//! A stream position orders everything that a sync reports. A sync token is
+//! `s` and a position, and a token that pages back is `t` and the position
+//! of the oldest event the client holds.
+
+const World = @This();
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+gpa: Allocator,
+/// Event JSON and the strings of the world, which live as long as it.
+arena: std.heap.ArenaAllocator,
+server_name: []const u8 = "fake.local",
+users: std.ArrayList(User) = .empty,
+sessions: std.ArrayList(Session) = .empty,
+rooms: std.ArrayList(*Room) = .empty,
+/// The latest stream position.
+stream: u64 = 0,
+media: std.ArrayList(Media) = .empty,
+/// The global account data of each user.
+account_data: std.ArrayList(AccountData) = .empty,
+/// The time of position 0, in milliseconds since the epoch.
+ts_base: i64 = 1_700_000_000_000,
+session_counter: u32 = 0,
+
+pub const User = struct { id: []const u8, password: []const u8 };
+
+pub const Session = struct { token: []const u8, user_id: []const u8, device_id: []const u8 };
+
+pub const Media = struct { id: []const u8, content_type: []const u8, bytes: []const u8 };
+
+pub const AccountData = struct { pos: u64, user_id: []const u8, type: []const u8, content: []const u8 };
+
+pub const Event = struct {
+    pos: u64,
+    id: []const u8,
+    type: []const u8,
+    sender: []const u8,
+    state_key: ?[]const u8,
+    /// The event's JSON without its closing brace, so that a response can
+    /// add `unsigned` or `room_id`.
+    head: []const u8,
+    /// The session that sent it and the transaction id it sent it with.
+    token: ?[]const u8 = null,
+    transaction_id: ?[]const u8 = null,
+    redacted_because: ?[]const u8 = null,
+};
+
+pub const Receipt = struct { pos: u64, event_id: []const u8, user_id: []const u8, ts: i64 };
+
+pub const Room = struct {
+    id: []const u8,
+    events: std.ArrayList(Event) = .empty,
+    /// The current state: indices into `events`.
+    state: std.ArrayList(u32) = .empty,
+    receipts: std.ArrayList(Receipt) = .empty,
+    typing: []const []const u8 = &.{},
+    typing_pos: u64 = 0,
+    account_data: std.ArrayList(AccountData) = .empty,
+    notification_count: u32 = 0,
+    highlight_count: u32 = 0,
+    unread_pos: u64 = 0,
+
+    /// The current state event of `event_type` and `state_key`.
+    pub fn getState(room: *const Room, event_type: []const u8, state_key: []const u8) ?*const Event {
+        for (room.state.items) |i| {
+            const e = &room.events.items[i];
+            if (std.mem.eql(u8, e.type, event_type) and std.mem.eql(u8, e.state_key.?, state_key)) return e;
+        }
+        return null;
+    }
+
+    /// The membership of `user_id`, from the current state.
+    pub fn membershipOf(room: *const Room, user_id: []const u8) ?[]const u8 {
+        const e = room.getState("m.room.member", user_id) orelse return null;
+        if (std.mem.find(u8, e.head, "\"membership\":\"join\"") != null) return "join";
+        if (std.mem.find(u8, e.head, "\"membership\":\"invite\"") != null) return "invite";
+        if (std.mem.find(u8, e.head, "\"membership\":\"ban\"") != null) return "ban";
+        return "leave";
+    }
+
+    pub fn findEvent(room: *const Room, event_id: []const u8) ?usize {
+        for (room.events.items, 0..) |e, i| if (std.mem.eql(u8, e.id, event_id)) return i;
+        return null;
+    }
+
+    fn deinit(room: *Room, gpa: Allocator) void {
+        room.events.deinit(gpa);
+        room.state.deinit(gpa);
+        room.receipts.deinit(gpa);
+        room.account_data.deinit(gpa);
+        gpa.destroy(room);
+    }
+};
+
+pub fn init(gpa: Allocator) World {
+    return .{ .gpa = gpa, .arena = .init(gpa) };
+}
+
+pub fn deinit(world: *World) void {
+    const gpa = world.gpa;
+    for (world.rooms.items) |room| room.deinit(gpa);
+    world.rooms.deinit(gpa);
+    world.users.deinit(gpa);
+    world.sessions.deinit(gpa);
+    world.media.deinit(gpa);
+    world.account_data.deinit(gpa);
+    world.arena.deinit();
+    world.* = undefined;
+}
+
+fn dupe(world: *World, s: []const u8) Allocator.Error![]const u8 {
+    return world.arena.allocator().dupe(u8, s);
+}
+
+fn print(world: *World, comptime fmt: []const u8, args: anytype) Allocator.Error![]const u8 {
+    return world.arena.allocator().print(fmt, args);
+}
+
+/// The id of the user with localpart `name` on this server.
+pub fn userId(world: *World, name: []const u8) Allocator.Error![]const u8 {
+    return world.print("@{s}:{s}", .{ name, world.server_name });
+}
+
+pub fn addUser(world: *World, name: []const u8, password: []const u8) Allocator.Error![]const u8 {
+    const id = try world.userId(name);
+    try world.users.append(world.gpa, .{ .id = id, .password = try world.dupe(password) });
+    return id;
+}
+
+/// Checks a password login. `user` is a localpart or a full user id.
+pub fn login(world: *World, user: []const u8, password: []const u8, device_id: ?[]const u8) Allocator.Error!?Session {
+    for (world.users.items) |u| {
+        const matches = std.mem.eql(u8, u.id, user) or
+            (u.id.len > user.len + 1 and u.id[0] == '@' and std.mem.eql(u8, u.id[1..][0..user.len], user) and u.id[1 + user.len] == ':');
+        if (!matches or !std.mem.eql(u8, u.password, password)) continue;
+        world.session_counter += 1;
+        const session: Session = .{
+            .token = try world.print("token{d}", .{world.session_counter}),
+            .user_id = u.id,
+            .device_id = if (device_id) |d| try world.dupe(d) else try world.print("DEVICE{d}", .{world.session_counter}),
+        };
+        try world.sessions.append(world.gpa, session);
+        return session;
+    }
+    return null;
+}
+
+pub fn findSession(world: *const World, token: []const u8) ?Session {
+    for (world.sessions.items) |s| if (std.mem.eql(u8, s.token, token)) return s;
+    return null;
+}
+
+pub fn logout(world: *World, token: []const u8) void {
+    for (world.sessions.items, 0..) |s, i| if (std.mem.eql(u8, s.token, token)) {
+        _ = world.sessions.swapRemove(i);
+        return;
+    };
+}
+
+pub fn addRoom(world: *World, local: []const u8) Allocator.Error!*Room {
+    const room = try world.gpa.create(Room);
+    errdefer world.gpa.destroy(room);
+    room.* = .{ .id = try world.print("!{s}:{s}", .{ local, world.server_name }) };
+    try world.rooms.append(world.gpa, room);
+    return room;
+}
+
+pub fn findRoom(world: *const World, room_id: []const u8) ?*Room {
+    for (world.rooms.items) |room| if (std.mem.eql(u8, room.id, room_id)) return room;
+    return null;
+}
+
+/// What `addEvent` adds.
+pub const NewEvent = struct {
+    type: []const u8,
+    sender: []const u8,
+    state_key: ?[]const u8 = null,
+    /// The content as JSON.
+    content: []const u8,
+    /// The session and transaction id that sent it, for its echo.
+    token: ?[]const u8 = null,
+    transaction_id: ?[]const u8 = null,
+    /// A top-level `redacts`, which redactions carry too in rooms before
+    /// version 11.
+    redacts: ?[]const u8 = null,
+};
+
+/// Adds an event at the next stream position and returns it.
+pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*const Event {
+    world.stream += 1;
+    const pos = world.stream;
+    const id = try world.eventId(pos);
+    const head = try world.renderHead(id, new.type, new.sender, new.state_key, world.ts_base + @as(i64, @intCast(pos)) * 1000, new.content, new.redacts);
+    try room.events.append(world.gpa, .{
+        .pos = pos,
+        .id = id,
+        .type = try world.dupe(new.type),
+        .sender = try world.dupe(new.sender),
+        .state_key = if (new.state_key) |k| try world.dupe(k) else null,
+        .head = head,
+        .token = if (new.token) |t| try world.dupe(t) else null,
+        .transaction_id = if (new.transaction_id) |t| try world.dupe(t) else null,
+    });
+    const index: u32 = @intCast(room.events.items.len - 1);
+    if (new.state_key) |key| {
+        for (room.state.items) |*i| {
+            const e = room.events.items[i.*];
+            if (std.mem.eql(u8, e.type, new.type) and std.mem.eql(u8, e.state_key.?, key)) {
+                i.* = index;
+                break;
+            }
+        } else try room.state.append(world.gpa, index);
+    }
+    return &room.events.items[index];
+}
+
+/// The id of the event at `pos`: `$` and 43 characters of base64, as the
+/// ids of room versions 4 and later look.
+fn eventId(world: *World, pos: u64) Allocator.Error![]const u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(std.mem.asBytes(&pos), &digest, .{});
+    var text: [44]u8 = undefined;
+    text[0] = '$';
+    _ = std.base64.url_safe_no_pad.Encoder.encode(text[1..], &digest);
+    return world.dupe(&text);
+}
+
+fn renderHead(world: *World, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Allocator.Error![]const u8 {
+    var w: Writer.Allocating = .init(world.arena.allocator());
+    const out = &w.writer;
+    renderHeadTo(out, id, event_type, sender, state_key, ts, content, redacts) catch return error.OutOfMemory;
+    return w.written();
+}
+
+fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Writer.Error!void {
+    try out.writeAll("{\"type\":");
+    try writeString(out, event_type);
+    try out.writeAll(",\"sender\":");
+    try writeString(out, sender);
+    if (state_key) |key| {
+        try out.writeAll(",\"state_key\":");
+        try writeString(out, key);
+    }
+    try out.writeAll(",\"content\":");
+    try out.writeAll(content);
+    if (redacts) |target| {
+        try out.writeAll(",\"redacts\":");
+        try writeString(out, target);
+    }
+    try out.print(",\"origin_server_ts\":{d},\"event_id\":", .{ts});
+    try writeString(out, id);
+}
+
+fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
+    return std.json.Stringify.encodeJsonString(s, .{}, w);
+}
+
+/// Redacts the event `target` of `room` with a new redaction event.
+pub fn redact(world: *World, room: *Room, target: []const u8, sender: []const u8, reason: ?[]const u8, token: ?[]const u8, transaction_id: ?[]const u8) !*const Event {
+    var content: Writer.Allocating = .init(world.gpa);
+    defer content.deinit();
+    try content.writer.writeAll("{\"redacts\":");
+    try writeString(&content.writer, target);
+    if (reason) |r| {
+        try content.writer.writeAll(",\"reason\":");
+        try writeString(&content.writer, r);
+    }
+    try content.writer.writeByte('}');
+    const redaction = try world.addEvent(room, .{
+        .type = "m.room.redaction",
+        .sender = sender,
+        .content = content.written(),
+        .token = token,
+        .transaction_id = transaction_id,
+        .redacts = target,
+    });
+    const redaction_id = redaction.id;
+    if (room.findEvent(target)) |i| {
+        const e = &room.events.items[i];
+        e.redacted_because = redaction_id;
+        e.head = try world.renderHead(e.id, e.type, e.sender, e.state_key, world.ts_base + @as(i64, @intCast(e.pos)) * 1000, "{}", null);
+    }
+    return &room.events.items[room.events.items.len - 1];
+}
+
+pub fn addReceipt(world: *World, room: *Room, user_id: []const u8, event_id: []const u8) Allocator.Error!void {
+    world.stream += 1;
+    try room.receipts.append(world.gpa, .{
+        .pos = world.stream,
+        .event_id = try world.dupe(event_id),
+        .user_id = try world.dupe(user_id),
+        .ts = world.ts_base + @as(i64, @intCast(world.stream)) * 1000,
+    });
+}
+
+pub fn setTyping(world: *World, room: *Room, user_ids: []const []const u8) Allocator.Error!void {
+    world.stream += 1;
+    const list = try world.arena.allocator().alloc([]const u8, user_ids.len);
+    for (list, user_ids) |*d, s| d.* = try world.dupe(s);
+    room.typing = list;
+    room.typing_pos = world.stream;
+}
+
+pub fn setUnread(world: *World, room: *Room, notifications: u32, highlights: u32) void {
+    world.stream += 1;
+    room.notification_count = notifications;
+    room.highlight_count = highlights;
+    room.unread_pos = world.stream;
+}
+
+/// Sets account data of `user_id`, global for a null room.
+pub fn setAccountData(world: *World, room: ?*Room, user_id: []const u8, event_type: []const u8, content: []const u8) Allocator.Error!void {
+    world.stream += 1;
+    const data: AccountData = .{
+        .pos = world.stream,
+        .user_id = try world.dupe(user_id),
+        .type = try world.dupe(event_type),
+        .content = try world.dupe(content),
+    };
+    try (if (room) |r| &r.account_data else &world.account_data).append(world.gpa, data);
+}
+
+pub fn addMedia(world: *World, id: []const u8, content_type: []const u8, bytes: []const u8) Allocator.Error!void {
+    try world.media.append(world.gpa, .{ .id = try world.dupe(id), .content_type = try world.dupe(content_type), .bytes = try world.dupe(bytes) });
+}
+
+pub fn findMedia(world: *const World, id: []const u8) ?Media {
+    for (world.media.items) |m| if (std.mem.eql(u8, m.id, id)) return m;
+    return null;
+}
+
+/// Finds the event that `token` sent with `transaction_id`, so that a
+/// retried send returns it instead of a second event.
+pub fn findTransaction(world: *const World, room: *const Room, token: []const u8, transaction_id: []const u8) ?*const Event {
+    _ = world;
+    for (room.events.items) |*e| {
+        const t = e.token orelse continue;
+        if (std.mem.eql(u8, t, token) and std.mem.eql(u8, e.transaction_id.?, transaction_id)) return e;
+    }
+    return null;
+}
+
+// Responses.
+
+/// Writes an event as a response carries it. `token` is the session asking,
+/// which sees the transaction id of the events it sent.
+pub fn writeEvent(w: *Writer, e: *const Event, token: ?[]const u8, room_id: ?[]const u8) Writer.Error!void {
+    try w.writeAll(e.head);
+    if (room_id) |id| {
+        try w.writeAll(",\"room_id\":");
+        try writeString(w, id);
+    }
+    const own = if (e.token) |t| if (token) |asking| std.mem.eql(u8, t, asking) else false else false;
+    if (own or e.redacted_because != null) {
+        try w.writeAll(",\"unsigned\":{");
+        if (own) {
+            try w.writeAll("\"transaction_id\":");
+            try writeString(w, e.transaction_id.?);
+        }
+        if (e.redacted_because) |r| {
+            if (own) try w.writeByte(',');
+            try w.writeAll("\"redacted_because\":{\"event_id\":");
+            try writeString(w, r);
+            try w.writeAll(",\"type\":\"m.room.redaction\"}");
+        }
+        try w.writeByte('}');
+    }
+    try w.writeByte('}');
+}
+
+/// What a sync request asks for.
+pub const SyncRequest = struct {
+    session: Session,
+    since: ?u64,
+    timeline_limit: u32 = 10,
+    lazy_load_members: bool = false,
+};
+
+/// Whether a sync from `since` has anything to say to `user_id`.
+pub fn hasNews(world: *const World, user_id: []const u8, since: u64) bool {
+    if (world.stream <= since) return false;
+    for (world.account_data.items) |a| if (a.pos > since and std.mem.eql(u8, a.user_id, user_id)) return true;
+    for (world.rooms.items) |room| {
+        const membership = room.membershipOf(user_id) orelse continue;
+        if (!std.mem.eql(u8, membership, "join") and !std.mem.eql(u8, membership, "invite")) {
+            // A room the user left reports the leave once.
+            const e = room.getState("m.room.member", user_id).?;
+            if (e.pos > since) return true;
+            continue;
+        }
+        if (room.events.items.len != 0 and room.events.items[room.events.items.len - 1].pos > since) return true;
+        if (room.typing_pos > since or room.unread_pos > since) return true;
+        for (room.receipts.items) |r| if (r.pos > since) return true;
+        for (room.account_data.items) |a| if (a.pos > since and std.mem.eql(u8, a.user_id, user_id)) return true;
+    }
+    return false;
+}
+
+/// Writes the response of a sync.
+pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch: *std.ArrayList([]const u8)) !void {
+    const user_id = request.session.user_id;
+    const since = request.since orelse 0;
+    const is_initial = request.since == null;
+    try w.print("{{\"next_batch\":\"s{d}\",\"rooms\":{{\"join\":{{", .{world.stream});
+    var first_room = true;
+    for (world.rooms.items) |room| {
+        const membership = room.membershipOf(user_id) orelse continue;
+        if (!std.mem.eql(u8, membership, "join")) continue;
+        if (!is_initial and !roomHasNews(room, user_id, since)) continue;
+        if (!first_room) try w.writeByte(',');
+        first_room = false;
+        try writeString(w, room.id);
+        try w.writeByte(':');
+        try world.writeJoinedRoom(w, room, request, scratch);
+    }
+    try w.writeAll("},\"invite\":{");
+    first_room = true;
+    for (world.rooms.items) |room| {
+        const membership = room.membershipOf(user_id) orelse continue;
+        if (!std.mem.eql(u8, membership, "invite")) continue;
+        const member = room.getState("m.room.member", user_id).?;
+        if (!is_initial and member.pos <= since) continue;
+        if (!first_room) try w.writeByte(',');
+        first_room = false;
+        try writeString(w, room.id);
+        try w.writeAll(":{\"invite_state\":{\"events\":[");
+        var first = true;
+        for (room.state.items) |i| {
+            const e = &room.events.items[i];
+            const wanted = std.mem.eql(u8, e.type, "m.room.name") or std.mem.eql(u8, e.type, "m.room.avatar") or
+                std.mem.eql(u8, e.type, "m.room.create") or std.mem.eql(u8, e.type, "m.room.join_rules") or
+                (std.mem.eql(u8, e.type, "m.room.member") and std.mem.eql(u8, e.state_key.?, user_id));
+            if (!wanted) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try writeEvent(w, e, null, null);
+        }
+        try w.writeAll("]}}");
+    }
+    try w.writeAll("},\"leave\":{");
+    first_room = true;
+    if (!is_initial) for (world.rooms.items) |room| {
+        const membership = room.membershipOf(user_id) orelse continue;
+        if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) continue;
+        const member = room.getState("m.room.member", user_id).?;
+        if (member.pos <= since) continue;
+        if (!first_room) try w.writeByte(',');
+        first_room = false;
+        try writeString(w, room.id);
+        try w.writeAll(":{\"timeline\":{\"events\":[");
+        try writeEvent(w, member, request.session.token, null);
+        try w.writeAll("],\"limited\":false}}");
+    };
+    try w.writeAll("}},\"account_data\":{\"events\":[");
+    var first = true;
+    for (world.account_data.items) |a| {
+        if (a.pos <= since or !std.mem.eql(u8, a.user_id, user_id)) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeAccountData(w, a);
+    }
+    try w.writeAll("]}}");
+}
+
+fn roomHasNews(room: *const Room, user_id: []const u8, since: u64) bool {
+    if (room.events.items.len != 0 and room.events.items[room.events.items.len - 1].pos > since) return true;
+    if (room.typing_pos > since or room.unread_pos > since) return true;
+    for (room.receipts.items) |r| if (r.pos > since) return true;
+    for (room.account_data.items) |a| if (a.pos > since and std.mem.eql(u8, a.user_id, user_id)) return true;
+    return false;
+}
+
+fn writeAccountData(w: *Writer, a: AccountData) Writer.Error!void {
+    try w.writeAll("{\"type\":");
+    try writeString(w, a.type);
+    try w.writeAll(",\"content\":");
+    try w.writeAll(a.content);
+    try w.writeByte('}');
+}
+
+fn writeJoinedRoom(world: *const World, w: *Writer, room: *const Room, request: SyncRequest, scratch: *std.ArrayList([]const u8)) !void {
+    const user_id = request.session.user_id;
+    const since = request.since orelse 0;
+    const is_initial = request.since == null;
+    const events = room.events.items;
+    // The new events, and the window of them that the timeline carries.
+    var new_start: usize = events.len;
+    while (new_start > 0 and events[new_start - 1].pos > since) new_start -= 1;
+    const window_start = @max(new_start, events.len -| request.timeline_limit);
+    const is_limited = window_start > new_start or (is_initial and window_start > 0);
+    const window = events[window_start..];
+
+    try w.writeAll("{");
+    if (is_initial) {
+        // The summary: who names the room, and how many are in it.
+        var joined: u32 = 0;
+        var invited: u32 = 0;
+        scratch.clearRetainingCapacity();
+        for (room.state.items) |i| {
+            const e = &events[i];
+            if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
+            const key = e.state_key.?;
+            if (std.mem.find(u8, e.head, "\"membership\":\"join\"") != null) {
+                joined += 1;
+                if (!std.mem.eql(u8, key, user_id) and scratch.items.len < 5) try scratch.append(world.gpa, key);
+            } else if (std.mem.find(u8, e.head, "\"membership\":\"invite\"") != null) invited += 1;
+        }
+        try w.writeAll("\"summary\":{\"m.heroes\":[");
+        // Only rooms with no name have heroes.
+        if (room.getState("m.room.name", "") == null) for (scratch.items, 0..) |hero, i| {
+            if (i != 0) try w.writeByte(',');
+            try writeString(w, hero);
+        };
+        try w.print("],\"m.joined_member_count\":{d},\"m.invited_member_count\":{d}}},", .{ joined, invited });
+    }
+
+    // The state before the window: all of it on an initial sync, and on a
+    // limited incremental one what changed in the gap.
+    try w.writeAll("\"state\":{\"events\":[");
+    var first = true;
+    if (is_initial or is_limited) for (room.state.items) |i| {
+        const e = &events[i];
+        if (i >= window_start) continue;
+        if (!is_initial and e.pos <= since) continue;
+        if (request.lazy_load_members and std.mem.eql(u8, e.type, "m.room.member")) {
+            const key = e.state_key.?;
+            if (!std.mem.eql(u8, key, user_id) and !sentIn(window, key)) continue;
+        }
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeEvent(w, e, request.session.token, null);
+    };
+    try w.writeAll("]},\"timeline\":{\"events\":[");
+    for (window, 0..) |*e, i| {
+        if (i != 0) try w.writeByte(',');
+        try writeEvent(w, e, request.session.token, null);
+    }
+    const prev_pos = if (window.len != 0) window[0].pos else world.stream + 1;
+    try w.print("],\"limited\":{},\"prev_batch\":\"t{d}\"}},", .{ is_limited, prev_pos });
+
+    try w.writeAll("\"ephemeral\":{\"events\":[");
+    first = true;
+    var has_receipts = false;
+    for (room.receipts.items) |r| if (r.pos > since) {
+        has_receipts = true;
+        break;
+    };
+    if (has_receipts) {
+        first = false;
+        // Each user's newest receipt, as one m.receipt event.
+        try w.writeAll("{\"type\":\"m.receipt\",\"content\":{");
+        var first_receipt = true;
+        for (room.receipts.items, 0..) |r, i| {
+            if (r.pos <= since) continue;
+            var is_newest = true;
+            for (room.receipts.items[i + 1 ..]) |later| if (std.mem.eql(u8, later.user_id, r.user_id)) {
+                is_newest = false;
+                break;
+            };
+            if (!is_newest) continue;
+            if (!first_receipt) try w.writeByte(',');
+            first_receipt = false;
+            try writeString(w, r.event_id);
+            try w.writeAll(":{\"m.read\":{");
+            try writeString(w, r.user_id);
+            try w.print(":{{\"ts\":{d}}}}}}}", .{r.ts});
+        }
+        try w.writeAll("}}");
+    }
+    if (room.typing_pos > since or (is_initial and room.typing.len != 0)) {
+        if (!first) try w.writeByte(',');
+        try w.writeAll("{\"type\":\"m.typing\",\"content\":{\"user_ids\":[");
+        for (room.typing, 0..) |u, i| {
+            if (i != 0) try w.writeByte(',');
+            try writeString(w, u);
+        }
+        try w.writeAll("]}}");
+    }
+    try w.writeAll("]},\"account_data\":{\"events\":[");
+    first = true;
+    for (room.account_data.items) |a| {
+        if (a.pos <= since or !std.mem.eql(u8, a.user_id, user_id)) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try writeAccountData(w, a);
+    }
+    try w.print("]}},\"unread_notifications\":{{\"notification_count\":{d},\"highlight_count\":{d}}}}}", .{ room.notification_count, room.highlight_count });
+}
+
+fn sentIn(events: []const Event, user_id: []const u8) bool {
+    for (events) |e| if (std.mem.eql(u8, e.sender, user_id)) return true;
+    return false;
+}
+
+/// Writes the response of `/messages` going back from the position `from`.
+pub fn writeMessages(world: *const World, w: *Writer, room: *const Room, from: u64, limit: u32, lazy_load_members: bool, token: []const u8) !void {
+    _ = world;
+    const events = room.events.items;
+    var end = events.len;
+    while (end > 0 and events[end - 1].pos >= from) end -= 1;
+    const start = end -| limit;
+    try w.print("{{\"start\":\"t{d}\",\"chunk\":[", .{from});
+    var i = end;
+    while (i > start) {
+        i -= 1;
+        if (i + 1 != end) try w.writeByte(',');
+        try writeEvent(w, &events[i], token, room.id);
+    }
+    try w.writeAll("],\"state\":[");
+    if (lazy_load_members) {
+        var first = true;
+        for (room.state.items) |s| {
+            const e = &events[s];
+            if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
+            if (!sentIn(events[start..end], e.state_key.?)) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try writeEvent(w, e, null, room.id);
+        }
+    }
+    try w.writeByte(']');
+    if (start > 0) try w.print(",\"end\":\"t{d}\"", .{events[start].pos});
+    try w.writeByte('}');
+}
+
+// Fixtures.
+
+/// The content of a member event.
+fn memberContent(world: *World, membership: []const u8, display_name: []const u8) Allocator.Error![]const u8 {
+    return world.print("{{\"membership\":\"{s}\",\"displayname\":\"{s}\"}}", .{ membership, display_name });
+}
+
+/// Creates a room with the usual first state events, created by `creator`.
+pub fn createRoom(world: *World, local: []const u8, creator: []const u8) Allocator.Error!*Room {
+    const room = try world.addRoom(local);
+    _ = try world.addEvent(room, .{ .type = "m.room.create", .sender = creator, .state_key = "", .content = try world.print("{{\"room_version\":\"11\",\"creator\":\"{s}\"}}", .{creator}) });
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = creator, .state_key = creator, .content = try world.memberContent("join", creator[1..std.mem.findScalar(u8, creator, ':').?]) });
+    _ = try world.addEvent(room, .{ .type = "m.room.power_levels", .sender = creator, .state_key = "", .content = try world.print("{{\"users\":{{\"{s}\":100}},\"users_default\":0,\"events_default\":0,\"state_default\":50}}", .{creator}) });
+    _ = try world.addEvent(room, .{ .type = "m.room.join_rules", .sender = creator, .state_key = "", .content = "{\"join_rule\":\"invite\"}" });
+    _ = try world.addEvent(room, .{ .type = "m.room.history_visibility", .sender = creator, .state_key = "", .content = "{\"history_visibility\":\"shared\"}" });
+    return room;
+}
+
+pub fn join(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
+    const local = user_id[1..std.mem.findScalar(u8, user_id, ':').?];
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", local) });
+}
+
+pub fn invite(world: *World, room: *Room, sender: []const u8, user_id: []const u8) Allocator.Error!void {
+    const local = user_id[1..std.mem.findScalar(u8, user_id, ':').?];
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = try world.memberContent("invite", local) });
+}
+
+pub fn say(world: *World, room: *Room, sender: []const u8, body: []const u8) Allocator.Error!*const Event {
+    var content: Writer.Allocating = .init(world.gpa);
+    defer content.deinit();
+    content.writer.writeAll("{\"msgtype\":\"m.text\",\"body\":") catch return error.OutOfMemory;
+    writeString(&content.writer, body) catch return error.OutOfMemory;
+    content.writer.writeByte('}') catch return error.OutOfMemory;
+    return world.addEvent(room, .{ .type = "m.room.message", .sender = sender, .content = content.written() });
+}
+
+/// The world the tests use: alice, whose password is "wonderland", in a
+/// named room with a topic and an avatar, an encrypted room and a direct
+/// chat with bob, and invited to a fourth room. The garden has 60 messages,
+/// more than one sync's timeline holds, receipts and alice's unread count.
+pub fn initSmall(gpa: Allocator) Allocator.Error!World {
+    var world: World = .init(gpa);
+    errdefer world.deinit();
+    const alice = try world.addUser("alice", "wonderland");
+    const bob = try world.addUser("bob", "builder");
+    const carol = try world.addUser("carol", "singer");
+
+    const garden = try world.createRoom("garden", alice);
+    _ = try world.addEvent(garden, .{ .type = "m.room.name", .sender = alice, .state_key = "", .content = "{\"name\":\"The Garden\"}" });
+    _ = try world.addEvent(garden, .{ .type = "m.room.topic", .sender = alice, .state_key = "", .content = "{\"topic\":\"Flowers and \\\"weeds\\\"\"}" });
+    _ = try world.addEvent(garden, .{ .type = "m.room.avatar", .sender = alice, .state_key = "", .content = "{\"url\":\"mxc://fake.local/rose\"}" });
+    try world.join(garden, bob);
+    try world.join(garden, carol);
+    var buffer: [64]u8 = undefined;
+    for (0..60) |i| {
+        const sender = if (i % 3 == 0) bob else if (i % 3 == 1) carol else alice;
+        _ = try world.say(garden, sender, std.mem.print(&buffer, "garden message {d}", .{i}) catch unreachable);
+    }
+    const last = garden.events.items[garden.events.items.len - 1].id;
+    try world.addReceipt(garden, bob, last);
+    world.setUnread(garden, 4, 1);
+    try world.setAccountData(garden, alice, "m.fully_read", try world.print("{{\"event_id\":\"{s}\"}}", .{last}));
+    try world.setTyping(garden, &.{carol});
+
+    const vault = try world.createRoom("vault", alice);
+    _ = try world.addEvent(vault, .{ .type = "m.room.name", .sender = alice, .state_key = "", .content = "{\"name\":\"Vault\"}" });
+    _ = try world.addEvent(vault, .{ .type = "m.room.encryption", .sender = alice, .state_key = "", .content = "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}" });
+    try world.join(vault, bob);
+    _ = try world.addEvent(vault, .{ .type = "m.room.encrypted", .sender = bob, .content = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"ciphertext\":\"AwgAEnACgAkLmt6qF84IK++J7UDH2Za1YVchHyprqTqsg\",\"device_id\":\"BOBDEVICE\",\"sender_key\":\"Sz0GvLtv2LsZ8vVR2qPgFxl3+8XpXZR6XFC7nuaJ4n0\",\"session_id\":\"X3lUlvLELLYxeTx4yOVu6UDpasGEVO0Jbu+QFnm0cKQ\"}" });
+
+    const chat = try world.createRoom("chat", bob);
+    try world.join(chat, alice);
+    _ = try world.say(chat, bob, "hi alice");
+
+    const party = try world.createRoom("party", carol);
+    _ = try world.addEvent(party, .{ .type = "m.room.name", .sender = carol, .state_key = "", .content = "{\"name\":\"Party\"}" });
+    try world.invite(party, carol, alice);
+
+    try world.setAccountData(null, alice, "m.direct", try world.print("{{\"{s}\":[\"{s}\"]}}", .{ bob, chat.id }));
+    try world.addMedia("rose", "image/png", "\x89PNG\r\n\x1a\nrose pixels");
+    try world.addMedia("rose-thumbnail", "image/png", "\x89PNG\r\n\x1a\nsmall rose");
+    return world;
+}
+
+/// The sizes of the benchmark's world.
+pub const BenchOptions = struct {
+    rooms: u32 = 500,
+    /// Messages in every room after its state.
+    messages: u32 = 150,
+    /// Messages in the first room, which is paged back.
+    deep_messages: u32 = 1200,
+    members: u32 = 20,
+    seed: u64 = 0x6d61747269780a,
+};
+
+const words = [_][]const u8{
+    "the",    "garden", "is",     "quiet",   "tonight", "and",    "we",    "should", "meet",    "at",
+    "noon",   "maybe",  "bring",  "coffee",  "build",   "fails",  "on",    "master", "again",   "fixed",
+    "it",     "with",   "a",      "patch",   "review",  "please", "looks", "good",   "to",      "me",
+    "ship",   "release", "notes", "tomorrow", "lunch",  "anyone", "rain",  "sun",    "weekend", "plans",
+    "zig",    "matrix", "rooms",  "sync",    "faster",  "than",   "rust",  "really", "nice",    "work",
+};
+
+fn sentence(world: *World, random: std.Random, w: *Writer) !void {
+    _ = world;
+    const n = 4 + random.uintLessThan(u32, 24);
+    for (0..n) |i| {
+        if (i != 0) try w.writeByte(' ');
+        try w.writeAll(words[random.uintLessThan(usize, words.len)]);
+    }
+}
+
+/// The world of the benchmark: `rooms` rooms of `members` members each,
+/// a tenth of them encrypted, with a name, a topic and an avatar on some,
+/// and `messages` events after their state, of which most are text and the
+/// rest replies, reactions, edits and images. Its user is alice, whose
+/// password is "wonderland".
+pub fn initBench(gpa: Allocator, options: BenchOptions) !World {
+    var world: World = .init(gpa);
+    errdefer world.deinit();
+    var prng: std.Random.DefaultPrng = .init(options.seed);
+    const random = prng.random();
+    const alice = try world.addUser("alice", "wonderland");
+    var people: std.ArrayList([]const u8) = .empty;
+    defer people.deinit(gpa);
+    for (0..options.members * 4) |i| {
+        var name: [16]u8 = undefined;
+        try people.append(gpa, try world.addUser(std.mem.print(&name, "user{d}", .{i}) catch unreachable, "password"));
+    }
+    var content: Writer.Allocating = .init(gpa);
+    defer content.deinit();
+    for (0..options.rooms) |room_index| {
+        var local: [16]u8 = undefined;
+        const room = try world.createRoom(std.mem.print(&local, "room{d}", .{room_index}) catch unreachable, alice);
+        const is_encrypted = room_index % 10 == 9;
+        if (room_index % 5 != 4) _ = try world.addEvent(room, .{ .type = "m.room.name", .sender = alice, .state_key = "", .content = try world.print("{{\"name\":\"Room {d}\"}}", .{room_index}) });
+        if (room_index % 2 == 0) _ = try world.addEvent(room, .{ .type = "m.room.topic", .sender = alice, .state_key = "", .content = try world.print("{{\"topic\":\"Talk about topic {d}, and more\"}}", .{room_index}) });
+        if (room_index % 3 == 0) _ = try world.addEvent(room, .{ .type = "m.room.avatar", .sender = alice, .state_key = "", .content = try world.print("{{\"url\":\"mxc://fake.local/avatar{d}\"}}", .{room_index}) });
+        if (is_encrypted) _ = try world.addEvent(room, .{ .type = "m.room.encryption", .sender = alice, .state_key = "", .content = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_ms\":604800000}" });
+        const offset = random.uintLessThan(usize, people.items.len - options.members);
+        const members = people.items[offset..][0 .. options.members - 1];
+        for (members) |m| try world.join(room, m);
+
+        const count = if (room_index == 0) options.deep_messages else options.messages;
+        for (0..count) |i| {
+            const sender = members[random.uintLessThan(usize, @min(members.len, 6))];
+            content.clearRetainingCapacity();
+            const w = &content.writer;
+            const roll = random.uintLessThan(u32, 100);
+            const events = room.events.items;
+            const recent = events[events.len - 1 - random.uintLessThan(usize, @min(i + 1, 10))].id;
+            if (is_encrypted) {
+                var cipher: [240]u8 = undefined;
+                random.bytes(&cipher);
+                var text: [320]u8 = undefined;
+                const encoded = std.base64.standard_no_pad.Encoder.encode(&text, &cipher);
+                try w.print("{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"ciphertext\":\"{s}\",\"device_id\":\"DEVICE{d}\",\"sender_key\":\"Sz0GvLtv2LsZ8vVR2qPgFxl3+8XpXZR6XFC7nuaJ4n0\",\"session_id\":\"X3lUlvLELLYxeTx4yOVu6UDpasGEVO0Jbu+QFnm0cKQ\"}}", .{ encoded, room_index });
+                _ = try world.addEvent(room, .{ .type = "m.room.encrypted", .sender = sender, .content = content.written() });
+            } else if (roll < 8) {
+                const keys = [_][]const u8{ "👍", "❤️", "😂", "🎉" };
+                try w.print("{{\"m.relates_to\":{{\"rel_type\":\"m.annotation\",\"event_id\":\"{s}\",\"key\":\"{s}\"}}}}", .{ recent, keys[random.uintLessThan(usize, keys.len)] });
+                _ = try world.addEvent(room, .{ .type = "m.reaction", .sender = sender, .content = content.written() });
+            } else if (roll < 13) {
+                try w.writeAll("{\"msgtype\":\"m.text\",\"body\":\"");
+                try sentence(&world, random, w);
+                try w.print("\",\"m.relates_to\":{{\"m.in_reply_to\":{{\"event_id\":\"{s}\"}}}}}}", .{recent});
+                _ = try world.addEvent(room, .{ .type = "m.room.message", .sender = sender, .content = content.written() });
+            } else if (roll < 15) {
+                try w.writeAll("{\"msgtype\":\"m.text\",\"body\":\" * ");
+                try sentence(&world, random, w);
+                try w.writeAll("\",\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":\"");
+                try sentence(&world, random, w);
+                try w.print("\"}},\"m.relates_to\":{{\"rel_type\":\"m.replace\",\"event_id\":\"{s}\"}}}}", .{recent});
+                _ = try world.addEvent(room, .{ .type = "m.room.message", .sender = sender, .content = content.written() });
+            } else if (roll < 20) {
+                try w.print("{{\"msgtype\":\"m.image\",\"body\":\"photo{d}.jpg\",\"url\":\"mxc://fake.local/photo{d}\",\"info\":{{\"mimetype\":\"image/jpeg\",\"size\":{d},\"w\":1024,\"h\":768}}}}", .{ i, i, 100000 + random.uintLessThan(u32, 900000) });
+                _ = try world.addEvent(room, .{ .type = "m.room.message", .sender = sender, .content = content.written() });
+            } else if (roll < 30) {
+                try w.writeAll("{\"msgtype\":\"m.text\",\"body\":\"");
+                try sentence(&world, random, w);
+                try w.writeAll("\",\"format\":\"org.matrix.custom.html\",\"formatted_body\":\"<b>");
+                try sentence(&world, random, w);
+                try w.writeAll("</b>\"}");
+                _ = try world.addEvent(room, .{ .type = "m.room.message", .sender = sender, .content = content.written() });
+            } else {
+                try w.writeAll("{\"msgtype\":\"m.text\",\"body\":\"");
+                try sentence(&world, random, w);
+                try w.writeAll("\"}");
+                _ = try world.addEvent(room, .{ .type = "m.room.message", .sender = sender, .content = content.written() });
+            }
+        }
+        const events = room.events.items;
+        for (members[0..3], 0..) |m, k| try world.addReceipt(room, m, events[events.len - 1 - k].id);
+        world.setUnread(room, random.uintLessThan(u32, 20), random.uintLessThan(u32, 3));
+        try world.setAccountData(room, alice, "m.fully_read", try world.print("{{\"event_id\":\"{s}\"}}", .{events[events.len - 1].id}));
+        if (room_index % 10 == 0) try world.setAccountData(room, alice, "m.tag", "{\"tags\":{\"m.favourite\":{\"order\":0.5}}}");
+    }
+    try world.setAccountData(null, alice, "m.push_rules", "{\"global\":{}}");
+    return world;
+}
+
+/// Adds `count` messages spread over the first `rooms` rooms, from their
+/// members, and moves a receipt in each, as the benchmark's incremental
+/// sync carries.
+pub fn inject(world: *World, count: u32, rooms: u32) !void {
+    var buffer: [64]u8 = undefined;
+    for (0..count) |i| {
+        const room = world.rooms.items[i % @min(rooms, world.rooms.items.len)];
+        const sender = room.events.items[room.events.items.len - 1].sender;
+        _ = try world.say(room, sender, std.mem.print(&buffer, "new message {d} since the last sync", .{i}) catch unreachable);
+    }
+    for (world.rooms.items[0..@min(rooms, world.rooms.items.len)]) |room| {
+        const last = room.events.items[room.events.items.len - 1];
+        try world.addReceipt(room, last.sender, last.id);
+    }
+}
+
+test initSmall {
+    var world = try initSmall(std.testing.allocator);
+    defer world.deinit();
+    const session = (try world.login("alice", "wonderland", null)).?;
+    try std.testing.expectEqual(null, try world.login("alice", "wrong", null));
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var scratch: std.ArrayList([]const u8) = .empty;
+    defer scratch.deinit(std.testing.allocator);
+    try world.writeSync(&out.writer, .{ .session = session, .since = null, .timeline_limit = 20, .lazy_load_members = true }, &scratch);
+    // The response is JSON.
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const join_rooms = parsed.value.object.get("rooms").?.object.get("join").?.object;
+    try std.testing.expectEqual(@as(usize, 3), join_rooms.count());
+    const garden = join_rooms.get("!garden:fake.local").?.object;
+    try std.testing.expectEqual(@as(usize, 20), garden.get("timeline").?.object.get("events").?.array.items.len);
+    try std.testing.expect(garden.get("timeline").?.object.get("limited").?.bool);
+}
+
+test initBench {
+    var world = try initBench(std.testing.allocator, .{ .rooms = 10, .messages = 20, .deep_messages = 50, .members = 8 });
+    defer world.deinit();
+    try std.testing.expectEqual(@as(usize, 10), world.rooms.items.len);
+    const session = (try world.login("alice", "wonderland", null)).?;
+    var out: Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    var scratch: std.ArrayList([]const u8) = .empty;
+    defer scratch.deinit(std.testing.allocator);
+    try world.writeSync(&out.writer, .{ .session = session, .since = null, .timeline_limit = 20 }, &scratch);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
+    defer parsed.deinit();
+    const before = world.stream;
+    try world.inject(20, 10);
+    try std.testing.expect(world.hasNews(session.user_id, before));
+}
