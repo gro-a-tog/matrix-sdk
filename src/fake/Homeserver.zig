@@ -29,6 +29,10 @@ is_stopping: bool = false,
 /// The next sync response stops halfway, and the connection closes, as
 /// when a network fails.
 drop_next_sync: bool = false,
+/// The next sync response ends after its device parts, in a body that is
+/// whole but is not JSON, so that a client takes its to-device messages
+/// and then fails, as when a server sends a broken response.
+corrupt_next_sync: bool = false,
 /// The `since` of the latest sync, or null when it had none.
 last_since: ?u64 = null,
 sync_count: u32 = 0,
@@ -404,6 +408,12 @@ fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, se
     };
     response.clearRetainingCapacity();
     try hs.world.writeSync(&response.writer, .{ .session = session, .since = since, .timeline_limit = filter.timeline_limit, .lazy_load_members = filter.lazy_load_members, .has_rooms = filter.has_rooms }, scratch);
+    if (hs.corrupt_next_sync) {
+        hs.corrupt_next_sync = false;
+        const rooms = std.mem.find(u8, response.written(), "\"rooms\":") orelse response.written().len;
+        response.shrinkRetainingCapacity(rooms);
+        try response.writer.writeAll("\"rooms\":]}");
+    }
     if (hs.drop_next_sync) {
         hs.drop_next_sync = false;
         // The head promises the whole body, and half of it comes.
@@ -632,7 +642,8 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 
 /// The routes that drive the fake: `POST /_fake/inject?events=N&rooms=M`
 /// adds messages, `POST /_fake/drop-next-sync` cuts the next sync's
-/// response in half, and `POST /_fake/share-room-keys?user=ID` sends the
+/// response in half, `POST /_fake/corrupt-next-sync` breaks it after its
+/// device parts, and `POST /_fake/share-room-keys?user=ID` sends the
 /// room keys of the encrypted benchmark world to each device of the user
 /// that has uploaded its keys, and `GET /_fake/to-device-count?sender=ID`
 /// counts the to-device messages the user has sent.
@@ -650,6 +661,12 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         _ = hs.lock();
         defer hs.unlock();
         hs.drop_next_sync = true;
+        return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/corrupt-next-sync")) {
+        _ = hs.lock();
+        defer hs.unlock();
+        hs.corrupt_next_sync = true;
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/to-device-count")) {

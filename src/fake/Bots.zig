@@ -208,25 +208,68 @@ pub fn shareRoomKeys(bots: *Bots, world: *World, io: Io, user_id: []const u8) Sh
             defer session.deinit();
             for (bots.room_keys.items) |k| {
                 if (k.device != bot) continue;
-                plaintext.clearRetainingCapacity();
-                try plaintext.writer.print("{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"" ++ megolm_algorithm ++ "\",\"room_id\":\"{s}\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}},\"sender\":\"{s}\",\"sender_device\":\"{s}\",\"keys\":{{\"ed25519\":\"{s}\"}},\"recipient\":\"{s}\",\"recipient_keys\":{{\"ed25519\":\"{s}\"}}}}", .{
-                    k.room_id, &k.session_id, &k.session_key, bot.user_id, bot.device_id, &bot.ed25519, user_id, theirs.ed25519,
-                });
-                try message.resize(gpa, session.encryptedLength(plaintext.written().len));
-                const encrypted = try session.encrypt(io, plaintext.written(), message.items);
-                content.clearRetainingCapacity();
-                const w = &content.writer;
-                try w.print("{{\"algorithm\":\"" ++ olm_algorithm ++ "\",\"sender_key\":\"{s}\",\"ciphertext\":{{\"{s}\":{{\"type\":{d},\"body\":\"", .{
-                    &bot.curve25519, &encodeKey(theirs.curve25519), @backingInt(encrypted.message_type),
-                });
-                try writeBase64(w, encrypted.bytes);
-                try w.writeAll("\"}}}");
-                try world.sendToDevice(bot.user_id, "m.room.encrypted", user_id, target.device_id, content.written());
+                try sendKey(world, io, &session, k, &bot.ed25519, target, theirs, &plaintext, &message, &content);
                 count += 1;
             }
         }
     }
     return count;
+}
+
+/// Sends the room key of `writing` to the device `device_id` of `user_id`
+/// over a new Olm session, with `claimed_ed25519` as the signing key it
+/// claims for its sender, where an honest device claims its own, for the
+/// test that a forged claim is refused.
+pub fn sendRoomKey(bots: *Bots, world: *World, io: Io, writing: *const Writing, user_id: []const u8, device_id: []const u8, claimed_ed25519: []const u8) ShareError!void {
+    const gpa = bots.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var plaintext: Writer.Allocating = .init(gpa);
+    defer plaintext.deinit();
+    var message: std.ArrayList(u8) = .empty;
+    defer message.deinit(gpa);
+    var content: Writer.Allocating = .init(gpa);
+    defer content.deinit();
+    const target = world.findDevice(user_id, device_id) orelse return error.BadDeviceKeys;
+    const theirs = try readDeviceKeys(arena, target.keys orelse return error.BadDeviceKeys, device_id);
+    const claimed = world.claimKey(target) orelse return error.NoOneTimeKey;
+    var session = try olm.Session.createOutbound(io, &writing.device.account, theirs.curve25519, try readKey(arena, claimed.json));
+    defer session.deinit();
+    for (bots.room_keys.items) |k| {
+        if (!std.mem.eql(u8, &k.session_id, &writing.session_id)) continue;
+        return sendKey(world, io, &session, k, claimed_ed25519, target, theirs, &plaintext, &message, &content);
+    }
+}
+
+/// Sends the room key `k` from its device to `target` over `session`.
+fn sendKey(
+    world: *World,
+    io: Io,
+    session: *olm.Session,
+    k: RoomKey,
+    claimed_ed25519: []const u8,
+    target: *const World.Device,
+    theirs: DeviceKeys,
+    plaintext: *Writer.Allocating,
+    message: *std.ArrayList(u8),
+    content: *Writer.Allocating,
+) ShareError!void {
+    const bot = k.device;
+    plaintext.clearRetainingCapacity();
+    try plaintext.writer.print("{{\"type\":\"m.room_key\",\"content\":{{\"algorithm\":\"" ++ megolm_algorithm ++ "\",\"room_id\":\"{s}\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}},\"sender\":\"{s}\",\"sender_device\":\"{s}\",\"keys\":{{\"ed25519\":\"{s}\"}},\"recipient\":\"{s}\",\"recipient_keys\":{{\"ed25519\":\"{s}\"}}}}", .{
+        k.room_id, &k.session_id, &k.session_key, bot.user_id, bot.device_id, claimed_ed25519, target.user_id, theirs.ed25519,
+    });
+    try message.resize(world.gpa, session.encryptedLength(plaintext.written().len));
+    const encrypted = try session.encrypt(io, plaintext.written(), message.items);
+    content.clearRetainingCapacity();
+    const w = &content.writer;
+    try w.print("{{\"algorithm\":\"" ++ olm_algorithm ++ "\",\"sender_key\":\"{s}\",\"ciphertext\":{{\"{s}\":{{\"type\":{d},\"body\":\"", .{
+        &bot.curve25519, &encodeKey(theirs.curve25519), @backingInt(encrypted.message_type),
+    });
+    try writeBase64(w, encrypted.bytes);
+    try w.writeAll("\"}}}");
+    try world.sendToDevice(bot.user_id, "m.room.encrypted", target.user_id, target.device_id, content.written());
 }
 
 fn isWriter(bots: *const Bots, device: *const Device) bool {
