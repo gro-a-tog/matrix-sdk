@@ -1,0 +1,488 @@
+//! A fake Matrix homeserver over HTTP, serving a `World` on 127.0.0.1: the
+//! part of the client-server API that the client speaks, and a few routes
+//! under `/_fake/` that a test or the benchmark drives it with.
+//!
+//! It runs one thread to accept connections and one for each connection,
+//! as std's own HTTP tests serve (`lib/std/http/test.zig`), and a lock
+//! guards the world. A sync with a timeout waits on a condition that any
+//! change of the world signals.
+
+const Homeserver = @This();
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const http = std.http;
+const World = @import("World.zig");
+
+gpa: Allocator,
+io: Io,
+world: *World,
+server: Io.net.Server,
+mutex: Io.Mutex = .init,
+changed: Io.Condition = .init,
+accept_thread: ?std.Thread = null,
+connections: std.ArrayList(*Connection) = .empty,
+is_stopping: bool = false,
+/// The next sync response stops halfway, and the connection closes, as
+/// when a network fails.
+drop_next_sync: bool = false,
+/// The `since` of the latest sync, or null when it had none.
+last_since: ?u64 = null,
+sync_count: u32 = 0,
+/// Each request on one line, method and target, when not null.
+request_log: ?*Io.Writer = null,
+
+const Connection = struct {
+    stream: Io.net.Stream,
+    thread: std.Thread,
+    is_done: std.atomic.Value(bool) = .init(false),
+};
+
+/// Listens on 127.0.0.1 at `port`, or any free port for 0, and serves
+/// `world` until `stop`.
+pub fn start(gpa: Allocator, io: Io, world: *World, port: u16) !*Homeserver {
+    const address = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const hs = try gpa.create(Homeserver);
+    errdefer gpa.destroy(hs);
+    hs.* = .{
+        .gpa = gpa,
+        .io = io,
+        .world = world,
+        .server = try address.listen(io, .{ .reuse_address = true }),
+    };
+    errdefer hs.server.deinit(io);
+    hs.accept_thread = try std.Thread.spawn(.{}, acceptLoop, .{hs});
+    return hs;
+}
+
+/// The port it listens on.
+pub fn getPort(hs: *const Homeserver) u16 {
+    return hs.server.socket.address.getPort();
+}
+
+/// Writes the base URL of the server into `buffer`.
+pub fn url(hs: *const Homeserver, buffer: []u8) []const u8 {
+    return std.mem.print(buffer, "http://127.0.0.1:{d}", .{hs.getPort()}) catch unreachable;
+}
+
+/// Stops accepting, ends every connection and frees the server.
+pub fn stop(hs: *Homeserver) void {
+    const io = hs.io;
+    hs.mutex.lockUncancelable(io);
+    hs.is_stopping = true;
+    hs.changed.broadcast(io);
+    hs.mutex.unlock(io);
+    // A connection to itself wakes the accepting thread.
+    if (hs.server.socket.address.connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {}
+    if (hs.accept_thread) |t| t.join();
+    for (hs.connections.items) |c| {
+        c.stream.shutdown(io, .both) catch {};
+        c.thread.join();
+        c.stream.close(io);
+        hs.gpa.destroy(c);
+    }
+    hs.connections.deinit(hs.gpa);
+    hs.server.deinit(io);
+    hs.gpa.destroy(hs);
+}
+
+/// Locks the world, for a test that changes it while the server runs.
+/// `unlock` wakes any sync that waits.
+pub fn lock(hs: *Homeserver) *World {
+    hs.mutex.lockUncancelable(hs.io);
+    return hs.world;
+}
+
+pub fn unlock(hs: *Homeserver) void {
+    hs.changed.broadcast(hs.io);
+    hs.mutex.unlock(hs.io);
+}
+
+fn acceptLoop(hs: *Homeserver) void {
+    const io = hs.io;
+    while (true) {
+        const stream = hs.server.accept(io) catch |err| {
+            std.log.err("fake homeserver: accept failed: {t}", .{err});
+            return;
+        };
+        hs.mutex.lockUncancelable(io);
+        const stopping = hs.is_stopping;
+        hs.mutex.unlock(io);
+        if (stopping) {
+            stream.close(io);
+            return;
+        }
+        hs.reapConnections();
+        const c = hs.gpa.create(Connection) catch {
+            stream.close(io);
+            continue;
+        };
+        c.* = .{ .stream = stream, .thread = undefined };
+        c.thread = std.Thread.spawn(.{}, serveConnection, .{ hs, c }) catch {
+            stream.close(io);
+            hs.gpa.destroy(c);
+            continue;
+        };
+        hs.connections.append(hs.gpa, c) catch {
+            c.stream.shutdown(io, .both) catch {};
+            c.thread.join();
+            c.stream.close(io);
+            hs.gpa.destroy(c);
+        };
+    }
+}
+
+/// Frees the connections whose clients have gone.
+fn reapConnections(hs: *Homeserver) void {
+    var i: usize = 0;
+    while (i < hs.connections.items.len) {
+        const c = hs.connections.items[i];
+        if (c.is_done.load(.acquire)) {
+            c.thread.join();
+            c.stream.close(hs.io);
+            hs.gpa.destroy(c);
+            _ = hs.connections.swapRemove(i);
+        } else i += 1;
+    }
+}
+
+fn serveConnection(hs: *Homeserver, c: *Connection) void {
+    defer c.is_done.store(true, .release);
+    const io = hs.io;
+    var recv_buffer: [16 * 1024]u8 = undefined;
+    var send_buffer: [64 * 1024]u8 = undefined;
+    var reader = c.stream.reader(io, &recv_buffer);
+    var writer = c.stream.writer(io, &send_buffer);
+    var server = http.Server.init(&reader.interface, &writer.interface);
+    var response: Io.Writer.Allocating = .init(hs.gpa);
+    defer response.deinit();
+    var scratch: std.ArrayList([]const u8) = .empty;
+    defer scratch.deinit(hs.gpa);
+    while (server.reader.state == .ready) {
+        var request = server.receiveHead() catch return;
+        hs.handle(&request, &response, &scratch) catch |err| switch (err) {
+            // The peer sees the end of the stream at once, as when a server
+            // dies partway through a response, not when the accept loop
+            // reaps the connection.
+            error.ConnectionDropped => return c.stream.shutdown(io, .both) catch {},
+            else => {
+                std.log.err("fake homeserver: {s} failed: {t}", .{ request.head.target, err });
+                return;
+            },
+        };
+    }
+}
+
+/// The parts of a request's target.
+const Target = struct {
+    path: []const u8,
+    query: []const u8,
+
+    fn parse(target: []const u8) Target {
+        const q = std.mem.findScalar(u8, target, '?') orelse return .{ .path = target, .query = "" };
+        return .{ .path = target[0..q], .query = target[q + 1 ..] };
+    }
+
+    /// The value of `name` in the query, percent-decoded into `buffer`.
+    fn param(t: Target, name: []const u8, buffer: []u8) ?[]const u8 {
+        var it = std.mem.splitScalar(u8, t.query, '&');
+        while (it.next()) |pair| {
+            const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+            if (!std.mem.eql(u8, pair[0..eq], name)) continue;
+            const value = pair[eq + 1 ..];
+            if (value.len > buffer.len) return null;
+            @memcpy(buffer[0..value.len], value);
+            return std.Uri.percentDecodeInPlace(buffer[0..value.len]);
+        }
+        return null;
+    }
+};
+
+/// Splits `path` after `prefix` into its segments, percent-decoded into
+/// `buffer`.
+fn segments(path: []const u8, prefix: []const u8, out: [][]const u8, buffer: []u8) ?[][]const u8 {
+    if (!std.mem.startsWith(u8, path, prefix)) return null;
+    var it = std.mem.splitScalar(u8, path[prefix.len..], '/');
+    var n: usize = 0;
+    var used: usize = 0;
+    while (it.next()) |segment| {
+        if (n == out.len or used + segment.len > buffer.len) return null;
+        @memcpy(buffer[used..][0..segment.len], segment);
+        out[n] = std.Uri.percentDecodeInPlace(buffer[used..][0..segment.len]);
+        used += segment.len;
+        n += 1;
+    }
+    return out[0..n];
+}
+
+const HandleError = error{ConnectionDropped} || Allocator.Error || Io.Writer.Error || http.Server.Request.ExpectContinueError || Io.Reader.Error || Io.Reader.LimitedAllocError;
+
+fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.Allocating, scratch: *std.ArrayList([]const u8)) HandleError!void {
+    const io = hs.io;
+    const target = Target.parse(request.head.target);
+    const method = request.head.method;
+    var auth_buffer: [128]u8 = undefined;
+    const token: ?[]const u8 = blk: {
+        var it = request.iterateHeaders();
+        while (it.next()) |header| {
+            if (!std.ascii.eqlIgnoreCase(header.name, "authorization")) continue;
+            const prefix = "Bearer ";
+            if (!std.mem.startsWith(u8, header.value, prefix)) break :blk null;
+            const value = header.value[prefix.len..];
+            if (value.len > auth_buffer.len) break :blk null;
+            @memcpy(auth_buffer[0..value.len], value);
+            break :blk auth_buffer[0..value.len];
+        }
+        break :blk null;
+    };
+    var path_buffer: [1024]u8 = undefined;
+    const path_len = @min(target.path.len, path_buffer.len);
+    @memcpy(path_buffer[0..path_len], target.path[0..path_len]);
+    const path = path_buffer[0..path_len];
+    if (hs.request_log) |log| {
+        hs.mutex.lockUncancelable(io);
+        defer hs.mutex.unlock(io);
+        log.print("{t} {s}\n", .{ method, request.head.target }) catch {};
+        log.flush() catch {};
+    }
+
+    // The body, read before the head's strings expire.
+    var body_buffer: [64]u8 = undefined;
+    const body: []u8 = if (method == .POST or method == .PUT)
+        try (try request.readerExpectContinue(&body_buffer)).allocRemaining(hs.gpa, .limited(1 << 20))
+    else
+        &.{};
+    defer hs.gpa.free(body);
+
+    response.clearRetainingCapacity();
+    const w = &response.writer;
+    var seg_out: [8][]const u8 = undefined;
+    var seg_buffer: [1024]u8 = undefined;
+
+    if (std.mem.eql(u8, path, "/.well-known/matrix/client")) {
+        try w.print("{{\"m.homeserver\":{{\"base_url\":\"http://127.0.0.1:{d}\"}}}}", .{hs.getPort()});
+        return respond(request, response.written(), .ok);
+    }
+    if (std.mem.eql(u8, path, "/_matrix/client/versions")) {
+        return respond(request, "{\"versions\":[\"v1.11\",\"v1.12\",\"v1.13\"],\"unstable_features\":{}}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/login")) {
+        if (method == .GET) return respond(request, "{\"flows\":[{\"type\":\"m.login.password\"}]}", .ok);
+        return hs.handleLogin(request, body, w);
+    }
+    if (std.mem.startsWith(u8, path, "/_fake/")) return hs.handleFake(request, target, path);
+
+    // Everything else needs a session.
+    hs.mutex.lockUncancelable(io);
+    const session = if (token) |t| hs.world.findSession(t) else null;
+    hs.mutex.unlock(io);
+    const s = session orelse return respondError(request, .unauthorized, "M_UNKNOWN_TOKEN", "Unknown access token");
+
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/account/whoami")) {
+        try w.print("{{\"user_id\":\"{s}\",\"device_id\":\"{s}\"}}", .{ s.user_id, s.device_id });
+        return respond(request, response.written(), .ok);
+    }
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/logout")) {
+        hs.mutex.lockUncancelable(io);
+        hs.world.logout(s.token);
+        hs.mutex.unlock(io);
+        return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/sync")) return hs.handleSync(request, target, s, response, scratch);
+    if (segments(path, "/_matrix/client/v3/rooms/", &seg_out, &seg_buffer)) |parts| {
+        return hs.handleRoom(request, target, s, parts, body, response);
+    }
+    if (segments(path, "/_matrix/client/v1/media/", &seg_out, &seg_buffer)) |parts| {
+        return hs.handleMedia(request, parts, target);
+    }
+    if (segments(path, "/_matrix/client/v3/user/", &seg_out, &seg_buffer)) |parts| {
+        if (parts.len == 2 and std.mem.eql(u8, parts[1], "filter") and method == .POST) return respond(request, "{\"filter_id\":\"1\"}", .ok);
+        if (parts.len >= 3 and std.mem.eql(u8, parts[1], "account_data")) return respondError(request, .not_found, "M_NOT_FOUND", "No account data");
+    }
+    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/pushrules")) return respond(request, "{\"global\":{}}", .ok);
+    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/profile/")) return respond(request, "{}", .ok);
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/capabilities")) return respond(request, "{\"capabilities\":{}}", .ok);
+    return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
+}
+
+fn respond(request: *http.Server.Request, body: []const u8, status: http.Status) HandleError!void {
+    request.respond(body, .{
+        .status = status,
+        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+    }) catch return error.ConnectionDropped;
+}
+
+fn respondError(request: *http.Server.Request, status: http.Status, errcode: []const u8, message: []const u8) HandleError!void {
+    var buffer: [256]u8 = undefined;
+    const body = std.mem.print(&buffer, "{{\"errcode\":\"{s}\",\"error\":\"{s}\"}}", .{ errcode, message }) catch unreachable;
+    return respond(request, body, status);
+}
+
+fn handleLogin(hs: *Homeserver, request: *http.Server.Request, body: []const u8, w: *Io.Writer) HandleError!void {
+    const Login = struct {
+        identifier: ?struct { user: ?[]const u8 = null } = null,
+        user: ?[]const u8 = null,
+        password: []const u8 = "",
+        device_id: ?[]const u8 = null,
+    };
+    const parsed = std.json.parseFromSlice(Login, hs.gpa, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(request, .bad_request, "M_BAD_JSON", "Bad login");
+    defer parsed.deinit();
+    const user = if (parsed.value.identifier) |i| i.user orelse parsed.value.user orelse "" else parsed.value.user orelse "";
+    hs.mutex.lockUncancelable(hs.io);
+    const session = try hs.world.login(user, parsed.value.password, parsed.value.device_id);
+    hs.mutex.unlock(hs.io);
+    const s = session orelse return respondError(request, .forbidden, "M_FORBIDDEN", "Invalid username or password");
+    try w.print("{{\"user_id\":\"{s}\",\"access_token\":\"{s}\",\"device_id\":\"{s}\",\"home_server\":\"{s}\"}}", .{ s.user_id, s.token, s.device_id, hs.world.server_name });
+    return respond(request, w.buffered(), .ok);
+}
+
+/// What the client's filter asks of a sync.
+fn readFilter(gpa: Allocator, text: []const u8) struct { u32, bool } {
+    const Filter = struct {
+        room: ?struct {
+            timeline: ?struct { limit: ?u32 = null } = null,
+            state: ?struct { lazy_load_members: ?bool = null } = null,
+        } = null,
+    };
+    const parsed = std.json.parseFromSlice(Filter, gpa, text, .{ .ignore_unknown_fields = true }) catch return .{ 10, false };
+    defer parsed.deinit();
+    const room = parsed.value.room orelse return .{ 10, false };
+    const limit = if (room.timeline) |t| t.limit orelse 10 else 10;
+    const lazy = if (room.state) |s| s.lazy_load_members orelse false else false;
+    return .{ limit, lazy };
+}
+
+fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, session: World.Session, response: *Io.Writer.Allocating, scratch: *std.ArrayList([]const u8)) HandleError!void {
+    const io = hs.io;
+    var buffer: [512]u8 = undefined;
+    const since: ?u64 = if (target.param("since", &buffer)) |s|
+        (if (s.len > 1 and s[0] == 's') std.fmt.parseInt(u64, s[1..], 10) catch null else null)
+    else
+        null;
+    const timeout_ms: u64 = if (target.param("timeout", &buffer)) |t| std.fmt.parseInt(u64, t, 10) catch 0 else 0;
+    const limit, const lazy = if (target.param("filter", &buffer)) |f| readFilter(hs.gpa, f) else .{ 10, false };
+
+    hs.mutex.lockUncancelable(io);
+    defer hs.mutex.unlock(io);
+    hs.last_since = since;
+    hs.sync_count += 1;
+    if (since) |s| if (timeout_ms != 0) {
+        const deadline = Io.Clock.awake.now(io).addDuration(.fromMilliseconds(@intCast(timeout_ms)));
+        while (!hs.world.hasNews(session.user_id, s) and !hs.is_stopping) {
+            hs.changed.waitTimeout(io, &hs.mutex, .{ .deadline = .{ .raw = deadline, .clock = .awake } }) catch break;
+        }
+    };
+    response.clearRetainingCapacity();
+    try hs.world.writeSync(&response.writer, .{ .session = session, .since = since, .timeline_limit = limit, .lazy_load_members = lazy }, scratch);
+    if (hs.drop_next_sync) {
+        hs.drop_next_sync = false;
+        // The head promises the whole body, and half of it comes.
+        const body = response.written();
+        var stream = request.respondStreaming(&.{}, .{ .content_length = body.len }) catch return error.ConnectionDropped;
+        stream.writer.writeAll(body[0 .. body.len / 2]) catch {};
+        stream.flush() catch {};
+        return error.ConnectionDropped;
+    }
+    return respond(request, response.written(), .ok);
+}
+
+fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, session: World.Session, parts: []const []const u8, body: []const u8, response: *Io.Writer.Allocating) HandleError!void {
+    const io = hs.io;
+    hs.mutex.lockUncancelable(io);
+    var locked = true;
+    defer if (locked) hs.mutex.unlock(io);
+    const room = hs.world.findRoom(parts[0]) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+    const membership = room.membershipOf(session.user_id) orelse "leave";
+    if (!std.mem.eql(u8, membership, "join")) return respondError(request, .forbidden, "M_FORBIDDEN", "You are not in this room");
+    const w = &response.writer;
+    response.clearRetainingCapacity();
+    if (parts.len == 4 and std.mem.eql(u8, parts[1], "send") and request.head.method == .PUT) {
+        const event_id = if (hs.world.findTransaction(room, session.token, parts[3])) |e| e.id else (try hs.world.addEvent(room, .{
+            .type = parts[2],
+            .sender = session.user_id,
+            .content = if (body.len == 0) "{}" else body,
+            .token = session.token,
+            .transaction_id = parts[3],
+        })).id;
+        try w.print("{{\"event_id\":\"{s}\"}}", .{event_id});
+        hs.changed.broadcast(io);
+        return respond(request, response.written(), .ok);
+    }
+    if (parts.len == 4 and std.mem.eql(u8, parts[1], "redact") and request.head.method == .PUT) {
+        const event_id = if (hs.world.findTransaction(room, session.token, parts[3])) |e| e.id else blk: {
+            if (room.findEvent(parts[2]) == null) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown event");
+            const Reason = struct { reason: ?[]const u8 = null };
+            const parsed = std.json.parseFromSlice(Reason, hs.gpa, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
+                return respondError(request, .bad_request, "M_BAD_JSON", "Bad redaction");
+            defer parsed.deinit();
+            break :blk (try hs.world.redact(room, parts[2], session.user_id, parsed.value.reason, session.token, parts[3])).id;
+        };
+        try w.print("{{\"event_id\":\"{s}\"}}", .{event_id});
+        hs.changed.broadcast(io);
+        return respond(request, response.written(), .ok);
+    }
+    if (parts.len == 4 and std.mem.eql(u8, parts[1], "receipt")) {
+        try hs.world.addReceipt(room, session.user_id, parts[3]);
+        hs.changed.broadcast(io);
+        return respond(request, "{}", .ok);
+    }
+    if (parts.len == 2 and std.mem.eql(u8, parts[1], "messages")) {
+        var buffer: [512]u8 = undefined;
+        const from_text = target.param("from", &buffer) orelse "";
+        const from: u64 = if (from_text.len > 1 and (from_text[0] == 't' or from_text[0] == 's'))
+            std.fmt.parseInt(u64, from_text[1..], 10) catch (hs.world.stream + 1)
+        else
+            hs.world.stream + 1;
+        const limit: u32 = if (target.param("limit", &buffer)) |l| std.fmt.parseInt(u32, l, 10) catch 10 else 10;
+        const lazy = if (target.param("filter", &buffer)) |f| std.mem.find(u8, f, "\"lazy_load_members\":true") != null else false;
+        try hs.world.writeMessages(w, room, from, limit, lazy, session.token);
+        hs.mutex.unlock(io);
+        locked = false;
+        return respond(request, response.written(), .ok);
+    }
+    if (parts.len >= 2 and std.mem.eql(u8, parts[1], "members")) {
+        return respond(request, "{\"chunk\":[]}", .ok);
+    }
+    return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized room request");
+}
+
+fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []const u8, target: Target) HandleError!void {
+    if (parts.len != 3 or !std.mem.eql(u8, parts[1], hs.world.server_name)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
+    const is_thumbnail = std.mem.eql(u8, parts[0], "thumbnail");
+    if (!is_thumbnail and !std.mem.eql(u8, parts[0], "download")) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized media request");
+    var name_buffer: [256]u8 = undefined;
+    const name = if (is_thumbnail) blk: {
+        var buffer: [32]u8 = undefined;
+        if (target.param("width", &buffer) == null) return respondError(request, .bad_request, "M_MISSING_PARAM", "Thumbnails need a width");
+        break :blk std.mem.print(&name_buffer, "{s}-thumbnail", .{parts[2]}) catch return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
+    } else parts[2];
+    hs.mutex.lockUncancelable(hs.io);
+    const media = hs.world.findMedia(name);
+    hs.mutex.unlock(hs.io);
+    const m = media orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
+    request.respond(m.bytes, .{ .extra_headers = &.{.{ .name = "content-type", .value = m.content_type }} }) catch return error.ConnectionDropped;
+}
+
+/// The routes that drive the fake: `POST /_fake/inject?events=N&rooms=M`
+/// adds messages, and `POST /_fake/drop-next-sync` cuts the next sync's
+/// response in half.
+fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
+    var buffer: [32]u8 = undefined;
+    if (std.mem.eql(u8, path, "/_fake/inject")) {
+        const events = if (target.param("events", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch 20 else 20;
+        const rooms = if (target.param("rooms", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch 10 else 10;
+        const world = hs.lock();
+        defer hs.unlock();
+        try world.inject(events, rooms);
+        return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/drop-next-sync")) {
+        _ = hs.lock();
+        defer hs.unlock();
+        hs.drop_next_sync = true;
+        return respond(request, "{}", .ok);
+    }
+    return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized fake request");
+}

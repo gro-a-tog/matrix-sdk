@@ -1,0 +1,12 @@
+//! A fake Matrix homeserver, which the tests, the command-line program's
+//! transcript and the benchmark talk to instead of a real one, as zui's
+//! `portal-fake` stands in for the desktop portal. No proof logs in to a
+//! real account.
+
+pub const World = @import("World.zig");
+pub const Homeserver = @import("Homeserver.zig");
+
+test {
+    _ = World;
+    _ = Homeserver;
+}
