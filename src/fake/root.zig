@@ -5,8 +5,10 @@
 
 pub const World = @import("World.zig");
 pub const Homeserver = @import("Homeserver.zig");
+pub const Bots = @import("Bots.zig");
 
 test {
     _ = World;
     _ = Homeserver;
+    _ = Bots;
 }

@@ -10,6 +10,15 @@
 //! that changes nothing allocates nothing: the buffers for the request, the
 //! response and the parse keep their capacity between syncs.
 //!
+//! With `Options.pickle_key`, the client is a device of end-to-end
+//! encryption: it uploads its keys, follows the devices of the members of
+//! its encrypted rooms, takes room keys from to-device events, decrypts
+//! each encrypted event as it files it, and encrypts what it sends to an
+//! encrypted room after it has shared the room's key. An event whose key
+//! comes later decrypts when the key comes, and the sync reports it as a
+//! change of its room. `crypto.Machine` holds the keys and sessions; the
+//! client makes the requests that carry them.
+//!
 //! A client must not move once it has made a request, since the
 //! connections it keeps open point back at it, as those of a
 //! `std.http.Client` do.
@@ -32,6 +41,8 @@ const Timeline = @import("room/Timeline.zig");
 const Store = @import("Store.zig");
 const sync_ = @import("sync.zig");
 const Changes = sync_.Changes;
+const Machine = @import("crypto/Machine.zig");
+const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 
 const log = std.log.scoped(.matrix);
 
@@ -58,6 +69,8 @@ has_next_batch: bool = false,
 changes: Changes = .{},
 /// What the server said about the latest request that failed.
 diagnostics: Diagnostics = .{},
+/// The device's keys and sessions, when `Options.pickle_key` was given.
+crypto: ?Machine = null,
 
 next_room_id: i64 = 1,
 transaction_counter: u64 = 0,
@@ -77,6 +90,21 @@ relations: std.ArrayList(Relation) = .empty,
 positions: std.ArrayList(Timeline.Position) = .empty,
 loaded: std.ArrayList(Loaded) = .empty,
 strings: std.ArrayList([]const u8) = .empty,
+/// What the events of a page decrypted to, while the page is read.
+pending: std.ArrayList(PendingClear) = .empty,
+plain_bytes: std.ArrayList(u8) = .empty,
+clears: std.ArrayList(Timeline.Clear) = .empty,
+/// The events that waited for a room key that came, as ranges of
+/// `stored_json`.
+waiting: std.ArrayList(Waiting) = .empty,
+/// The joined members of a room whose key is being shared, every device
+/// of theirs, those that lack the key, and those it went to.
+user_ids: std.ArrayList([]const u8) = .empty,
+recipients: std.ArrayList(Machine.Recipient) = .empty,
+unshared: std.ArrayList(Machine.Recipient) = .empty,
+sent: std.ArrayList(Machine.Recipient) = .empty,
+/// The content of an `m.room.encrypted` event being sent.
+encrypted: Io.Writer.Allocating,
 /// The sync filter, percent-encoded for the query.
 filter: []const u8,
 redirect_buffer: [4096]u8 = undefined,
@@ -97,6 +125,11 @@ pub const Options = struct {
     lazy_load_members: bool = true,
     /// The name of the device that `login` creates.
     device_display_name: []const u8 = "matrix-sdk",
+    /// The key that encrypts the device's Olm account and sessions in the
+    /// store, which the client copies. Null leaves end-to-end encryption
+    /// off: encrypted events stay encrypted, and sending to an encrypted
+    /// room fails with `error.EncryptionUnavailable`.
+    pickle_key: ?[]const u8 = null,
 };
 
 /// What the server answered to a request that failed.
@@ -143,9 +176,15 @@ pub const ApiError = error{
     BadResponse,
     InvalidUrl,
     UnknownRoom,
+    /// The room is encrypted and the client was made with no pickle key.
+    EncryptionUnavailable,
 };
 
-pub const InitError = Store.Error || json.Error || error{BadStore};
+pub const InitError = Store.Error || json.Error || error{
+    BadStore,
+    /// The store's Olm account does not open with the pickle key given.
+    BadPickleKey,
+};
 
 /// Opens the store and reads the session, the sync token, the global
 /// account data and the rooms from it.
@@ -166,12 +205,21 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
         .body = .init(gpa),
         .payload = .init(gpa),
         .scratch = .init(gpa),
+        .encrypted = .init(gpa),
         .arena = .init(gpa),
         .filter = filter,
         .decompress_buffer = decompress_buffer,
     };
+    // The options keep no pointer to the caller's key.
+    client.options.pickle_key = null;
     errdefer client.deinitMemory();
     try client.loadSession();
+    if (options.pickle_key) |key| {
+        client.crypto = try .init(gpa, io, key);
+        if (client.user_id) |user_id| if (client.device_id) |device_id| {
+            try client.crypto.?.load(&client.store, user_id, device_id);
+        };
+    }
     if (client.homeserver == null) if (options.homeserver) |url| {
         client.homeserver = try dupeUrl(gpa, url);
     };
@@ -212,6 +260,16 @@ fn deinitMemory(client: *Client) void {
     client.positions.deinit(gpa);
     client.loaded.deinit(gpa);
     client.strings.deinit(gpa);
+    client.pending.deinit(gpa);
+    client.plain_bytes.deinit(gpa);
+    client.clears.deinit(gpa);
+    client.waiting.deinit(gpa);
+    client.user_ids.deinit(gpa);
+    client.recipients.deinit(gpa);
+    client.unshared.deinit(gpa);
+    client.sent.deinit(gpa);
+    client.encrypted.deinit();
+    if (client.crypto) |*m| m.deinit();
     gpa.free(client.filter);
     gpa.free(client.decompress_buffer);
 }
@@ -561,6 +619,8 @@ pub fn login(client: *Client, options: LoginOptions) !void {
         }
     }
     try client.setSession(user_id orelse return error.BadResponse, device_id orelse return error.BadResponse, access_token orelse return error.BadResponse);
+    // A sync uploads the keys again when this fails.
+    client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
 }
 
 /// Uses a session that an app kept itself, as after a login elsewhere.
@@ -588,6 +648,33 @@ pub fn setSession(client: *Client, user_id: []const u8, device_id: []const u8, a
     client.device_id = new_device;
     client.access_token = new_token;
     client.authorization = new_authorization;
+    if (client.crypto) |*m| try m.ensureAccount(&client.store, new_user, new_device);
+}
+
+/// Uploads what the server lacks of the device's keys: its identity keys,
+/// once, and one-time keys and a fallback key whenever a sync says the
+/// server runs low. `sync` calls it when needed.
+pub fn uploadKeys(client: *Client) !void {
+    const m = if (client.crypto) |*m| m else return;
+    if (!m.needsUpload()) return;
+    _ = try client.beginUrl("/_matrix/client/v3/keys/upload");
+    client.payload.clearRetainingCapacity();
+    try m.writeKeysUpload(&client.store, &client.payload.writer);
+    try client.send(.POST, client.payload.written(), .token);
+    try m.receiveKeysUpload(&client.store, client.body.written());
+}
+
+/// The device's identity keys in base64, or null before the client has an
+/// account, which it makes at `login` or `setSession` with a pickle key.
+pub const IdentityKeys = struct {
+    curve25519: []const u8,
+    ed25519: []const u8,
+};
+
+pub fn identityKeys(client: *const Client) ?IdentityKeys {
+    const m = if (client.crypto) |*m| m else return null;
+    if (!m.hasAccount()) return null;
+    return .{ .curve25519 = &m.curve25519, .ed25519 = &m.ed25519 };
 }
 
 /// Who the server says the access token belongs to. The slices stay valid
@@ -647,7 +734,11 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
         writeQueryValue(w, client.next_batch.items) catch return error.OutOfMemory;
     }
     try client.send(.GET, null, .token);
-    return client.processSync();
+    const changes = try client.processSync();
+    if (client.crypto) |*m| if (m.needsUpload()) {
+        client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
+    };
+    return changes;
 }
 
 /// Files the sync response in `body`.
@@ -663,7 +754,9 @@ fn processSync(client: *Client) !*const Changes {
     defer client.json_stack = r.finish();
     try client.store.begin();
     errdefer client.store.rollback();
-    const next_batch = (try client.parser.parse(gpa, &r, SyncSink{ .client = client })) orelse return error.BadResponse;
+    const result = try client.parser.parse(gpa, &r, SyncSink{ .client = client });
+    const next_batch = result.next_batch orelse return error.BadResponse;
+    if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try client.store.putValue("next_batch", next_batch);
     try client.store.commit();
     client.next_batch.clearRetainingCapacity();
@@ -685,6 +778,13 @@ fn noteChange(client: *Client, room: *Room, what: Changes.What, new_events: u32)
     try client.changes.rooms.append(client.gpa, .{ .room = room, .what = what, .new_events = new_events });
 }
 
+/// Records that `count` events of `room` already in its timeline decrypted
+/// in the sync being processed.
+fn noteDecrypted(client: *Client, room: *Room, count: u32) Allocator.Error!void {
+    try client.noteChange(room, .{ .decrypted = true }, 0);
+    client.changes.rooms.items[room.change_index.?].decrypted_events += count;
+}
+
 /// Where the parser hands what it reads of a sync.
 const SyncSink = struct {
     client: *Client,
@@ -696,7 +796,84 @@ const SyncSink = struct {
     pub fn accountData(sink: SyncSink, events: []const Event) !void {
         return sink.client.applyAccountData(events);
     }
+
+    pub fn toDevice(sink: SyncSink, events: []const Event) !void {
+        return sink.client.applyToDevice(events);
+    }
+
+    pub fn deviceLists(sink: SyncSink, changed: []const []const u8, left: []const []const u8) !void {
+        const client = sink.client;
+        const m = if (client.crypto) |*m| m else return;
+        try m.markChanged(&client.store, changed);
+        try m.markChanged(&client.store, left);
+    }
 };
+
+/// Takes the room keys that a sync's to-device events carry, and decrypts
+/// the events that waited for them.
+fn applyToDevice(client: *Client, events: []const Event) !void {
+    const m = if (client.crypto) |*m| m else return;
+    for (events) |e| {
+        const key = (try m.receiveToDevice(&client.store, e)) orelse continue;
+        const r = client.rooms.get(key.room_id) orelse continue;
+        try client.decryptWaiting(r, &key.session_id);
+    }
+}
+
+/// An event that waited for a room key, as a range of `stored_json` that
+/// holds its id and then its JSON.
+const Waiting = struct { start: usize, id_len: usize, len: usize };
+
+/// Decrypts the events of `r` that waited for the Megolm session
+/// `session_id`, in the store and in the timeline, and reports those of
+/// the timeline as a change of the room.
+fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
+    const gpa = client.gpa;
+    const m = &client.crypto.?;
+    // The rows are read before any changes, since a statement that steps
+    // over an index may skip a row whose key changes under it.
+    client.stored_json.clearRetainingCapacity();
+    client.waiting.clearRetainingCapacity();
+    try client.store.loadMissing(r.store_id, session_id, struct {
+        client: *Client,
+        pub fn event(v: @This(), event_id: []const u8, raw: []const u8) !void {
+            const c = v.client;
+            try c.waiting.append(c.gpa, .{ .start = c.stored_json.items.len, .id_len = event_id.len, .len = raw.len });
+            try c.stored_json.appendSlice(c.gpa, event_id);
+            try c.stored_json.appendSlice(c.gpa, raw);
+        }
+    }{ .client = client });
+    const arena = client.arena.allocator();
+    var count: u32 = 0;
+    for (client.waiting.items) |w| {
+        const bytes = client.stored_json.items[w.start..];
+        const event_id = bytes[0..w.id_len];
+        const raw = bytes[w.id_len..][0..w.len];
+        // The sync's reader is reading, so this one keeps its own nesting.
+        var nesting: json.Nesting = .{};
+        var reader = nesting.reader(raw, arena);
+        const e = Event.read(&reader) catch continue;
+        const d = switch (try m.decryptRoomEvent(&client.store, r.id, e.sender, e.content)) {
+            .decrypted => |d| d,
+            .missing_session => continue,
+            .failed => |failure| {
+                log.debug("{s} of {s} does not decrypt: {t}", .{ event_id, r.id, failure });
+                continue;
+            },
+        };
+        try client.store.setEventDecrypted(r.store_id, event_id, d.plaintext);
+        const index = r.timeline.find(event_id, r.timeline.len()) orelse continue;
+        const relation = try client.readRelation(d.content);
+        try r.timeline.setDecrypted(gpa, index, .{
+            .encryption = .decrypted,
+            .plaintext = d.plaintext,
+            .type = d.type,
+            .content = d.content,
+        }, if (relation.kind != .none) relation else null);
+        count += 1;
+    }
+    if (count != 0) try client.noteDecrypted(r, count);
+}
 
 /// Files the global account data of a sync.
 fn applyAccountData(client: *Client, events: []const Event) !void {
@@ -863,6 +1040,7 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     } else if (std.mem.eql(u8, t, "m.room.encryption")) {
         const algorithm = (try client.readStateFields(e.content)).algorithm orelse "unknown";
         if (try Room.setString(gpa, &r.encryption, algorithm)) what.state = true;
+        r.encryption_settings = null;
     }
     try client.store.putState(r.store_id, t, state_key, e.raw);
 }
@@ -897,9 +1075,10 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         }
         if (may_repeat and r.timeline.find(e.id, 2 * update.timeline.len) != null) continue;
         const position: Timeline.Position = .{ .chunk = r.chunk, .index = r.next_index };
-        if (!try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw)) continue;
+        const d = try client.decryptEvent(r, e);
+        if (!try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) continue;
         r.next_index += 1;
-        try r.timeline.append(gpa, e, try client.readRelation(e.content), position);
+        try r.timeline.append(gpa, e, try client.relationOf(e.content, d.clear), position, d.clear);
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
         added += 1;
         if (e.state_key != null) try client.applyState(r, e, what);
@@ -921,6 +1100,120 @@ fn dropRemoteEvents(client: *Client, r: *Room) void {
         } else i += 1;
     }
     if (items.items.len == 0) r.timeline.clear();
+}
+
+/// What became of an event as the client filed it.
+const Decrypting = struct {
+    clear: Timeline.Clear = .{},
+    /// The Megolm session an encrypted event waits for.
+    missing_session: ?EncodedKey = null,
+
+    /// What the store keeps of it, valid while `d` and the decrypted
+    /// plaintext are.
+    fn forStore(d: *const Decrypting) Store.Decryption {
+        return .{
+            .decrypted = if (d.clear.encryption == .decrypted) d.clear.plaintext else null,
+            .missing_session = if (d.missing_session) |*id| id else null,
+        };
+    }
+};
+
+/// Decrypts `e` when it came encrypted. What it decrypted to stays valid
+/// until the next decryption.
+fn decryptEvent(client: *Client, r: *const Room, e: Event) !Decrypting {
+    if (!e.isEncrypted()) return .{};
+    const m = if (client.crypto) |*m| m else {
+        // The event waits for a client that decrypts.
+        var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };
+        const id = Machine.sessionIdOf(e.content, client.arena.allocator()) orelse return d;
+        if (id.len == @sizeOf(EncodedKey)) d.missing_session = id[0..@sizeOf(EncodedKey)].*;
+        return d;
+    };
+    return switch (try m.decryptRoomEvent(&client.store, r.id, e.sender, e.content)) {
+        .decrypted => |d| .{ .clear = .{ .encryption = .decrypted, .plaintext = d.plaintext, .type = d.type, .content = d.content } },
+        .missing_session => |id| .{ .clear = .{ .encryption = .missing_session }, .missing_session = id },
+        .failed => |failure| failed: {
+            log.debug("{s} of {s} does not decrypt: {t}", .{ e.id, r.id, failure });
+            break :failed .{ .clear = .{ .encryption = .failed } };
+        },
+    };
+}
+
+/// The relation an event declares in its content, or for an encrypted
+/// event that declares none outside, in what it decrypted to.
+fn relationOf(client: *Client, content: []const u8, clear: Timeline.Clear) !Relation {
+    const relation = try client.readRelation(content);
+    if (relation.kind != .none or clear.encryption != .decrypted) return relation;
+    return client.readRelation(clear.content);
+}
+
+/// What an event of a page decrypted to, as spans of `plain_bytes`, which
+/// grows while the page is read.
+const PendingClear = struct {
+    encryption: Timeline.Encryption = .none,
+    plaintext: Timeline.Span = .{},
+    type: Timeline.Span = .{},
+    content: Timeline.Span = .{},
+};
+
+/// Keeps what an event of a page decrypted to until the page is read.
+fn addPending(client: *Client, clear: Timeline.Clear) !void {
+    const gpa = client.gpa;
+    var p: PendingClear = .{ .encryption = clear.encryption };
+    if (clear.encryption == .decrypted) {
+        const base = client.plain_bytes.items.len;
+        try client.plain_bytes.appendSlice(gpa, clear.plaintext);
+        p.plaintext = .{ .start = @intCast(base), .len = @intCast(clear.plaintext.len) };
+        p.type = try client.keepField(base, clear.plaintext, clear.type);
+        p.content = try client.keepField(base, clear.plaintext, clear.content);
+    }
+    try client.pending.append(gpa, p);
+}
+
+/// The span of `field` in `plain_bytes`: inside the plaintext copied at
+/// `base` when it is a slice of `plaintext`, or else a copy of its own.
+fn keepField(client: *Client, base: usize, plaintext: []const u8, field: []const u8) !Timeline.Span {
+    if (field.len == 0) return .{};
+    const p = @intFromPtr(plaintext.ptr);
+    const f = @intFromPtr(field.ptr);
+    if (f >= p and f + field.len <= p + plaintext.len) return .{ .start = @intCast(base + (f - p)), .len = @intCast(field.len) };
+    const start = client.plain_bytes.items.len;
+    try client.plain_bytes.appendSlice(client.gpa, field);
+    return .{ .start = @intCast(start), .len = @intCast(field.len) };
+}
+
+/// Fills `clears` from `pending`, once `plain_bytes` has stopped growing.
+fn buildClears(client: *Client) Allocator.Error!void {
+    client.clears.clearRetainingCapacity();
+    try client.clears.ensureTotalCapacity(client.gpa, client.pending.items.len);
+    const b = client.plain_bytes.items;
+    for (client.pending.items) |p| client.clears.appendAssumeCapacity(.{
+        .encryption = p.encryption,
+        .plaintext = p.plaintext.slice(b),
+        .type = p.type.slice(b),
+        .content = p.content.slice(b),
+    });
+}
+
+/// The `type` and `content` of a plaintext the store kept, which the client
+/// decrypted before.
+fn clearOf(client: *Client, plaintext: []const u8) Timeline.Clear {
+    var clear: Timeline.Clear = .{ .encryption = .decrypted, .plaintext = plaintext, .content = "{}" };
+    var nesting: json.Nesting = .{};
+    var r = nesting.reader(plaintext, client.arena.allocator());
+    readClear(&r, &clear) catch return .{ .encryption = .failed };
+    return clear;
+}
+
+fn readClear(r: *json.Reader, clear: *Timeline.Clear) json.Error!void {
+    try r.beginObject();
+    while (try r.nextKey()) |key| {
+        if (std.mem.eql(u8, key, "type")) {
+            clear.type = (try r.optionalString()) orelse "";
+        } else if (std.mem.eql(u8, key, "content")) {
+            clear.content = try r.raw();
+        } else try r.skip();
+    }
 }
 
 fn readRelation(client: *Client, content: []const u8) !Relation {
@@ -1041,7 +1334,9 @@ fn newTransactionId(client: *Client, buffer: []u8) []const u8 {
 
 /// Sends an event of `event_type` with `content`, which is JSON, to `r`.
 /// The timeline shows it at once as sending, and as sent when the server
-/// accepts it. Returns the event's id, valid until the next request.
+/// accepts it. In an encrypted room the client first shares the room's key
+/// with every device of its joined members that lacks it, then sends the
+/// event encrypted. Returns the event's id, valid until the next request.
 pub fn sendEvent(client: *Client, r: *Room, event_type: []const u8, content: []const u8, options: SendOptions) ![]const u8 {
     const gpa = client.gpa;
     var txn_buffer: [64]u8 = undefined;
@@ -1050,19 +1345,169 @@ pub fn sendEvent(client: *Client, r: *Room, event_type: []const u8, content: []c
     if (r.timeline.findLocal(txn) == null) {
         try r.timeline.appendLocal(gpa, txn, event_type, client.user_id orelse return error.NotLoggedIn, content, now);
     }
+    var sent_type = event_type;
+    var sent_content = content;
+    if (r.isEncrypted()) {
+        client.encryptFor(r, event_type, content) catch |err| {
+            if (r.timeline.findLocal(txn)) |i| r.timeline.markFailed(i);
+            return err;
+        };
+        sent_type = "m.room.encrypted";
+        sent_content = client.encrypted.written();
+    }
     const w = try client.beginUrl("/_matrix/client/v3/rooms/");
     writeSegment(w, r.id) catch return error.OutOfMemory;
     w.writeAll("/send/") catch return error.OutOfMemory;
-    writeSegment(w, event_type) catch return error.OutOfMemory;
+    writeSegment(w, sent_type) catch return error.OutOfMemory;
     w.writeByte('/') catch return error.OutOfMemory;
     writeSegment(w, txn) catch return error.OutOfMemory;
-    client.send(.PUT, content, .token) catch |err| {
+    client.send(.PUT, sent_content, .token) catch |err| {
         if (r.timeline.findLocal(txn)) |i| r.timeline.markFailed(i);
         return err;
     };
     const event_id = (try client.bodyString("event_id")) orelse return error.BadResponse;
     if (r.timeline.findLocal(txn)) |i| try r.timeline.markSent(gpa, i, event_id);
     return event_id;
+}
+
+/// Writes `content` encrypted for `r` into `encrypted`, after sharing the
+/// room's key.
+fn encryptFor(client: *Client, r: *Room, event_type: []const u8, content: []const u8) !void {
+    const m = if (client.crypto) |*m| m else return error.EncryptionUnavailable;
+    if (!m.hasAccount()) return error.NotLoggedIn;
+    const out = try client.shareRoomKey(m, r);
+    client.encrypted.clearRetainingCapacity();
+    try m.encryptRoomEvent(&client.store, &client.encrypted.writer, out, event_type, content);
+}
+
+/// Makes sure that the room's Megolm session for sending went to every
+/// device of its joined members, as the devices' signed keys name them, and
+/// returns it. The session changes first when the room's settings or a
+/// departed member call for it. A device for which the server holds no
+/// one-time key gets the session with a later message.
+///
+/// Each step keeps what it changed in the store before the request that
+/// depends on it: the session before its key goes out, and the Olm
+/// sessions before the messages they encrypted.
+fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
+    const gpa = client.gpa;
+    const store = &client.store;
+    try client.load(r);
+    if (!r.has_all_members) try client.fetchMembers(r);
+    const settings = r.encryption_settings orelse try client.readEncryptionSettings(r);
+
+    client.user_ids.clearRetainingCapacity();
+    for (r.members.keys(), r.members.values()) |user_id, member| {
+        if (member.membership == .join) try client.user_ids.append(gpa, user_id);
+    }
+    {
+        try store.begin();
+        errdefer store.rollback();
+        try m.trackUsers(store, client.user_ids.items);
+        try store.commit();
+    }
+    client.payload.clearRetainingCapacity();
+    if (try m.writeKeysQuery(store, &client.payload.writer, client.user_ids.items) != 0) {
+        _ = try client.beginUrl("/_matrix/client/v3/keys/query");
+        try client.send(.POST, client.payload.written(), .token);
+        try store.begin();
+        errdefer store.rollback();
+        try m.receiveKeysQuery(store, client.body.written());
+        try store.commit();
+    }
+
+    client.recipients.clearRetainingCapacity();
+    for (client.user_ids.items) |user_id| {
+        const user = try m.getUser(store, user_id);
+        for (user.devices.items) |*device| try client.recipients.append(gpa, .{ .user_id = user_id, .device = device });
+    }
+    const out = out: {
+        try store.begin();
+        errdefer store.rollback();
+        const out = try m.outboundSession(store, r.id, settings, client.recipients.items);
+        try store.commit();
+        break :out out;
+    };
+    client.unshared.clearRetainingCapacity();
+    for (client.recipients.items) |rc| {
+        if (!try Machine.isShared(out, rc, &client.stored_json, gpa)) try client.unshared.append(gpa, rc);
+    }
+    if (client.unshared.items.len == 0) return out;
+
+    client.payload.clearRetainingCapacity();
+    if (try m.writeKeysClaim(store, &client.payload.writer, client.unshared.items) != 0) {
+        _ = try client.beginUrl("/_matrix/client/v3/keys/claim");
+        try client.send(.POST, client.payload.written(), .token);
+        try store.begin();
+        errdefer store.rollback();
+        try m.receiveKeysClaim(store, client.body.written());
+        try store.commit();
+    }
+    client.payload.clearRetainingCapacity();
+    {
+        try store.begin();
+        errdefer store.rollback();
+        try m.writeRoomKeyMessages(store, &client.payload.writer, out, client.unshared.items, &client.sent);
+        try store.commit();
+    }
+    if (client.sent.items.len == 0) return out;
+    var txn_buffer: [64]u8 = undefined;
+    const txn = client.newTransactionId(&txn_buffer);
+    const w = try client.beginUrl("/_matrix/client/v3/sendToDevice/m.room.encrypted/");
+    writeSegment(w, txn) catch return error.OutOfMemory;
+    try client.send(.PUT, client.payload.written(), .token);
+    try store.begin();
+    errdefer store.rollback();
+    try m.markShared(store, out, client.sent.items);
+    try store.commit();
+    return out;
+}
+
+/// Reads every member of `r` but those who left, which the client must
+/// know before it shares the room's key.
+fn fetchMembers(client: *Client, r: *Room) !void {
+    const gpa = client.gpa;
+    const w = try client.beginUrl("/_matrix/client/v3/rooms/");
+    writeSegment(w, r.id) catch return error.OutOfMemory;
+    w.writeAll("/members?not_membership=leave") catch return error.OutOfMemory;
+    try client.send(.GET, null, .token);
+    defer _ = client.arena.reset(.retain_capacity);
+    client.events.clearRetainingCapacity();
+    {
+        var reader = client.readBody();
+        defer client.json_stack = reader.finish();
+        try reader.beginObject();
+        while (try reader.nextKey()) |key| {
+            if (std.mem.eql(u8, key, "chunk")) try readEvents(gpa, &reader, &client.events) else try reader.skip();
+        }
+    }
+    try client.store.begin();
+    errdefer client.store.rollback();
+    for (client.events.items) |e| {
+        const key = e.state_key orelse continue;
+        if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
+        try client.store.putState(r.store_id, e.type, key, e.raw);
+        _ = try client.applyMember(r, key, e.content);
+    }
+    try client.store.commit();
+    r.has_all_members = true;
+}
+
+/// Reads how often the room's session changes from its `m.room.encryption`
+/// event in the store, and keeps it in the room.
+fn readEncryptionSettings(client: *Client, r: *Room) !Machine.RoomSettings {
+    defer _ = client.arena.reset(.retain_capacity);
+    const arena = client.arena.allocator();
+    var settings: Machine.RoomSettings = .{};
+    if (try client.store.getState(r.store_id, "m.room.encryption", "", client.gpa, &client.stored_json)) {
+        var nesting: json.Nesting = .{};
+        var reader = nesting.reader(client.stored_json.items, arena);
+        if (Event.read(&reader)) |e| {
+            settings = .read(e.content, arena);
+        } else |_| {}
+    }
+    r.encryption_settings = settings;
+    return settings;
 }
 
 /// Sends a text message.
@@ -1181,10 +1626,18 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
     client.loaded.clearRetainingCapacity();
     const Visitor = struct {
         client: *Client,
-        pub fn event(v: @This(), index: i64, raw: []const u8) !void {
+        pub fn event(v: @This(), index: i64, raw: []const u8, decrypted: ?[]const u8) !void {
             const c = v.client;
-            try c.loaded.append(c.gpa, .{ .start = c.stored_json.items.len, .len = raw.len, .index = index });
+            const plaintext = decrypted orelse "";
+            try c.loaded.append(c.gpa, .{
+                .start = c.stored_json.items.len,
+                .len = raw.len,
+                .plaintext_len = plaintext.len,
+                .index = index,
+                .is_decrypted = decrypted != null,
+            });
             try c.stored_json.appendSlice(c.gpa, raw);
+            try c.stored_json.appendSlice(c.gpa, plaintext);
         }
     };
     try client.store.loadEvents(oldest.chunk, oldest.index, limit, Visitor{ .client = client });
@@ -1192,22 +1645,42 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
     client.events.clearRetainingCapacity();
     client.relations.clearRetainingCapacity();
     client.positions.clearRetainingCapacity();
+    client.pending.clearRetainingCapacity();
+    client.plain_bytes.clearRetainingCapacity();
     const arena = client.arena.allocator();
     for (client.loaded.items) |loaded| {
         const raw = client.stored_json.items[loaded.start..][0..loaded.len];
         var reader: json.Reader = .init(gpa, raw, client.json_stack, arena);
-        const e = Event.read(&reader);
+        const read = Event.read(&reader);
         client.json_stack = reader.finish();
-        try client.events.append(gpa, try e);
+        const e = try read;
+        try client.events.append(gpa, e);
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = loaded.index });
+        if (loaded.is_decrypted) {
+            try client.addPending(client.clearOf(client.stored_json.items[loaded.start + loaded.len ..][0..loaded.plaintext_len]));
+        } else if (e.isEncrypted()) {
+            // An event the store holds encrypted decrypts now when its
+            // session came while its room was not in memory.
+            const d = try client.decryptEvent(r, e);
+            if (d.clear.encryption == .decrypted) try client.store.setEventDecrypted(r.store_id, e.id, d.clear.plaintext);
+            try client.addPending(d.clear);
+        } else try client.addPending(.{});
     }
-    for (client.events.items) |e| try client.relations.append(gpa, try client.readRelation(e.content));
-    try r.timeline.prepend(gpa, client.events.items, client.relations.items, client.positions.items);
+    try client.buildClears();
+    for (client.events.items, client.clears.items) |e, clear| try client.relations.append(gpa, try client.relationOf(e.content, clear));
+    try r.timeline.prepend(gpa, client.events.items, client.relations.items, client.positions.items, client.clears.items);
     return client.events.items.len;
 }
 
-/// An event `loadFromStore` read, as a range of `stored_json`.
-const Loaded = struct { start: usize, len: usize, index: i64 };
+/// An event `loadFromStore` read, as a range of `stored_json` that holds
+/// its JSON and then what it decrypted to.
+const Loaded = struct {
+    start: usize,
+    len: usize,
+    plaintext_len: usize,
+    index: i64,
+    is_decrypted: bool,
+};
 
 const Fetched = struct { count: usize, is_start: bool, merged: bool };
 
@@ -1248,10 +1721,13 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
     var merged = false;
     client.relations.clearRetainingCapacity();
     client.positions.clearRetainingCapacity();
+    client.pending.clearRetainingCapacity();
+    client.plain_bytes.clearRetainingCapacity();
     for (client.events.items) |e| {
         if (e.id.len == 0) continue;
         const index = oldest.index - 1 - @as(i64, @intCast(kept));
-        if (!try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw)) {
+        const d = try client.decryptEvent(r, e);
+        if (!try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) {
             // The store has this event: the gap is closed. An older chunk
             // that holds it joins this one.
             const found = (try client.store.findEvent(r.store_id, e.id, gpa, null)).?;
@@ -1262,7 +1738,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
             break;
         }
         client.events.items[kept] = e;
-        try client.relations.append(gpa, try client.readRelation(e.content));
+        try client.addPending(d.clear);
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = index });
         kept += 1;
     }
@@ -1275,7 +1751,9 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         if (r.members.get(key) == null) _ = try client.applyMember(r, key, e.content);
     }
     try client.store.commit();
-    try r.timeline.prepend(gpa, client.events.items[0..kept], client.relations.items, client.positions.items);
+    try client.buildClears();
+    for (client.events.items[0..kept], client.clears.items) |e, clear| try client.relations.append(gpa, try client.relationOf(e.content, clear));
+    try r.timeline.prepend(gpa, client.events.items[0..kept], client.relations.items, client.positions.items, client.clears.items);
     return .{ .count = kept, .is_start = is_start, .merged = merged };
 }
 

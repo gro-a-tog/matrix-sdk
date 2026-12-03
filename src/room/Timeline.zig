@@ -2,6 +2,10 @@
 //! those the syncs brought, those paged back, and the messages this client
 //! is sending, until the server echoes them.
 //!
+//! An encrypted event keeps its bytes as they came, and when it decrypts,
+//! what it decrypted to goes beside them, with its `type` and `content`
+//! pointing there, so that an app reads it as it reads any event.
+//!
 //! Each event's bytes go once into one buffer, and an `Item` holds where
 //! its fields are in that buffer, so that a timeline of thousands of events
 //! makes two allocations and grows them, as `std.MultiArrayList` keeps its
@@ -57,6 +61,30 @@ pub const SendState = enum(u8) {
     failed,
 };
 
+/// Whether an event came encrypted, and what became of it.
+pub const Encryption = enum(u8) {
+    /// It came in the clear.
+    none,
+    /// It came encrypted, and its `type` and `content` are what it
+    /// decrypted to.
+    decrypted,
+    /// It came encrypted, and waits for the Megolm session that decrypts
+    /// it, or the client does not decrypt.
+    missing_session,
+    /// It came encrypted and will never decrypt.
+    failed,
+};
+
+/// What an encrypted event came to, as `append` and `prepend` take it.
+pub const Clear = struct {
+    encryption: Encryption = .none,
+    /// The decrypted JSON, `{"type":…,"content":…,"room_id":…}`, and its
+    /// `type` and `content`, slices of it.
+    plaintext: []const u8 = "",
+    type: []const u8 = "",
+    content: []const u8 = "",
+};
+
 /// An event in the timeline, as spans of `bytes`.
 pub const Item = struct {
     raw: Span,
@@ -68,10 +96,13 @@ pub const Item = struct {
     transaction_id: Span,
     relation_event_id: Span,
     relation_key: Span,
+    /// What an encrypted event decrypted to.
+    plaintext: Span,
     origin_server_ts: i64,
     position: Position,
     relation_kind: Relation.Kind,
     send_state: SendState,
+    encryption: Encryption,
     has_state_key: bool,
     is_redacted: bool,
 };
@@ -91,9 +122,13 @@ pub const Entry = struct {
     relation: Relation,
     send_state: SendState,
     is_redacted: bool,
+    encryption: Encryption,
+    /// What an encrypted event decrypted to, or empty.
+    plaintext: []const u8,
 
+    /// Whether the event came encrypted, decrypted or not.
     pub fn isEncrypted(e: Entry) bool {
-        return std.mem.eql(u8, e.type, "m.room.encrypted");
+        return e.encryption != .none;
     }
 };
 
@@ -139,6 +174,8 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
         },
         .send_state = item.send_state,
         .is_redacted = item.is_redacted,
+        .encryption = item.encryption,
+        .plaintext = item.plaintext.slice(b),
     };
 }
 
@@ -148,25 +185,45 @@ pub fn clear(timeline: *Timeline) void {
     timeline.bytes.clearRetainingCapacity();
 }
 
-/// Adds `e` as the newest event.
-pub fn append(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, position: Position) Allocator.Error!void {
+/// Adds `e` as the newest event, with what it decrypted to when it came
+/// encrypted.
+pub fn append(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, position: Position, decryption: Clear) Allocator.Error!void {
     try timeline.items.ensureUnusedCapacity(gpa, 1);
-    const item = try timeline.store(gpa, e, relation, position);
+    const item = try timeline.store(gpa, e, relation, position, decryption);
     timeline.items.appendAssumeCapacity(item);
 }
 
 /// Adds `events`, which are newest first as `/messages` sends them, before
-/// the oldest event, with the positions that `positions` gives each.
-pub fn prepend(timeline: *Timeline, gpa: Allocator, events: []const Event, relations: []const Relation, positions: []const Position) Allocator.Error!void {
-    std.debug.assert(events.len == relations.len and events.len == positions.len);
+/// the oldest event, with the positions that `positions` gives each and
+/// what `clears` says each encrypted one decrypted to.
+pub fn prepend(timeline: *Timeline, gpa: Allocator, events: []const Event, relations: []const Relation, positions: []const Position, clears: []const Clear) Allocator.Error!void {
+    std.debug.assert(events.len == relations.len and events.len == positions.len and events.len == clears.len);
     timeline.page.clearRetainingCapacity();
     try timeline.page.ensureTotalCapacity(gpa, events.len);
     var i = events.len;
     while (i > 0) {
         i -= 1;
-        timeline.page.appendAssumeCapacity(try timeline.store(gpa, events[i], relations[i], positions[i]));
+        timeline.page.appendAssumeCapacity(try timeline.store(gpa, events[i], relations[i], positions[i], clears[i]));
     }
     try timeline.items.insertSlice(gpa, 0, timeline.page.items);
+}
+
+/// Records what the encrypted event at `index` decrypted to, once the
+/// session it waited for came, and the relation its decrypted content
+/// declares, when it declares one.
+pub fn setDecrypted(timeline: *Timeline, gpa: Allocator, index: usize, decryption: Clear, relation: ?Relation) Allocator.Error!void {
+    const base = timeline.bytes.items.len;
+    try timeline.bytes.appendSlice(gpa, decryption.plaintext);
+    const item = &timeline.items.items[index];
+    item.plaintext = .{ .start = @intCast(base), .len = @intCast(decryption.plaintext.len) };
+    item.type = try timeline.spanOf(gpa, base, decryption.plaintext, decryption.type);
+    item.content = try timeline.spanOf(gpa, base, decryption.plaintext, decryption.content);
+    if (relation) |rel| {
+        item.relation_kind = rel.kind;
+        item.relation_event_id = try timeline.spanOf(gpa, base, decryption.plaintext, rel.event_id);
+        item.relation_key = try timeline.spanOf(gpa, base, decryption.plaintext, rel.key);
+    }
+    item.encryption = .decrypted;
 }
 
 /// Adds a message this client is about to send, with no event id yet.
@@ -201,10 +258,12 @@ pub fn appendLocal(timeline: *Timeline, gpa: Allocator, transaction_id: []const 
         .transaction_id = txn_span,
         .relation_event_id = .{},
         .relation_key = .{},
+        .plaintext = .{},
         .origin_server_ts = now_ms,
         .position = .{},
         .relation_kind = .none,
         .send_state = .sending,
+        .encryption = .none,
         .has_state_key = false,
         .is_redacted = false,
     });
@@ -270,30 +329,63 @@ pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted_raw: [
     item.raw = .{ .start = @intCast(start), .len = @intCast(redacted_raw.len) };
     item.content = .{ .start = @intCast(start + redacted_raw.len), .len = 2 };
     item.relation_kind = .none;
+    item.plaintext = .{};
+    // What it decrypted to is gone with the rest of it.
+    if (item.encryption != .none) item.encryption = .failed;
     item.is_redacted = true;
 }
 
-/// Copies `e` into `bytes` and returns its item.
-fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, position: Position) Allocator.Error!Item {
+/// Copies `e`, and what it decrypted to, into `bytes`, and returns its
+/// item. The relation's strings are slices of either.
+fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, position: Position, decryption: Clear) Allocator.Error!Item {
     const base = timeline.bytes.items.len;
     try timeline.bytes.appendSlice(gpa, e.raw);
-    return .{
+    var item: Item = .{
         .raw = .{ .start = @intCast(base), .len = @intCast(e.raw.len) },
         .id = try timeline.spanOf(gpa, base, e.raw, e.id),
-        .type = try timeline.spanOf(gpa, base, e.raw, e.type),
+        .type = undefined,
         .sender = try timeline.spanOf(gpa, base, e.raw, e.sender),
         .state_key = if (e.state_key) |k| try timeline.spanOf(gpa, base, e.raw, k) else .{},
-        .content = try timeline.spanOf(gpa, base, e.raw, e.content),
+        .content = undefined,
         .transaction_id = if (e.transaction_id) |t| try timeline.spanOf(gpa, base, e.raw, t) else .{},
-        .relation_event_id = try timeline.spanOf(gpa, base, e.raw, relation.event_id),
-        .relation_key = try timeline.spanOf(gpa, base, e.raw, relation.key),
+        .relation_event_id = undefined,
+        .relation_key = undefined,
+        .plaintext = .{},
         .origin_server_ts = e.origin_server_ts,
         .position = position,
         .relation_kind = relation.kind,
         .send_state = .remote,
+        .encryption = decryption.encryption,
         .has_state_key = e.state_key != null,
         .is_redacted = e.is_redacted,
     };
+    if (decryption.encryption == .decrypted) {
+        const clear_base = timeline.bytes.items.len;
+        try timeline.bytes.appendSlice(gpa, decryption.plaintext);
+        item.plaintext = .{ .start = @intCast(clear_base), .len = @intCast(decryption.plaintext.len) };
+        item.type = try timeline.spanOf(gpa, clear_base, decryption.plaintext, decryption.type);
+        item.content = try timeline.spanOf(gpa, clear_base, decryption.plaintext, decryption.content);
+    } else {
+        item.type = try timeline.spanOf(gpa, base, e.raw, e.type);
+        item.content = try timeline.spanOf(gpa, base, e.raw, e.content);
+    }
+    item.relation_event_id = try timeline.spanOfEither(gpa, base, e.raw, item.plaintext, relation.event_id);
+    item.relation_key = try timeline.spanOfEither(gpa, base, e.raw, item.plaintext, relation.key);
+    return item;
+}
+
+/// The span of `field`, which is a slice of `raw`, copied to `base`, or of
+/// the plaintext at `plaintext_span`, or else a copy after both.
+fn spanOfEither(timeline: *Timeline, gpa: Allocator, base: usize, raw: []const u8, plaintext_span: Span, field: []const u8) Allocator.Error!Span {
+    if (plaintext_span.len != 0) {
+        const plaintext = plaintext_span.slice(timeline.bytes.items);
+        const p = @intFromPtr(plaintext.ptr);
+        const f = @intFromPtr(field.ptr);
+        if (field.len != 0 and f >= p and f + field.len <= p + plaintext.len) {
+            return .{ .start = @intCast(plaintext_span.start + (f - p)), .len = @intCast(field.len) };
+        }
+    }
+    return timeline.spanOf(gpa, base, raw, field);
 }
 
 /// The span of `field`, a slice of `raw` when it has no escapes, which is
@@ -324,7 +416,7 @@ test Timeline {
         .content = raw[67 .. raw.len - 1],
         .origin_server_ts = 7,
     };
-    try timeline.append(gpa, e, .{}, .{ .chunk = 1, .index = 0 });
+    try timeline.append(gpa, e, .{}, .{ .chunk = 1, .index = 0 }, .{});
     try std.testing.expectEqual(@as(usize, 1), timeline.len());
     const first = timeline.get(0);
     try std.testing.expectEqualStrings("$1", first.id);
@@ -344,7 +436,28 @@ test Timeline {
 
     const older_raw = "{\"event_id\":\"$0\"}";
     const older: Event = .{ .raw = older_raw, .id = older_raw[13..15] };
-    try timeline.prepend(gpa, &.{older}, &.{.{}}, &.{.{ .chunk = 1, .index = -1 }});
+    try timeline.prepend(gpa, &.{older}, &.{.{}}, &.{.{ .chunk = 1, .index = -1 }}, &.{.{}});
     try std.testing.expectEqualStrings("$0", timeline.get(0).id);
     try std.testing.expectEqualStrings("$1", timeline.get(1).id);
+}
+
+test setDecrypted {
+    const gpa = std.testing.allocator;
+    var timeline: Timeline = .empty;
+    defer timeline.deinit(gpa);
+    const raw = "{\"event_id\":\"$e\",\"type\":\"m.room.encrypted\",\"content\":{\"ciphertext\":\"x\"}}";
+    const content_start = std.mem.find(u8, raw, "{\"ciphertext").?;
+    const e: Event = .{ .raw = raw, .id = raw[13..15], .type = raw[25..41], .content = raw[content_start .. raw.len - 1] };
+    try timeline.append(gpa, e, .{}, .{ .chunk = 1 }, .{ .encryption = .missing_session });
+    try std.testing.expect(timeline.get(0).isEncrypted());
+    try std.testing.expectEqualStrings("m.room.encrypted", timeline.get(0).type);
+
+    const plaintext = "{\"type\":\"m.room.message\",\"content\":{\"body\":\"hi\"},\"room_id\":\"!r\"}";
+    try timeline.setDecrypted(gpa, 0, .{ .encryption = .decrypted, .plaintext = plaintext, .type = plaintext[9..23], .content = plaintext[35..48] }, null);
+    const got = timeline.get(0);
+    try std.testing.expectEqual(Encryption.decrypted, got.encryption);
+    try std.testing.expectEqualStrings("m.room.message", got.type);
+    try std.testing.expectEqualStrings("{\"body\":\"hi\"}", got.content);
+    try std.testing.expectEqualStrings(raw, got.raw);
+    try std.testing.expectEqualStrings(plaintext, got.plaintext);
 }

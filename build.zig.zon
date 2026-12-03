@@ -12,6 +12,9 @@
             .url = "git+https://github.com/gro-a-tog/zig-sqlite3#fc6da6d4ab6ea9842a46618704f0ea1b245144c0",
             .hash = "sqlite-0.0.0-Pshd0ho8BwCAyYU2ueQP3h7MioaGd4lL0YVuTfJ1l8bM",
         },
+        // The owner's Olm library, which lives beside this repository and
+        // is not on the forge yet.
+        .olm = .{ .path = "../olm" },
     },
     .paths = .{
         "build.zig",

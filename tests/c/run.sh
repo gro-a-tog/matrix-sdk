@@ -1,10 +1,12 @@
 #!/bin/sh
 # Builds tests/c/smoke.c with `zig cc` against the installed header and
 # library, once linked to the shared library and once to the static one,
-# and runs each against the fake homeserver. Run it from the repository's
-# root. The binaries go to .zig-cache/c-smoke.
+# and runs each against the fake homeserver; then builds tests/c/e2ee.c,
+# in which two clients exchange encrypted messages, and runs it. Run it
+# from the repository's root; any arguments go to `zig build`, such as
+# -Dolm-src=DIR. The binaries go to .zig-cache/c-smoke.
 set -eu
-zig build
+zig build "$@"
 out=.zig-cache/c-smoke
 mkdir -p "$out"
 pc=zig-out/lib/pkgconfig/matrix-sdk.pc
@@ -15,6 +17,8 @@ zig cc -o "$out/smoke-shared" tests/c/smoke.c $(pkg-config --cflags --libs "$pc"
 # shellcheck disable=SC2046
 zig cc -o "$out/smoke-static" tests/c/smoke.c $(pkg-config --cflags "$pc") \
     "$lib/libmatrix-sdk.a" "$lib/libsqlite3.a" $(pkg-config --static --libs-only-l "$pc" | sed 's/-lmatrix-sdk//; s/-lsqlite3//')
+# shellcheck disable=SC2046
+zig cc -o "$out/e2ee" tests/c/e2ee.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 
 fifo="$out/fake.out"
 rm -f "$fifo"
@@ -30,3 +34,5 @@ ldd "$out/smoke-shared" | grep matrix-sdk
 echo "== static: no libmatrix-sdk to load"
 ldd "$out/smoke-static" | grep -c matrix-sdk || true
 "$out/smoke-static" "$url" alice wonderland
+echo "== e2ee: two clients exchange encrypted messages"
+"$out/e2ee" "$url"

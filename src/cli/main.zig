@@ -1,7 +1,7 @@
 //! A small Matrix client on the command line. It keeps its session and
 //! rooms in a store file, so each command is one run of the program:
 //!
-//!     matrix [--store PATH] [--homeserver URL] login USER PASSWORD
+//!     matrix [--store PATH] [--homeserver URL] [--pickle-key-file PATH] login USER PASSWORD
 //!     matrix [--store PATH] sync [--timeout MS]
 //!     matrix [--store PATH] rooms
 //!     matrix [--store PATH] timeline ROOM [COUNT]
@@ -12,6 +12,11 @@
 //! the store alone and sends no request. `timeline` prints the newest
 //! COUNT events of ROOM, 20 by default, from the store and then from the
 //! server.
+//!
+//! With a pickle key, from the file that `--pickle-key-file` names or from
+//! the environment variable `MATRIX_PICKLE_KEY`, the client is a device of
+//! end-to-end encryption: it decrypts encrypted rooms and sends to them
+//! encrypted. Each run must give the key that the store was made with.
 //!
 //! Modelled on the `main` of `matrix-fake`, which takes
 //! `std.process.Init` and writes to a streaming `std.Io.File` writer.
@@ -32,8 +37,13 @@ pub fn main(init: std.process.Init) !void {
             options.store_path = args[i + 1];
         } else if (std.mem.eql(u8, args[i], "--homeserver")) {
             options.homeserver = args[i + 1];
+        } else if (std.mem.eql(u8, args[i], "--pickle-key-file")) {
+            const key = std.Io.Dir.cwd().readFileAlloc(io, args[i + 1], init.arena.allocator(), .limited(4096)) catch |err|
+                std.process.fatal("cannot read the pickle key from {s}: {t}", .{ args[i + 1], err });
+            options.pickle_key = std.mem.trimEnd(u8, key, "\n");
         } else usage(args[0]);
     }
+    if (options.pickle_key == null) options.pickle_key = init.environ_map.get("MATRIX_PICKLE_KEY");
     if (i == args.len) usage(args[0]);
     const command = std.meta.stringToEnum(Command, args[i]) orelse usage(args[0]);
     const rest = args[i + 1 ..];
@@ -72,6 +82,7 @@ fn run(client: *matrix.Client, command: Command, args: []const [:0]const u8, out
             for (changes.rooms.items) |change| {
                 try out.print("  {s}  {f}: {f}", .{ change.room.id, change.room, change.what });
                 if (change.new_events != 0) try out.print(", {d} new events", .{change.new_events});
+                if (change.decrypted_events != 0) try out.print(", {d} decrypted", .{change.decrypted_events});
                 try out.writeByte('\n');
             }
         },
@@ -118,7 +129,12 @@ fn printEntry(out: *std.Io.Writer, e: matrix.room.Timeline.Entry) !void {
     var fba: std.heap.FixedBufferAllocator = .init(&buffer);
     try out.print("{d}  {s}  ", .{ e.origin_server_ts, e.sender });
     if (e.is_redacted) return out.writeAll("(redacted)\n");
-    if (e.isEncrypted()) return out.writeAll("(encrypted)\n");
+    switch (e.encryption) {
+        .none => {},
+        .decrypted => try out.writeAll("[decrypted] "),
+        .missing_session => return out.writeAll("(encrypted)\n"),
+        .failed => return out.writeAll("(encrypted, does not decrypt)\n"),
+    }
     if (e.state_key != null) return out.print("* {s}\n", .{e.type});
     if (std.mem.eql(u8, e.type, "m.room.message")) {
         const body = matrix.json.findString(e.content, &.{"body"}, fba.allocator()) catch null;
@@ -130,7 +146,7 @@ fn printEntry(out: *std.Io.Writer, e: matrix.room.Timeline.Entry) !void {
 
 fn usage(argv0: []const u8) noreturn {
     std.process.fatal(
-        \\usage: {s} [--store PATH] [--homeserver URL] COMMAND
+        \\usage: {s} [--store PATH] [--homeserver URL] [--pickle-key-file PATH] COMMAND
         \\  login USER PASSWORD | sync [--timeout MS] | rooms | timeline ROOM [COUNT] | send ROOM TEXT | logout
     , .{argv0});
 }

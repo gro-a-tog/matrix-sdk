@@ -8,6 +8,7 @@ const Room = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Timeline = @import("room/Timeline.zig");
+const RoomSettings = @import("crypto/Machine.zig").RoomSettings;
 
 /// The room's id, such as `!abc:example.org`.
 id: []const u8,
@@ -23,9 +24,14 @@ avatar_url: ?[]const u8 = null,
 /// `m.room.canonical_alias`
 canonical_alias: ?[]const u8 = null,
 /// The algorithm of `m.room.encryption`, null while the room is not
-/// encrypted. Its events stay as the server sent them until an Olm
-/// session decrypts them.
+/// encrypted. Its events decrypt as they come, with the Megolm sessions
+/// the client holds, and those whose session is missing decrypt when it
+/// comes.
 encryption: ?[]const u8 = null,
+/// How often the room's Megolm session for sending changes, read from its
+/// `m.room.encryption` event when the client first sends there, and
+/// forgotten when that event changes.
+encryption_settings: ?RoomSettings = null,
 /// `m.heroes` of the summary: the members that name a room with no name.
 heroes: std.ArrayList([]const u8) = .empty,
 joined_member_count: u32 = 0,
@@ -52,6 +58,10 @@ next_index: i64 = 0,
 /// Whether the timeline and members were read from the store, or came in
 /// a sync of this session.
 is_loaded: bool = false,
+/// Whether the client has asked the server for every member, as it does
+/// before it first shares an encrypted room's key, which goes to every
+/// device of every joined member. Syncs keep the list current after.
+has_all_members: bool = false,
 /// Where the room's entry is in the changes of the sync being processed.
 change_index: ?u32 = null,
 

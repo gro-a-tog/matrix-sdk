@@ -1,8 +1,22 @@
 //! The Zig side of the benchmark. `bench/rival/src/main.rs` does the same
 //! with matrix-rust-sdk, against the same fake homeserver.
 //!
-//!     matrix-bench sync URL STORE   initial sync, incremental sync, paging back
-//!     matrix-bench open STORE       opening from the store left by `sync`
+//!     matrix-bench sync URL STORE       initial sync, incremental sync, paging back
+//!     matrix-bench open STORE           opening from the store left by `sync`
+//!     matrix-bench e2ee URL STORE       the same in encrypted rooms, and sending
+//!     matrix-bench e2ee-open STORE      opening from the store left by `e2ee`
+//!
+//! Both sides run with end-to-end encryption on, in every mode: the rival
+//! is built with matrix-sdk's `e2e-encryption`, and this side's client has
+//! a pickle key. `e2ee-open` is `open` under the name the run script gives
+//! it for the encrypted world.
+//!
+//! `e2ee` runs against the fake's bench-e2ee world. After logging in, which
+//! uploads the device's keys, it asks the fake to send the device every
+//! room key, as the other members' clients would have. Then it measures
+//! the initial sync of the encrypted rooms with their room keys, paging
+//! back 1,000 encrypted events in the first room, and sending 100 messages
+//! to the second, whose members have 50 devices, key sharing included.
 //!
 //! It prints one line for each measure:
 //!
@@ -32,8 +46,21 @@ pub fn main(init: std.process.Init) !void {
     defer out.flush() catch {};
     const bench: Bench = .{ .gpa = init.gpa, .io = init.io, .counter = counter, .out = out };
     if (args.len == 4 and std.mem.eql(u8, args[1], "sync")) return bench.sync(args[2], args[3]);
-    if (args.len == 3 and std.mem.eql(u8, args[1], "open")) return bench.open(args[2]);
-    std.process.fatal("usage: {s} sync URL STORE | open STORE", .{args[0]});
+    if (args.len == 3 and (std.mem.eql(u8, args[1], "open") or std.mem.eql(u8, args[1], "e2ee-open"))) return bench.open(args[2]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "e2ee")) return bench.e2ee(args[2], args[3]);
+    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE", .{args[0]});
+}
+
+/// The key that the encryption benchmark's store pickles its secrets with.
+const pickle_key = "bench pickle key";
+
+/// Counts the events of `room`'s timeline from `start` on that decrypted.
+fn countDecrypted(room: *const matrix.Room, start: usize, end: usize) usize {
+    var count: usize = 0;
+    for (start..end) |i| {
+        if (room.timeline.get(i).encryption == .decrypted) count += 1;
+    }
+    return count;
 }
 
 /// A counter of the process's user-space instructions.
@@ -114,7 +141,7 @@ const Bench = struct {
     fn sync(b: Bench, url: []const u8, dir: []const u8) !void {
         var path_buffer: [512]u8 = undefined;
         const path = try b.storePath(dir, &path_buffer);
-        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .timeline_limit = 100 });
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .timeline_limit = 100, .pickle_key = pickle_key });
         defer client.deinit();
         try client.login(.{ .user = "alice", .password = "wonderland" });
 
@@ -155,15 +182,83 @@ const Bench = struct {
         if (result.status != .ok) return error.InjectFailed;
     }
 
+    fn e2ee(b: Bench, url: []const u8, dir: []const u8) !void {
+        var path_buffer: [512]u8 = undefined;
+        const path = try b.storePath(dir, &path_buffer);
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .timeline_limit = 100, .pickle_key = pickle_key });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        const shared = try b.shareRoomKeys(url);
+
+        var start = try b.mark();
+        const initial = try client.sync(.{});
+        var events: usize = 0;
+        var decrypted: usize = 0;
+        for (client.rooms.values()) |room| {
+            events += room.timeline.len();
+            decrypted += countDecrypted(room, 0, room.timeline.len());
+        }
+        try b.report("initial_sync", start, "rooms={d} events={d} decrypted={d} room_keys={d}", .{ initial.rooms.items.len, events, decrypted, shared });
+
+        const deep = client.getRoom("!room0:fake.local") orelse return error.NoDeepRoom;
+        start = try b.mark();
+        var gained: usize = 0;
+        while (gained < 1000) {
+            const page = try client.paginateBack(deep, 1000 - gained);
+            gained += page.count;
+            if (page.is_start or page.count == 0) break;
+        }
+        try b.report("decrypt_back", start, "events={d} decrypted={d}", .{ gained, countDecrypted(deep, 0, gained) });
+
+        const crowd = client.getRoom("!room1:fake.local") orelse return error.NoCrowdRoom;
+        start = try b.mark();
+        var body_buffer: [64]u8 = undefined;
+        for (0..100) |i| _ = try client.sendText(crowd, try std.mem.print(&body_buffer, "message {d} to the crowd", .{i}), .{});
+        try b.report("send_100", start, "sent=100", .{});
+        try b.out.print("to_device count={d}\n", .{try b.fetchCount(url, "/_fake/to-device-count?sender=%40alice%3Afake.local")});
+    }
+
+    /// Asks the fake homeserver to send alice's device the room keys of
+    /// the encrypted rooms, and returns how many it sent.
+    fn shareRoomKeys(b: Bench, url: []const u8) !u32 {
+        const count = try b.fetchCount(url, "/_fake/share-room-keys?user=%40alice%3Afake.local");
+        if (count == 0) return error.ShareFailed;
+        return count;
+    }
+
+    /// Asks the fake homeserver for a count: POST for a route that shares
+    /// keys, and GET otherwise. Its answer is one object with one number.
+    fn fetchCount(b: Bench, url: []const u8, route: []const u8) !u32 {
+        var http: std.http.Client = .{ .allocator = b.gpa, .io = b.io };
+        defer http.deinit();
+        var buffer: [256]u8 = undefined;
+        var body: Io.Writer.Allocating = .init(b.gpa);
+        defer body.deinit();
+        const is_share = std.mem.startsWith(u8, route, "/_fake/share-room-keys");
+        const result = try http.fetch(.{
+            .location = .{ .url = try std.mem.print(&buffer, "{s}{s}", .{ url, route }) },
+            .method = if (is_share) .POST else .GET,
+            .payload = if (is_share) "" else null,
+            .response_writer = &body.writer,
+        });
+        if (result.status != .ok) return error.FakeRequestFailed;
+        const parsed = try std.json.parseFromSlice(std.json.Value, b.gpa, body.written(), .{});
+        defer parsed.deinit();
+        if (parsed.value != .object or parsed.value.object.count() != 1) return error.FakeRequestFailed;
+        const value = parsed.value.object.values()[0];
+        if (value != .integer) return error.FakeRequestFailed;
+        return @intCast(value.integer);
+    }
+
     fn open(b: Bench, dir: []const u8) !void {
         var path_buffer: [512]u8 = undefined;
         const path = try b.storePath(dir, &path_buffer);
         const start = try b.mark();
-        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path });
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .pickle_key = pickle_key });
         defer client.deinit();
         // Every room's name, as a room list shows it.
         var discarding: Io.Writer.Discarding = .init(&.{});
         for (client.rooms.values()) |room| try room.writeDisplayName(&discarding.writer);
-        try b.report("open_store", start, "rooms={d} logged_in={}", .{ client.rooms.count(), client.isLoggedIn() });
+        try b.report("open_store", start, "rooms={d} logged_in={} has_keys={}", .{ client.rooms.count(), client.isLoggedIn(), client.identityKeys() != null });
     }
 };

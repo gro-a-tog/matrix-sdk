@@ -1,5 +1,6 @@
 //! A fake Matrix homeserver over HTTP, serving a `World` on 127.0.0.1: the
-//! part of the client-server API that the client speaks, and a few routes
+//! part of the client-server API that the client speaks, end-to-end
+//! encryption's keys and to-device messages among it, and a few routes
 //! under `/_fake/` that a test or the benchmark drives it with.
 //!
 //! It runs one thread to accept connections and one for each connection,
@@ -14,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const http = std.http;
 const World = @import("World.zig");
+const Bots = @import("Bots.zig");
 
 gpa: Allocator,
 io: Io,
@@ -32,6 +34,9 @@ last_since: ?u64 = null,
 sync_count: u32 = 0,
 /// Each request on one line, method and target, when not null.
 request_log: ?*Io.Writer = null,
+/// The other users' devices of the encrypted benchmark world, which
+/// `POST /_fake/share-room-keys` sends room keys from.
+bots: ?*Bots = null,
 
 const Connection = struct {
     stream: Io.net.Stream,
@@ -295,6 +300,12 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/sync")) return hs.handleSync(request, target, s, response, scratch);
+    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/keys/")) {
+        return hs.handleKeys(request, s, path["/_matrix/client/v3/keys/".len..], body, response);
+    }
+    if (segments(path, "/_matrix/client/v3/sendToDevice/", &seg_out, &seg_buffer)) |parts| {
+        return hs.handleSendToDevice(request, s, parts, body);
+    }
     if (segments(path, "/_matrix/client/v3/rooms/", &seg_out, &seg_buffer)) |parts| {
         return hs.handleRoom(request, target, s, parts, body, response);
     }
@@ -344,19 +355,31 @@ fn handleLogin(hs: *Homeserver, request: *http.Server.Request, body: []const u8,
 }
 
 /// What the client's filter asks of a sync.
-fn readFilter(gpa: Allocator, text: []const u8) struct { u32, bool } {
+/// What a sync's filter asks of the response.
+const SyncFilter = struct {
+    timeline_limit: u32 = 10,
+    lazy_load_members: bool = false,
+    /// False for a filter whose `room.rooms` is an empty list, which asks
+    /// for no room, as a client syncs only to send what it must first.
+    has_rooms: bool = true,
+};
+
+fn readFilter(gpa: Allocator, text: []const u8) SyncFilter {
     const Filter = struct {
         room: ?struct {
+            rooms: ?[]const []const u8 = null,
             timeline: ?struct { limit: ?u32 = null } = null,
             state: ?struct { lazy_load_members: ?bool = null } = null,
         } = null,
     };
-    const parsed = std.json.parseFromSlice(Filter, gpa, text, .{ .ignore_unknown_fields = true }) catch return .{ 10, false };
+    const parsed = std.json.parseFromSlice(Filter, gpa, text, .{ .ignore_unknown_fields = true }) catch return .{};
     defer parsed.deinit();
-    const room = parsed.value.room orelse return .{ 10, false };
-    const limit = if (room.timeline) |t| t.limit orelse 10 else 10;
-    const lazy = if (room.state) |s| s.lazy_load_members orelse false else false;
-    return .{ limit, lazy };
+    const room = parsed.value.room orelse return .{};
+    return .{
+        .timeline_limit = if (room.timeline) |t| t.limit orelse 10 else 10,
+        .lazy_load_members = if (room.state) |s| s.lazy_load_members orelse false else false,
+        .has_rooms = if (room.rooms) |r| r.len != 0 else true,
+    };
 }
 
 fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, session: World.Session, response: *Io.Writer.Allocating, scratch: *std.ArrayList([]const u8)) HandleError!void {
@@ -367,7 +390,7 @@ fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, se
     else
         null;
     const timeout_ms: u64 = if (target.param("timeout", &buffer)) |t| std.fmt.parseInt(u64, t, 10) catch 0 else 0;
-    const limit, const lazy = if (target.param("filter", &buffer)) |f| readFilter(hs.gpa, f) else .{ 10, false };
+    const filter: SyncFilter = if (target.param("filter", &buffer)) |f| readFilter(hs.gpa, f) else .{};
 
     hs.mutex.lockUncancelable(io);
     defer hs.mutex.unlock(io);
@@ -375,12 +398,12 @@ fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, se
     hs.sync_count += 1;
     if (since) |s| if (timeout_ms != 0) {
         const deadline = Io.Clock.awake.now(io).addDuration(.fromMilliseconds(@intCast(timeout_ms)));
-        while (!hs.world.hasNews(session.user_id, s) and !hs.is_stopping) {
+        while (!hs.world.hasNews(session, s) and !hs.is_stopping) {
             hs.changed.waitTimeout(io, &hs.mutex, .{ .deadline = .{ .raw = deadline, .clock = .awake } }) catch break;
         }
     };
     response.clearRetainingCapacity();
-    try hs.world.writeSync(&response.writer, .{ .session = session, .since = since, .timeline_limit = limit, .lazy_load_members = lazy }, scratch);
+    try hs.world.writeSync(&response.writer, .{ .session = session, .since = since, .timeline_limit = filter.timeline_limit, .lazy_load_members = filter.lazy_load_members, .has_rooms = filter.has_rooms }, scratch);
     if (hs.drop_next_sync) {
         hs.drop_next_sync = false;
         // The head promises the whole body, and half of it comes.
@@ -447,10 +470,147 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         locked = false;
         return respond(request, response.written(), .ok);
     }
-    if (parts.len >= 2 and std.mem.eql(u8, parts[1], "members")) {
-        return respond(request, "{\"chunk\":[]}", .ok);
+    if (parts.len == 2 and std.mem.eql(u8, parts[1], "members")) {
+        var buffer: [64]u8 = undefined;
+        const not_membership = target.param("not_membership", &buffer);
+        try w.writeAll("{\"chunk\":[");
+        var first = true;
+        for (room.state.items) |i| {
+            const e = &room.events.items[i];
+            if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
+            if (not_membership) |m| if (std.mem.eql(u8, room.membershipOf(e.state_key.?).?, m)) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try World.writeEvent(w, e, null, room.id);
+        }
+        try w.writeAll("]}");
+        return respond(request, response.written(), .ok);
     }
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized room request");
+}
+
+/// `/keys/upload`, `/keys/query` and `/keys/claim`, whose bodies are read
+/// into `std.json.Value` and whose keys are kept as the JSON std writes
+/// back, which holds the same values and so the same signatures.
+fn handleKeys(hs: *Homeserver, request: *http.Server.Request, session: World.Session, action: []const u8, body: []const u8, response: *Io.Writer.Allocating) HandleError!void {
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, if (body.len == 0) "{}" else body, .{}) catch
+        return respondError(request, .bad_request, "M_BAD_JSON", "Bad keys request");
+    if (parsed != .object) return respondError(request, .bad_request, "M_BAD_JSON", "Bad keys request");
+    const root = parsed.object;
+    const world = hs.lock();
+    defer hs.unlock();
+    response.clearRetainingCapacity();
+    const w = &response.writer;
+    if (std.mem.eql(u8, action, "upload")) {
+        const device = try world.getDevice(session.user_id, session.device_id);
+        if (root.get("device_keys")) |keys| try world.setDeviceKeys(device, try std.json.Stringify.valueAlloc(arena, keys, .{}));
+        if (root.get("one_time_keys")) |keys| if (keys == .object) {
+            var it = keys.object.iterator();
+            while (it.next()) |entry| try world.addOneTimeKey(device, entry.key_ptr.*, try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{}));
+        };
+        if (root.get("fallback_keys")) |keys| if (keys == .object) {
+            var it = keys.object.iterator();
+            if (it.next()) |entry| try world.setFallbackKey(device, entry.key_ptr.*, try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{}));
+        };
+        try w.print("{{\"one_time_key_counts\":{{\"signed_curve25519\":{d}}}}}", .{device.one_time_keys.items.len});
+        return respond(request, response.written(), .ok);
+    }
+    if (std.mem.eql(u8, action, "query")) {
+        try w.writeAll("{\"device_keys\":{");
+        const wanted = root.get("device_keys") orelse std.json.Value{ .object = .empty };
+        if (wanted == .object) {
+            var it = wanted.object.iterator();
+            var first_user = true;
+            while (it.next()) |entry| {
+                const user_id = entry.key_ptr.*;
+                if (!first_user) try w.writeByte(',');
+                first_user = false;
+                try std.json.Stringify.encodeJsonString(user_id, .{}, w);
+                try w.writeAll(":{");
+                var first = true;
+                for (world.devices.items) |d| {
+                    if (!std.mem.eql(u8, d.user_id, user_id)) continue;
+                    const keys = d.keys orelse continue;
+                    if (entry.value_ptr.* == .array and entry.value_ptr.array.items.len != 0) {
+                        for (entry.value_ptr.array.items) |id| {
+                            if (id == .string and std.mem.eql(u8, id.string, d.device_id)) break;
+                        } else continue;
+                    }
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try std.json.Stringify.encodeJsonString(d.device_id, .{}, w);
+                    try w.writeByte(':');
+                    try w.writeAll(keys);
+                }
+                try w.writeByte('}');
+            }
+        }
+        try w.writeAll("},\"failures\":{}}");
+        return respond(request, response.written(), .ok);
+    }
+    if (std.mem.eql(u8, action, "claim")) {
+        try w.writeAll("{\"one_time_keys\":{");
+        const wanted = root.get("one_time_keys") orelse std.json.Value{ .object = .empty };
+        if (wanted == .object) {
+            var it = wanted.object.iterator();
+            var first_user = true;
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .object) continue;
+                const user_id = entry.key_ptr.*;
+                if (!first_user) try w.writeByte(',');
+                first_user = false;
+                try std.json.Stringify.encodeJsonString(user_id, .{}, w);
+                try w.writeAll(":{");
+                var first = true;
+                var devices = entry.value_ptr.object.iterator();
+                while (devices.next()) |d| {
+                    const device = world.findDevice(user_id, d.key_ptr.*) orelse continue;
+                    const key = world.claimKey(device) orelse continue;
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try std.json.Stringify.encodeJsonString(device.device_id, .{}, w);
+                    try w.writeAll(":{");
+                    try std.json.Stringify.encodeJsonString(key.id, .{}, w);
+                    try w.writeByte(':');
+                    try w.writeAll(key.json);
+                    try w.writeByte('}');
+                }
+                try w.writeByte('}');
+            }
+        }
+        try w.writeAll("},\"failures\":{}}");
+        return respond(request, response.written(), .ok);
+    }
+    return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized keys request");
+}
+
+/// `PUT /sendToDevice/{type}/{txn}`: queues each message for its device.
+fn handleSendToDevice(hs: *Homeserver, request: *http.Server.Request, session: World.Session, parts: []const []const u8, body: []const u8) HandleError!void {
+    if (parts.len != 2 or request.head.method != .PUT) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized to-device request");
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return respondError(request, .bad_request, "M_BAD_JSON", "Bad to-device request");
+    const messages = if (parsed == .object) parsed.object.get("messages") else null;
+    const world = hs.lock();
+    defer hs.unlock();
+    if (try world.noteToDeviceTransaction(session.token, parts[1])) return respond(request, "{}", .ok);
+    if (messages) |m| if (m == .object) {
+        var users = m.object.iterator();
+        while (users.next()) |user| {
+            if (user.value_ptr.* != .object) continue;
+            var devices = user.value_ptr.object.iterator();
+            while (devices.next()) |device| {
+                const content = try std.json.Stringify.valueAlloc(arena, device.value_ptr.*, .{});
+                try world.sendToDevice(session.user_id, parts[0], user.key_ptr.*, device.key_ptr.*, content);
+            }
+        }
+    };
+    return respond(request, "{}", .ok);
 }
 
 fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []const u8, target: Target) HandleError!void {
@@ -471,8 +631,11 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 }
 
 /// The routes that drive the fake: `POST /_fake/inject?events=N&rooms=M`
-/// adds messages, and `POST /_fake/drop-next-sync` cuts the next sync's
-/// response in half.
+/// adds messages, `POST /_fake/drop-next-sync` cuts the next sync's
+/// response in half, and `POST /_fake/share-room-keys?user=ID` sends the
+/// room keys of the encrypted benchmark world to each device of the user
+/// that has uploaded its keys, and `GET /_fake/to-device-count?sender=ID`
+/// counts the to-device messages the user has sent.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/inject")) {
@@ -488,6 +651,28 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         defer hs.unlock();
         hs.drop_next_sync = true;
         return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/to-device-count")) {
+        var user_buffer: [256]u8 = undefined;
+        const sender = target.param("sender", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the sender");
+        const count = hs.lock().countToDevice(sender);
+        hs.unlock();
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/share-room-keys")) {
+        var user_buffer: [256]u8 = undefined;
+        const bots = hs.bots orelse return respondError(request, .not_found, "M_NOT_FOUND", "This world has no room keys to share");
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const world = hs.lock();
+        const count = bots.shareRoomKeys(world, hs.io, user_id) catch |err| {
+            hs.unlock();
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return respondError(request, .bad_request, "M_UNKNOWN", @errorName(err));
+        };
+        hs.unlock();
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"shared\":{d}}}", .{count}) catch unreachable, .ok);
     }
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized fake request");
 }

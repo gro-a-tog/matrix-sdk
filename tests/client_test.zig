@@ -525,3 +525,279 @@ test "a steady sync that changes nothing allocates nothing" {
     try expectEqual(allocations, counting.allocations);
     try expectEqual(bytes, counting.allocated_bytes);
 }
+
+// End-to-end encryption: clients made with a pickle key, in the encrypted
+// vault, where alice and bob are members.
+
+const carol = "@carol:fake.local";
+
+/// Starts `c` as an encrypting client of `user`, logged in and after its
+/// first sync, with its keys on the server.
+fn startCryptoClient(s: *Server, c: *matrix.Client, user: []const u8, password: []const u8, store_path: [:0]const u8) !void {
+    c.* = try s.client(.{ .pickle_key = user, .store_path = store_path });
+    errdefer c.deinit();
+    try c.login(.{ .user = user, .password = password });
+    _ = try c.sync(.{});
+}
+
+/// The body of the newest event of `room`, which must have decrypted.
+fn lastDecryptedBody(room: *const matrix.Room, arena: std.mem.Allocator) ![]const u8 {
+    const entry = room.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
+    try expectEqualStrings("m.room.message", entry.type);
+    return (try matrix.json.findString(entry.content, &.{"body"}, arena)).?;
+}
+
+/// The session id of the newest event of `room_id` on the server.
+fn lastSessionId(s: *Server, room_id: []const u8, out: *[43]u8) !void {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    const room = world.findRoom(room_id).?;
+    const head = room.events.items[room.events.items.len - 1].head;
+    const start = std.mem.find(u8, head, "\"session_id\":\"").? + "\"session_id\":\"".len;
+    out.* = head[start..][0..43].*;
+}
+
+/// Changes the vault's settings to send `msgs` messages with one session.
+fn setRotation(s: *Server, msgs: u32) !void {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    var buffer: [128]u8 = undefined;
+    const content = try std.mem.print(&buffer, "{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":{d}}}", .{msgs});
+    _ = try world.addEvent(world.findRoom(vault_id).?, .{ .type = "m.room.encryption", .sender = alice, .state_key = "", .content = content });
+}
+
+test "two clients in an encrypted room decrypt each other's messages" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    try expect(a.identityKeys() != null);
+
+    _ = try a.sendText(a.getRoom(vault_id).?, "hello bob", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("hello bob", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+
+    _ = try b.sendText(b.getRoom(vault_id).?, "hello alice", .{});
+    _ = try a.sync(.{});
+    const vault = a.getRoom(vault_id).?;
+    try expectEqualStrings("hello alice", try lastDecryptedBody(vault, arena.allocator()));
+    // Alice's own message came back encrypted and decrypted too.
+    const own = vault.timeline.get(vault.timeline.len() - 2);
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, own.encryption);
+    try expectEqualStrings("hello bob", (try matrix.json.findString(own.content, &.{"body"}, arena.allocator())).?);
+    // The server saw only ciphertext.
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    for (world.findRoom(vault_id).?.events.items) |e| {
+        try expect(std.mem.find(u8, e.head, "hello") == null);
+    }
+}
+
+test "an event whose room key comes later decrypts when the key comes" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", ":memory:");
+    defer b.deinit();
+
+    _ = try a.sendText(a.getRoom(vault_id).?, "late key", .{});
+    // The room key waits on the server while the event goes to bob.
+    var held: std.ArrayList(fake.World.ToDevice) = .empty;
+    defer held.deinit(gpa);
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        var i: usize = 0;
+        while (i < world.to_device.items.len) {
+            if (std.mem.eql(u8, world.to_device.items[i].user_id, bob)) {
+                try held.append(gpa, world.to_device.orderedRemove(i));
+            } else i += 1;
+        }
+    }
+    try expectEqual(@as(usize, 1), held.items.len);
+    _ = try b.sync(.{});
+    const vault = b.getRoom(vault_id).?;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault.timeline.last().?.encryption);
+
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        for (held.items) |m| {
+            world.stream += 1;
+            var late = m;
+            late.pos = world.stream;
+            try world.to_device.append(gpa, late);
+        }
+    }
+    const changes = try b.sync(.{});
+    // The key's coming is a change of the vault only, with no new event.
+    try expectEqual(@as(usize, 1), changes.rooms.items.len);
+    const change = changes.get(vault).?;
+    try expect(change.what.decrypted and !change.what.timeline);
+    try expectEqual(@as(u32, 1), change.decrypted_events);
+    try expectEqual(@as(u32, 0), change.new_events);
+    try expectEqualStrings("late key", try lastDecryptedBody(vault, arena.allocator()));
+}
+
+test "a restart keeps every session" {
+    const s = try Server.start();
+    defer s.stop();
+    // One message to a session, so that the message after the restart
+    // needs a new session, sent over the Olm session from before it.
+    try setRotation(s, 1);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var alice_buffer: [256]u8 = undefined;
+    const alice_path = try std.mem.printSentinel(&alice_buffer, ".zig-cache/tmp/{s}/alice.db", .{tmp.sub_path}, 0);
+    var bob_buffer: [256]u8 = undefined;
+    const bob_path = try std.mem.printSentinel(&bob_buffer, ".zig-cache/tmp/{s}/bob.db", .{tmp.sub_path}, 0);
+
+    var bob_device_buffer: [32]u8 = undefined;
+    var bob_device: []const u8 = undefined;
+    {
+        var a: matrix.Client = undefined;
+        try startCryptoClient(s, &a, "alice", "wonderland", alice_path);
+        defer a.deinit();
+        var b: matrix.Client = undefined;
+        try startCryptoClient(s, &b, "bob", "builder", bob_path);
+        defer b.deinit();
+        bob_device = try std.mem.print(&bob_device_buffer, "{s}", .{b.device_id.?});
+        _ = try a.sendText(a.getRoom(vault_id).?, "before the restart", .{});
+        _ = try b.sync(.{});
+        try expectEqualStrings("before the restart", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+    }
+    const world = s.hs.lock();
+    const one_time_keys = world.findDevice(bob, bob_device).?.one_time_keys.items.len;
+    const key_changes = world.key_changes.items.len;
+    s.hs.unlock();
+
+    var a = try matrix.Client.init(gpa, io, .{ .store_path = alice_path, .pickle_key = "alice" });
+    defer a.deinit();
+    var b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
+    defer b.deinit();
+    try expect(a.identityKeys() != null);
+    // What decrypted before the restart opens decrypted from the store.
+    const vault = b.getRoom(vault_id).?;
+    _ = try b.paginateBack(vault, 1);
+    try expectEqualStrings("before the restart", try lastDecryptedBody(vault, arena.allocator()));
+
+    _ = try a.sync(.{});
+    _ = try a.sendText(a.getRoom(vault_id).?, "after the restart", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("after the restart", try lastDecryptedBody(vault, arena.allocator()));
+    // The new session went over the Olm session from before the restart,
+    // which took no one-time key, and neither device uploaded its keys
+    // again.
+    _ = s.hs.lock();
+    defer s.hs.unlock();
+    try expectEqual(one_time_keys, world.findDevice(bob, bob_device).?.one_time_keys.items.len);
+    try expectEqual(key_changes, world.key_changes.items.len);
+}
+
+test "the room's session changes after its message count" {
+    const s = try Server.start();
+    defer s.stop();
+    try setRotation(s, 2);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", ":memory:");
+    defer b.deinit();
+
+    var ids: [3][43]u8 = undefined;
+    for (&ids, 0..) |*id, i| {
+        var buffer: [16]u8 = undefined;
+        const body = try std.mem.print(&buffer, "message {d}", .{i});
+        _ = try a.sendText(a.getRoom(vault_id).?, body, .{});
+        try lastSessionId(s, vault_id, id);
+        _ = try b.sync(.{});
+        try expectEqualStrings(body, try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+    }
+    try expectEqualStrings(&ids[0], &ids[1]);
+    try expect(!std.mem.eql(u8, &ids[1], &ids[2]));
+}
+
+test "a member who leaves gets no key to the next session" {
+    const s = try Server.start();
+    defer s.stop();
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.join(world.findRoom(vault_id).?, carol);
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    var c: matrix.Client = undefined;
+    try startCryptoClient(s, &c, "carol", "singer", ":memory:");
+    defer c.deinit();
+
+    var first: [43]u8 = undefined;
+    _ = try a.sendText(a.getRoom(vault_id).?, "all three of us", .{});
+    try lastSessionId(s, vault_id, &first);
+    _ = try c.sync(.{});
+    try expectEqualStrings("all three of us", try lastDecryptedBody(c.getRoom(vault_id).?, arena.allocator()));
+
+    var left_at: u64 = undefined;
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const vault = world.findRoom(vault_id).?;
+        _ = try world.addEvent(vault, .{ .type = "m.room.member", .sender = carol, .state_key = carol, .content = "{\"membership\":\"leave\"}" });
+        left_at = world.stream;
+    }
+    _ = try a.sync(.{});
+    var second: [43]u8 = undefined;
+    _ = try a.sendText(a.getRoom(vault_id).?, "just the two of us", .{});
+    try lastSessionId(s, vault_id, &second);
+    try expect(!std.mem.eql(u8, &first, &second));
+    _ = try b.sync(.{});
+    try expectEqualStrings("just the two of us", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+    // Nothing went to carol's device after she left.
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    for (world.to_device.items) |m| {
+        if (m.pos > left_at) try expect(!std.mem.eql(u8, m.user_id, carol));
+    }
+}
+
+test "a steady sync with encryption allocates nothing" {
+    const s = try Server.start();
+    defer s.stop();
+    var counting: std.testing.FailingAllocator = .init(gpa, .{});
+    var c = try matrix.Client.init(counting.allocator(), io, .{ .homeserver = s.url(), .pickle_key = "alice" });
+    defer c.deinit();
+    try c.login(.{ .user = "alice", .password = "wonderland" });
+    _ = try c.sync(.{});
+    _ = try c.sync(.{});
+    const allocations = counting.allocations;
+    const bytes = counting.allocated_bytes;
+    for (0..3) |_| {
+        const changes = try c.sync(.{});
+        try expectEqual(@as(usize, 0), changes.rooms.items.len);
+    }
+    try expectEqual(allocations, counting.allocations);
+    try expectEqual(bytes, counting.allocated_bytes);
+}

@@ -5,22 +5,41 @@
 # back), ROUNDS times, alternating which side goes first. Run it from the
 # repository's root:
 #
-#     bench/run.sh [ROUNDS] [OUT]
+#     bench/run.sh [ROUNDS] [OUT] [WORLD]
 #
 # ROUNDS is 5 unless given. OUT is a new directory under .verify/bench
-# unless given. Each side's lines go to OUT/results.txt with its name and
-# round in front; `uptime` goes before and after the rounds, and the
+# unless given. WORLD is bench unless given; bench-e2ee runs the encryption
+# benchmark instead, in the fake's world of 50 encrypted rooms (100 events
+# of each in the first sync, 5,000 in all, and their room keys; 1,200 in
+# !room0 to page back and decrypt; a crowd of 50 devices in !room1 to send
+# 100 messages to). Each side's lines go to OUT/results.txt with its name
+# and round in front; `uptime` goes before and after the rounds, and the
 # rival's version beside them. bench/summarize.py prints the table.
+#
+# Both sides run with end-to-end encryption on: the rival is built with
+# matrix-sdk's e2e-encryption, and matrix-bench gives its client a pickle
+# key.
+#
+# Build with `-Dolm-src=DIR` by setting ZIG_BUILD_FLAGS, as when olm's
+# own checkout is in the middle of a change.
 set -eu
 rounds=${1:-5}
 out=${2:-.verify/bench/$(date +%Y%m%d-%H%M%S)}
+world=${3:-bench}
+case $world in
+bench) sync=sync open=open ;;
+bench-e2ee) sync=e2ee open=e2ee-open ;;
+*) echo "unknown world $world" >&2; exit 2 ;;
+esac
 mkdir -p "$out"
-zig build bench
+# shellcheck disable=SC2086
+zig build bench ${ZIG_BUILD_FLAGS:-}
 rival=bench/rival/target/release/rival
 results="$out/results.txt"
 : > "$results"
 {
     echo "rounds: $rounds"
+    echo "world: $world"
     echo "uptime before: $(uptime)"
     echo "zig: $(zig version)"
     echo "rival: matrix-sdk $(sed -n '/^name = "matrix-sdk"$/{n;s/^version = "\(.*\)"$/\1/p;}' bench/rival/Cargo.lock)"
@@ -33,16 +52,16 @@ run_side() {
     dir="$out/$side-$round"
     rm -rf "$dir"
     mkdir -p "$dir"
-    zig-out/bench/matrix-fake --world bench > "$dir/fake.out" 2>&1 &
+    zig-out/bench/matrix-fake --world "$world" > "$dir/fake.out" 2>&1 &
     fake=$!
     until grep -q listening "$dir/fake.out" 2>/dev/null; do sleep 0.1; done
     url=$(sed -n 's/^listening on //p' "$dir/fake.out")
     if [ "$side" = zig ]; then
-        zig-out/bench/matrix-bench sync "$url" "$dir" > "$dir/sync.txt"
-        zig-out/bench/matrix-bench open "$dir" > "$dir/open.txt"
+        zig-out/bench/matrix-bench "$sync" "$url" "$dir" > "$dir/sync.txt"
+        zig-out/bench/matrix-bench "$open" "$dir" > "$dir/open.txt"
     else
-        "$rival" sync "$url" "$dir" > "$dir/sync.txt"
-        "$rival" open "$dir" > "$dir/open.txt"
+        "$rival" "$sync" "$url" "$dir" > "$dir/sync.txt"
+        "$rival" "$open" "$dir" > "$dir/open.txt"
     fi
     kill "$fake"
     wait "$fake" 2>/dev/null || true

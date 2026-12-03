@@ -8,13 +8,22 @@ pub fn build(b: *std.Build) void {
     // SQLite goes into the shared library too, so its objects must not
     // assume where they load.
     bindings.artifact("sqlite3").root_module.pic = true;
+    // The Olm library's Zig API, for end-to-end encryption: the
+    // dependency's, or the sources in another checkout of olm whose module
+    // is its one root file, as olm's master is, such as a copy of master
+    // while olm's own working tree is in the middle of a change.
+    const olm_src = b.option([]const u8, "olm-src", "Build against the olm sources in this directory, whose src/root.zig is the whole module");
+    const olm = olmModule(b, olm_src, target, optimize);
 
     const matrix = b.addModule("matrix", .{
         .root_source_file = b.path("src/matrix.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "sqlite", .module = bindings.module("sqlite") }},
+        .imports = &.{
+            .{ .name = "sqlite", .module = bindings.module("sqlite") },
+            .{ .name = "olm", .module = olm },
+        },
     });
 
     // The C API: a shared and a static library over the same module, the
@@ -25,7 +34,10 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .pic = true,
-        .imports = &.{.{ .name = "sqlite", .module = bindings.module("sqlite") }},
+        .imports = &.{
+            .{ .name = "sqlite", .module = bindings.module("sqlite") },
+            .{ .name = "olm", .module = olm },
+        },
     });
     const version: std.SemanticVersion = .{ .major = 0, .minor = 0, .patch = 0 };
     // LLD reads the version script that keeps SQLite's symbols out of the
@@ -54,10 +66,13 @@ pub fn build(b: *std.Build) void {
     );
     b.getInstallStep().dependOn(&b.addInstallFileWithDir(pc, .lib, "pkgconfig/matrix-sdk.pc").step);
 
+    // The fake homeserver plays the other users' devices of the
+    // benchmark's encrypted rooms, so it encrypts with the Olm library too.
     const fake = b.addModule("fake", .{
         .root_source_file = b.path("src/fake/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "olm", .module = olm }},
     });
 
     const test_step = b.step("test", "Run the tests: the library's own, the C API's, the fake homeserver's, and the client against the fake");
@@ -111,14 +126,23 @@ pub fn build(b: *std.Build) void {
     // No other step depends on this one, so only it builds the rival.
     const bench_step = b.step("bench", "Build the benchmark's programs into zig-out/bench, and the rival with cargo");
     const bench_bindings = b.dependency("sqlite_bindings", .{ .target = target, .optimize = .fast });
+    const bench_olm = olmModule(b, olm_src, target, .fast);
     const bench_matrix = b.createModule(.{
         .root_source_file = b.path("src/matrix.zig"),
         .target = target,
         .optimize = .fast,
         .link_libc = true,
-        .imports = &.{.{ .name = "sqlite", .module = bench_bindings.module("sqlite") }},
+        .imports = &.{
+            .{ .name = "sqlite", .module = bench_bindings.module("sqlite") },
+            .{ .name = "olm", .module = bench_olm },
+        },
     });
-    const bench_fake = b.createModule(.{ .root_source_file = b.path("src/fake/root.zig"), .target = target, .optimize = .fast });
+    const bench_fake = b.createModule(.{
+        .root_source_file = b.path("src/fake/root.zig"),
+        .target = target,
+        .optimize = .fast,
+        .imports = &.{.{ .name = "olm", .module = bench_olm }},
+    });
     const bench_dir: std.Build.InstallDir = .{ .custom = "bench" };
     for ([_]struct { []const u8, []const u8, []const u8, *std.Build.Module }{
         .{ "matrix-bench", "bench/main.zig", "matrix", bench_matrix },
@@ -139,6 +163,17 @@ pub fn build(b: *std.Build) void {
     cargo.addFileArg(b.path("bench/rival/Cargo.toml"));
     cargo.has_side_effects = true;
     bench_step.dependOn(&cargo.step);
+}
+
+/// The olm module: the dependency's, or one built from `src/root.zig` of
+/// the directory `src_dir`.
+fn olmModule(b: *std.Build, src_dir: ?[]const u8, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode) *std.Build.Module {
+    const dir = src_dir orelse return b.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
+    return b.createModule(.{
+        .root_source_file = b.graph.cwdRelativePath(b.pathJoin(&.{ dir, "src/root.zig" })),
+        .target = target,
+        .optimize = optimize,
+    });
 }
 
 /// A run of `tests` that goes again each time it is asked and prints its
