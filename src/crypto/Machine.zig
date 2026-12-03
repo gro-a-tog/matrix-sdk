@@ -69,7 +69,8 @@ olm_sessions: std.AutoHashMapUnmanaged([32]u8, OlmSessions) = .empty,
 /// and the store name them, so that finding one decodes nothing, and for
 /// an id the store does not have either, why the sender withheld it.
 group_sessions: std.AutoHashMapUnmanaged(EncodedKey, GroupEntry) = .empty,
-/// The Megolm sessions with fingerprints the store lacks.
+/// The Megolm sessions whose fingerprints memory holds, which the commit
+/// writes where the store lacks them and then lets go.
 dirty: std.ArrayList(*GroupSession) = .empty,
 /// Grows whenever the devices the machine knows change, so that a
 /// session's cached sender device is checked again.
@@ -150,13 +151,14 @@ pub const GroupSession = struct {
     /// Whether it came forwarded rather than from its sender.
     is_imported: bool,
     /// The message indices the session decrypted, in order, each with a
-    /// fingerprint of the event that carried it. Read from the store at
-    /// the session's first decryption.
+    /// fingerprint of the event that carried it. Read from the store when
+    /// the session first decrypts in a transaction, and let go when the
+    /// transaction commits, so that memory holds no fingerprints between
+    /// syncs. The entries the store lacks, which the commit writes as one
+    /// batch, say so.
     seen: std.ArrayList(Seen) = .empty,
-    /// The entries of `seen` that the store lacks, which the commit of the
-    /// transaction writes as one batch.
-    unsaved: std.ArrayList(Seen) = .empty,
-    /// Whether `seen` holds what the store keeps.
+    /// Whether `seen` holds what the store keeps, as for a session new to
+    /// the store, which has decrypted nothing.
     is_seen_loaded: bool = false,
     /// How many batches of fingerprints the store keeps for the session,
     /// and the number of the next.
@@ -171,10 +173,23 @@ pub const GroupSession = struct {
 };
 
 /// A message index that a Megolm session decrypted, and a keyed hash of
-/// the id and timestamp of the event that carried it.
+/// the id and timestamp of the event that carried it. A session keeps one
+/// for each message it decrypted, so an entry takes the twelve bytes the
+/// store gives it, with no padding.
 pub const Seen = struct {
     index: u32,
-    fingerprint: u64,
+    print: Print align(4),
+
+    pub const Print = bitpack struct(u64) {
+        /// The keyed hash, cut to the bits beside `is_saved`.
+        fingerprint: u63,
+        /// Whether the store has the entry.
+        is_saved: bool,
+    };
+
+    comptime {
+        std.debug.assert(@sizeOf(Seen) == entry_length);
+    }
 
     fn order(index: u32, s: Seen) std.math.Order {
         return std.math.order(index, s.index);
@@ -402,7 +417,6 @@ fn destroyGroupSession(gpa: Allocator, g: *GroupSession) void {
     gpa.free(g.room_id);
     gpa.free(g.sender_user);
     g.seen.deinit(gpa);
-    g.unsaved.deinit(gpa);
     if (g.sender_device == .known) gpa.free(g.sender_device.known);
     gpa.destroy(g);
 }
@@ -1047,13 +1061,9 @@ fn addGroupSession(m: *Machine, store: *Store, session: olm.megolm.InboundSessio
         // A session new to the store has decrypted nothing.
         .is_seen_loaded = old == null,
     };
-    errdefer {
-        g.seen.deinit(gpa);
-        g.unsaved.deinit(gpa);
-    }
+    errdefer g.seen.deinit(gpa);
     if (old) |o| {
         try g.seen.appendSlice(gpa, o.seen.items);
-        try g.unsaved.appendSlice(gpa, o.unsaved.items);
         g.is_seen_loaded = true;
         g.batches = o.batches;
         g.next_batch = o.next_batch;
@@ -1080,7 +1090,7 @@ fn addGroupSession(m: *Machine, store: *Store, session: olm.megolm.InboundSessio
         .missing => {},
     };
     gop.value_ptr.* = .{ .session = g };
-    if (g.unsaved.items.len != 0) {
+    if (old != null) {
         g.is_dirty = true;
         m.dirty.appendAssumeCapacity(g);
     }
@@ -1142,9 +1152,10 @@ fn findGroupSession(m: *Machine, store: *Store, id: *const EncodedKey, claimed_k
 
 // Replays.
 
-/// Reads the fingerprints the store keeps for `g`, once.
+/// Reads the fingerprints the store keeps for `g`, once in a transaction.
 fn loadSeen(m: *Machine, store: *Store, g: *GroupSession) !void {
     if (g.is_seen_loaded) return;
+    try m.dirty.ensureUnusedCapacity(m.gpa, 1);
     const id_text = canonical_json.encodeKey(g.session.id());
     g.seen.clearRetainingCapacity();
     g.batches = 0;
@@ -1166,6 +1177,10 @@ fn loadSeen(m: *Machine, store: *Store, g: *GroupSession) !void {
         }
     }{ .gpa = m.gpa, .g = g });
     g.is_seen_loaded = true;
+    if (!g.is_dirty) {
+        g.is_dirty = true;
+        m.dirty.appendAssumeCapacity(g);
+    }
 }
 
 /// The bytes of one fingerprint in the store: the index and the
@@ -1175,37 +1190,39 @@ const entry_length = 12;
 fn encodeSeen(s: Seen) [entry_length]u8 {
     var bytes: [entry_length]u8 = undefined;
     std.mem.writeInt(u32, bytes[0..4], s.index, .little);
-    std.mem.writeInt(u64, bytes[4..12], s.fingerprint, .little);
+    std.mem.writeInt(u64, bytes[4..12], s.print.fingerprint, .little);
     return bytes;
 }
 
+/// An entry the store kept, and so has.
 fn decodeSeen(bytes: *const [entry_length]u8) Seen {
-    return .{ .index = std.mem.readInt(u32, bytes[0..4], .little), .fingerprint = std.mem.readInt(u64, bytes[4..12], .little) };
+    return .{
+        .index = std.mem.readInt(u32, bytes[0..4], .little),
+        .print = .{ .fingerprint = @truncate(std.mem.readInt(u64, bytes[4..12], .little)), .is_saved = true },
+    };
 }
 
 /// The fingerprint of the event `event_id` sent at `origin_server_ts`.
-fn fingerprint(m: *const Machine, event_id: []const u8, origin_server_ts: i64) u64 {
+fn fingerprint(m: *const Machine, event_id: []const u8, origin_server_ts: i64) u63 {
     var h: Fingerprint = .init(&m.replay_key);
     var ts: [8]u8 = undefined;
     std.mem.writeInt(i64, &ts, origin_server_ts, .little);
     h.update(&ts);
     h.update(event_id);
-    return h.finalInt();
+    return @truncate(h.finalInt());
 }
 
 /// Records that `g` decrypted message `index` from the event whose
 /// fingerprint is `print`, and returns false when another event decrypted
 /// that index before: a replay.
-fn noteSeen(m: *Machine, store: *Store, g: *GroupSession, index: u32, print: u64) !bool {
+fn noteSeen(m: *Machine, store: *Store, g: *GroupSession, index: u32, print: u63) !bool {
     const gpa = m.gpa;
     try m.loadSeen(store, g);
     const at = std.sort.lowerBound(Seen, g.seen.items, index, Seen.order);
-    if (at < g.seen.items.len and g.seen.items[at].index == index) return g.seen.items[at].fingerprint == print;
+    if (at < g.seen.items.len and g.seen.items[at].index == index) return g.seen.items[at].print.fingerprint == print;
     try g.seen.ensureUnusedCapacity(gpa, 1);
-    try g.unsaved.ensureUnusedCapacity(gpa, 1);
     if (!g.is_dirty) try m.dirty.ensureUnusedCapacity(gpa, 1);
-    g.seen.insertAssumeCapacity(at, .{ .index = index, .fingerprint = print });
-    g.unsaved.appendAssumeCapacity(.{ .index = index, .fingerprint = print });
+    g.seen.insertAssumeCapacity(at, .{ .index = index, .print = .{ .fingerprint = print, .is_saved = false } });
     if (!g.is_dirty) {
         g.is_dirty = true;
         m.dirty.appendAssumeCapacity(g);
@@ -1213,17 +1230,28 @@ fn noteSeen(m: *Machine, store: *Store, g: *GroupSession, index: u32, print: u64
     return true;
 }
 
-/// Writes the fingerprints the store lacks, one batch for each session.
-/// A session with many batches is written again as one.
+/// Writes the fingerprints the store lacks, one batch for each session,
+/// and lets go of every session's fingerprints. A session with many
+/// batches is written again as one.
 fn saveSeen(m: *Machine, store: *Store) !void {
     const gpa = m.gpa;
     for (m.dirty.items) |g| {
+        defer {
+            g.seen.clearAndFree(gpa);
+            g.is_seen_loaded = false;
+            g.is_dirty = false;
+        }
+        var unsaved: usize = 0;
+        for (g.seen.items) |entry| unsaved += @intFromBool(!entry.print.is_saved);
+        if (unsaved == 0) continue;
         const id_text = canonical_json.encodeKey(g.session.id());
         const is_compacting = g.batches >= max_batches;
-        const entries = if (is_compacting) g.seen.items else g.unsaved.items;
+        const entries = if (is_compacting) g.seen.items.len else unsaved;
         m.message.clearRetainingCapacity();
-        try m.message.ensureUnusedCapacity(gpa, entries.len * entry_length);
-        for (entries) |entry| m.message.appendSliceAssumeCapacity(&encodeSeen(entry));
+        try m.message.ensureUnusedCapacity(gpa, entries * entry_length);
+        for (g.seen.items) |entry| {
+            if (is_compacting or !entry.print.is_saved) m.message.appendSliceAssumeCapacity(&encodeSeen(entry));
+        }
         if (is_compacting) {
             try store.deleteSeen(&id_text);
             g.batches = 0;
@@ -1232,8 +1260,6 @@ fn saveSeen(m: *Machine, store: *Store) !void {
         try store.putSeen(&id_text, g.next_batch, m.message.items);
         g.batches += 1;
         g.next_batch += 1;
-        g.unsaved.clearRetainingCapacity();
-        g.is_dirty = false;
     }
     m.dirty.clearRetainingCapacity();
 }
