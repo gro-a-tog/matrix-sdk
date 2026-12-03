@@ -1,7 +1,8 @@
 """Prints the benchmark's table from a directory that bench/run.sh wrote:
 for each measure, the median and the range over the rounds of the wall
 time, the instructions and the resident memory, matrix-sdk beside
-matrix-rust-sdk, and their ratio.
+matrix-rust-sdk, and their ratio. The measures are those of the world
+that machine.txt names.
 
     python3 -I bench/summarize.py OUT
 """
@@ -18,6 +19,13 @@ MEASURES = [
     ("open_store", "opening from the store"),
 ]
 
+MEASURES_E2EE = [
+    ("initial_sync", "initial sync, 50 encrypted rooms, 5,000 events, 100 room keys"),
+    ("decrypt_back", "paging back and decrypting 1,000 events"),
+    ("send_100", "sending 100 messages to 50 devices, key sharing included"),
+    ("open_store", "opening from the store"),
+]
+
 
 def read(path):
     values = defaultdict(lambda: defaultdict(list))
@@ -26,6 +34,11 @@ def read(path):
         fields = dict(w.split("=", 1) for w in words if "=" in w)
         measure = next(w for w in words if "=" not in w)
         side = fields["side"]
+        # A line of counts that is no measure, such as the to-device
+        # messages a side sent.
+        if "wall_ns" not in fields:
+            values[(side, measure)]["count"].append(int(fields["count"]))
+            continue
         for key in ("wall_ns", "instructions", "rss_kib", "hwm_kib"):
             values[(side, measure)][key].append(int(fields[key]))
     return values
@@ -38,6 +51,8 @@ def cell(xs, scale, unit, digits):
 
 def main():
     out = Path(sys.argv[1])
+    machine = (out / "machine.txt").read_text()
+    measures = MEASURES_E2EE if "world: bench-e2ee" in machine else MEASURES
     values = read(out / "results.txt")
     rounds = len(values[("zig", "initial_sync")]["wall_ns"])
     print((out / "machine.txt").read_text().strip())
@@ -46,7 +61,7 @@ def main():
     print()
     print("| Measure | | matrix-sdk (Zig) | matrix-rust-sdk | Ratio |")
     print("|---|---|---|---|---|")
-    for measure, title in MEASURES:
+    for measure, title in measures:
         zig = values[("zig", measure)]
         rust = values[("rust", measure)]
         for key, label, scale, unit, digits in (
@@ -58,9 +73,12 @@ def main():
             print(f"| {title} | {label} | {cell(zig[key], scale, unit, digits)} | {cell(rust[key], scale, unit, digits)} | {ratio:.2f}× |")
         title = ""
     print()
-    zig_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "zig" and m != "open_store")
-    rust_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "rust" and m != "open_store")
+    zig_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "zig" and "hwm_kib" in v and m != "open_store")
+    rust_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "rust" and "hwm_kib" in v and m != "open_store")
     print(f"Peak resident memory of the sync process: matrix-sdk {zig_hwm / 1024:.1f} MiB, matrix-rust-sdk {rust_hwm / 1024:.1f} MiB.")
+    for (side, measure), v in sorted(values.items()):
+        if "count" in v:
+            print(f"{measure} of {side}, the counts over the rounds: {sorted(set(v['count']))}.")
 
 
 main()
