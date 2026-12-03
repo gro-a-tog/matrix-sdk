@@ -8,8 +8,12 @@ pub fn build(b: *std.Build) void {
     // SQLite goes into the shared library too, so its objects must not
     // assume where they load.
     bindings.artifact("sqlite3").root_module.pic = true;
-    // The Olm library's Zig API, for end-to-end encryption.
-    const olm = b.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
+    // The Olm library's Zig API, for end-to-end encryption: the
+    // dependency's, or the sources in another checkout of olm whose module
+    // is its one root file, as olm's master is, such as a copy of master
+    // while olm's own working tree is in the middle of a change.
+    const olm_src = b.option([]const u8, "olm-src", "Build against the olm sources in this directory, whose src/root.zig is the whole module");
+    const olm = olmModule(b, olm_src, target, optimize);
 
     const matrix = b.addModule("matrix", .{
         .root_source_file = b.path("src/matrix.zig"),
@@ -122,7 +126,7 @@ pub fn build(b: *std.Build) void {
     // No other step depends on this one, so only it builds the rival.
     const bench_step = b.step("bench", "Build the benchmark's programs into zig-out/bench, and the rival with cargo");
     const bench_bindings = b.dependency("sqlite_bindings", .{ .target = target, .optimize = .fast });
-    const bench_olm = b.dependency("olm", .{ .target = target, .optimize = .fast }).module("olm");
+    const bench_olm = olmModule(b, olm_src, target, .fast);
     const bench_matrix = b.createModule(.{
         .root_source_file = b.path("src/matrix.zig"),
         .target = target,
@@ -159,6 +163,17 @@ pub fn build(b: *std.Build) void {
     cargo.addFileArg(b.path("bench/rival/Cargo.toml"));
     cargo.has_side_effects = true;
     bench_step.dependOn(&cargo.step);
+}
+
+/// The olm module: the dependency's, or one built from `src/root.zig` of
+/// the directory `src_dir`.
+fn olmModule(b: *std.Build, src_dir: ?[]const u8, target: std.Build.ResolvedTarget, optimize: std.lang.OptimizeMode) *std.Build.Module {
+    const dir = src_dir orelse return b.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
+    return b.createModule(.{
+        .root_source_file = b.graph.cwdRelativePath(b.pathJoin(&.{ dir, "src/root.zig" })),
+        .target = target,
+        .optimize = optimize,
+    });
 }
 
 /// A run of `tests` that goes again each time it is asked and prints its

@@ -211,6 +211,7 @@ pub fn deinit(m: *Machine) void {
     gpa.free(m.pickle_key);
     m.clearSessions();
     m.olm_sessions.deinit(gpa);
+    m.outbound.deinit(gpa);
     var groups = m.group_sessions.valueIterator();
     while (groups.next()) |entry| if (entry.*) |g| destroyGroupSession(gpa, g);
     m.group_sessions.deinit(gpa);

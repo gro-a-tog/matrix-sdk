@@ -1,5 +1,6 @@
 //! A fake Matrix homeserver over HTTP, serving a `World` on 127.0.0.1: the
-//! part of the client-server API that the client speaks, and a few routes
+//! part of the client-server API that the client speaks, end-to-end
+//! encryption's keys and to-device messages among it, and a few routes
 //! under `/_fake/` that a test or the benchmark drives it with.
 //!
 //! It runs one thread to accept connections and one for each connection,
@@ -295,6 +296,12 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/sync")) return hs.handleSync(request, target, s, response, scratch);
+    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/keys/")) {
+        return hs.handleKeys(request, s, path["/_matrix/client/v3/keys/".len..], body, response);
+    }
+    if (segments(path, "/_matrix/client/v3/sendToDevice/", &seg_out, &seg_buffer)) |parts| {
+        return hs.handleSendToDevice(request, s, parts, body);
+    }
     if (segments(path, "/_matrix/client/v3/rooms/", &seg_out, &seg_buffer)) |parts| {
         return hs.handleRoom(request, target, s, parts, body, response);
     }
@@ -375,7 +382,7 @@ fn handleSync(hs: *Homeserver, request: *http.Server.Request, target: Target, se
     hs.sync_count += 1;
     if (since) |s| if (timeout_ms != 0) {
         const deadline = Io.Clock.awake.now(io).addDuration(.fromMilliseconds(@intCast(timeout_ms)));
-        while (!hs.world.hasNews(session.user_id, s) and !hs.is_stopping) {
+        while (!hs.world.hasNews(session, s) and !hs.is_stopping) {
             hs.changed.waitTimeout(io, &hs.mutex, .{ .deadline = .{ .raw = deadline, .clock = .awake } }) catch break;
         }
     };
@@ -447,10 +454,147 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         locked = false;
         return respond(request, response.written(), .ok);
     }
-    if (parts.len >= 2 and std.mem.eql(u8, parts[1], "members")) {
-        return respond(request, "{\"chunk\":[]}", .ok);
+    if (parts.len == 2 and std.mem.eql(u8, parts[1], "members")) {
+        var buffer: [64]u8 = undefined;
+        const not_membership = target.param("not_membership", &buffer);
+        try w.writeAll("{\"chunk\":[");
+        var first = true;
+        for (room.state.items) |i| {
+            const e = &room.events.items[i];
+            if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
+            if (not_membership) |m| if (std.mem.eql(u8, room.membershipOf(e.state_key.?).?, m)) continue;
+            if (!first) try w.writeByte(',');
+            first = false;
+            try World.writeEvent(w, e, null, room.id);
+        }
+        try w.writeAll("]}");
+        return respond(request, response.written(), .ok);
     }
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized room request");
+}
+
+/// `/keys/upload`, `/keys/query` and `/keys/claim`, whose bodies are read
+/// into `std.json.Value` and whose keys are kept as the JSON std writes
+/// back, which holds the same values and so the same signatures.
+fn handleKeys(hs: *Homeserver, request: *http.Server.Request, session: World.Session, action: []const u8, body: []const u8, response: *Io.Writer.Allocating) HandleError!void {
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, if (body.len == 0) "{}" else body, .{}) catch
+        return respondError(request, .bad_request, "M_BAD_JSON", "Bad keys request");
+    if (parsed != .object) return respondError(request, .bad_request, "M_BAD_JSON", "Bad keys request");
+    const root = parsed.object;
+    const world = hs.lock();
+    defer hs.unlock();
+    response.clearRetainingCapacity();
+    const w = &response.writer;
+    if (std.mem.eql(u8, action, "upload")) {
+        const device = try world.getDevice(session.user_id, session.device_id);
+        if (root.get("device_keys")) |keys| try world.setDeviceKeys(device, try std.json.Stringify.valueAlloc(arena, keys, .{}));
+        if (root.get("one_time_keys")) |keys| if (keys == .object) {
+            var it = keys.object.iterator();
+            while (it.next()) |entry| try world.addOneTimeKey(device, entry.key_ptr.*, try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{}));
+        };
+        if (root.get("fallback_keys")) |keys| if (keys == .object) {
+            var it = keys.object.iterator();
+            if (it.next()) |entry| try world.setFallbackKey(device, entry.key_ptr.*, try std.json.Stringify.valueAlloc(arena, entry.value_ptr.*, .{}));
+        };
+        try w.print("{{\"one_time_key_counts\":{{\"signed_curve25519\":{d}}}}}", .{device.one_time_keys.items.len});
+        return respond(request, response.written(), .ok);
+    }
+    if (std.mem.eql(u8, action, "query")) {
+        try w.writeAll("{\"device_keys\":{");
+        const wanted = root.get("device_keys") orelse std.json.Value{ .object = .empty };
+        if (wanted == .object) {
+            var it = wanted.object.iterator();
+            var first_user = true;
+            while (it.next()) |entry| {
+                const user_id = entry.key_ptr.*;
+                if (!first_user) try w.writeByte(',');
+                first_user = false;
+                try std.json.Stringify.encodeJsonString(user_id, .{}, w);
+                try w.writeAll(":{");
+                var first = true;
+                for (world.devices.items) |d| {
+                    if (!std.mem.eql(u8, d.user_id, user_id)) continue;
+                    const keys = d.keys orelse continue;
+                    if (entry.value_ptr.* == .array and entry.value_ptr.array.items.len != 0) {
+                        for (entry.value_ptr.array.items) |id| {
+                            if (id == .string and std.mem.eql(u8, id.string, d.device_id)) break;
+                        } else continue;
+                    }
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try std.json.Stringify.encodeJsonString(d.device_id, .{}, w);
+                    try w.writeByte(':');
+                    try w.writeAll(keys);
+                }
+                try w.writeByte('}');
+            }
+        }
+        try w.writeAll("},\"failures\":{}}");
+        return respond(request, response.written(), .ok);
+    }
+    if (std.mem.eql(u8, action, "claim")) {
+        try w.writeAll("{\"one_time_keys\":{");
+        const wanted = root.get("one_time_keys") orelse std.json.Value{ .object = .empty };
+        if (wanted == .object) {
+            var it = wanted.object.iterator();
+            var first_user = true;
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .object) continue;
+                const user_id = entry.key_ptr.*;
+                if (!first_user) try w.writeByte(',');
+                first_user = false;
+                try std.json.Stringify.encodeJsonString(user_id, .{}, w);
+                try w.writeAll(":{");
+                var first = true;
+                var devices = entry.value_ptr.object.iterator();
+                while (devices.next()) |d| {
+                    const device = world.findDevice(user_id, d.key_ptr.*) orelse continue;
+                    const key = world.claimKey(device) orelse continue;
+                    if (!first) try w.writeByte(',');
+                    first = false;
+                    try std.json.Stringify.encodeJsonString(device.device_id, .{}, w);
+                    try w.writeAll(":{");
+                    try std.json.Stringify.encodeJsonString(key.id, .{}, w);
+                    try w.writeByte(':');
+                    try w.writeAll(key.json);
+                    try w.writeByte('}');
+                }
+                try w.writeByte('}');
+            }
+        }
+        try w.writeAll("},\"failures\":{}}");
+        return respond(request, response.written(), .ok);
+    }
+    return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized keys request");
+}
+
+/// `PUT /sendToDevice/{type}/{txn}`: queues each message for its device.
+fn handleSendToDevice(hs: *Homeserver, request: *http.Server.Request, session: World.Session, parts: []const []const u8, body: []const u8) HandleError!void {
+    if (parts.len != 2 or request.head.method != .PUT) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized to-device request");
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return respondError(request, .bad_request, "M_BAD_JSON", "Bad to-device request");
+    const messages = if (parsed == .object) parsed.object.get("messages") else null;
+    const world = hs.lock();
+    defer hs.unlock();
+    if (try world.noteToDeviceTransaction(session.token, parts[1])) return respond(request, "{}", .ok);
+    if (messages) |m| if (m == .object) {
+        var users = m.object.iterator();
+        while (users.next()) |user| {
+            if (user.value_ptr.* != .object) continue;
+            var devices = user.value_ptr.object.iterator();
+            while (devices.next()) |device| {
+                const content = try std.json.Stringify.valueAlloc(arena, device.value_ptr.*, .{});
+                try world.sendToDevice(session.user_id, parts[0], user.key_ptr.*, device.key_ptr.*, content);
+            }
+        }
+    };
+    return respond(request, "{}", .ok);
 }
 
 fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []const u8, target: Target) HandleError!void {

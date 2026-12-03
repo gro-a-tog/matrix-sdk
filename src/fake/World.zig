@@ -1,7 +1,9 @@
 //! What the fake homeserver knows: its users and their sessions, its rooms
 //! and their events in the order of one stream, receipts, typing, account
-//! data and media. `Homeserver` serves it, and the fixtures at the end
-//! fill it: a small world for the tests and a big one for the benchmark.
+//! data, media, and for end-to-end encryption the keys each device
+//! uploaded and the to-device messages waiting for it. `Homeserver` serves
+//! it, and the fixtures at the end fill it: a small world for the tests and
+//! a big one for the benchmark.
 //!
 //! A stream position orders everything that a sync reports. A sync token is
 //! `s` and a position, and a token that pages back is `t` and the position
@@ -28,6 +30,15 @@ account_data: std.ArrayList(AccountData) = .empty,
 /// The time of position 0, in milliseconds since the epoch.
 ts_base: i64 = 1_700_000_000_000,
 session_counter: u32 = 0,
+/// The devices that uploaded keys, in the order they first did.
+devices: std.ArrayList(*Device) = .empty,
+/// To-device messages, in the order of the stream. A sync carries those
+/// after its `since`, as Synapse forgets those a later sync acknowledged.
+to_device: std.ArrayList(ToDevice) = .empty,
+/// Each upload of a device's keys, which `device_lists.changed` reports.
+key_changes: std.ArrayList(KeyChange) = .empty,
+/// The `/sendToDevice` transactions done, as the token and the id joined.
+to_device_transactions: std.ArrayList([]const u8) = .empty,
 
 pub const User = struct { id: []const u8, password: []const u8 };
 
@@ -36,6 +47,27 @@ pub const Session = struct { token: []const u8, user_id: []const u8, device_id: 
 pub const Media = struct { id: []const u8, content_type: []const u8, bytes: []const u8 };
 
 pub const AccountData = struct { pos: u64, user_id: []const u8, type: []const u8, content: []const u8 };
+
+/// A device's end-to-end keys, as it uploaded them.
+pub const Device = struct {
+    user_id: []const u8,
+    device_id: []const u8,
+    /// The signed device keys, as JSON, once uploaded.
+    keys: ?[]const u8 = null,
+    one_time_keys: std.ArrayList(OneTimeKey) = .empty,
+    fallback_key: ?OneTimeKey = null,
+    /// Whether a claim has handed out the fallback key, which the server
+    /// then reports as no longer unused.
+    is_fallback_used: bool = false,
+};
+
+/// A signed key, with its name such as `signed_curve25519:AAAAAQ`.
+pub const OneTimeKey = struct { id: []const u8, json: []const u8 };
+
+/// A message for one device: the whole event, as JSON.
+pub const ToDevice = struct { pos: u64, user_id: []const u8, device_id: []const u8, json: []const u8 };
+
+pub const KeyChange = struct { pos: u64, user_id: []const u8 };
 
 pub const Event = struct {
     pos: u64,
@@ -111,6 +143,14 @@ pub fn deinit(world: *World) void {
     world.sessions.deinit(gpa);
     world.media.deinit(gpa);
     world.account_data.deinit(gpa);
+    for (world.devices.items) |d| {
+        d.one_time_keys.deinit(gpa);
+        gpa.destroy(d);
+    }
+    world.devices.deinit(gpa);
+    world.to_device.deinit(gpa);
+    world.key_changes.deinit(gpa);
+    world.to_device_transactions.deinit(gpa);
     world.arena.deinit();
     world.* = undefined;
 }
@@ -347,6 +387,177 @@ pub fn findTransaction(world: *const World, room: *const Room, token: []const u8
     return null;
 }
 
+// End-to-end encryption.
+
+pub fn findDevice(world: *const World, user_id: []const u8, device_id: []const u8) ?*Device {
+    for (world.devices.items) |d| {
+        if (std.mem.eql(u8, d.user_id, user_id) and std.mem.eql(u8, d.device_id, device_id)) return d;
+    }
+    return null;
+}
+
+/// The device `device_id` of `user_id`, added when it is new.
+pub fn getDevice(world: *World, user_id: []const u8, device_id: []const u8) Allocator.Error!*Device {
+    if (world.findDevice(user_id, device_id)) |d| return d;
+    const gpa = world.gpa;
+    try world.devices.ensureUnusedCapacity(gpa, 1);
+    const d = try gpa.create(Device);
+    d.* = .{ .user_id = try world.dupe(user_id), .device_id = try world.dupe(device_id) };
+    world.devices.appendAssumeCapacity(d);
+    return d;
+}
+
+/// Keeps the signed keys of `device`, and reports the change of its
+/// user's device list when they are new.
+pub fn setDeviceKeys(world: *World, device: *Device, keys: []const u8) Allocator.Error!void {
+    if (device.keys) |old| if (std.mem.eql(u8, old, keys)) return;
+    device.keys = try world.dupe(keys);
+    world.stream += 1;
+    try world.key_changes.append(world.gpa, .{ .pos = world.stream, .user_id = device.user_id });
+}
+
+pub fn addOneTimeKey(world: *World, device: *Device, id: []const u8, json: []const u8) Allocator.Error!void {
+    for (device.one_time_keys.items) |k| if (std.mem.eql(u8, k.id, id)) return;
+    try device.one_time_keys.append(world.gpa, .{ .id = try world.dupe(id), .json = try world.dupe(json) });
+}
+
+pub fn setFallbackKey(world: *World, device: *Device, id: []const u8, json: []const u8) Allocator.Error!void {
+    if (device.fallback_key) |old| if (std.mem.eql(u8, old.id, id)) return;
+    device.fallback_key = .{ .id = try world.dupe(id), .json = try world.dupe(json) };
+    device.is_fallback_used = false;
+}
+
+/// Hands out a one-time key of `device`, or its fallback key when it has
+/// none left, as `/keys/claim` does.
+pub fn claimKey(world: *World, device: *Device) ?OneTimeKey {
+    _ = world;
+    if (device.one_time_keys.pop()) |key| return key;
+    const fallback = device.fallback_key orelse return null;
+    device.is_fallback_used = true;
+    return fallback;
+}
+
+/// Queues an event of `event_type` from `sender` for `device_id` of
+/// `user_id`, or for every device of theirs when it is "*".
+pub fn sendToDevice(world: *World, sender: []const u8, event_type: []const u8, user_id: []const u8, device_id: []const u8, content: []const u8) Allocator.Error!void {
+    var w: Writer.Allocating = .init(world.arena.allocator());
+    w.writer.writeAll("{\"type\":") catch return error.OutOfMemory;
+    writeString(&w.writer, event_type) catch return error.OutOfMemory;
+    w.writer.writeAll(",\"sender\":") catch return error.OutOfMemory;
+    writeString(&w.writer, sender) catch return error.OutOfMemory;
+    w.writer.writeAll(",\"content\":") catch return error.OutOfMemory;
+    w.writer.writeAll(content) catch return error.OutOfMemory;
+    w.writer.writeByte('}') catch return error.OutOfMemory;
+    const json = w.written();
+    const user = try world.dupe(user_id);
+    if (!std.mem.eql(u8, device_id, "*")) {
+        world.stream += 1;
+        try world.to_device.append(world.gpa, .{ .pos = world.stream, .user_id = user, .device_id = try world.dupe(device_id), .json = json });
+        return;
+    }
+    for (world.devices.items) |d| {
+        if (!std.mem.eql(u8, d.user_id, user_id)) continue;
+        world.stream += 1;
+        try world.to_device.append(world.gpa, .{ .pos = world.stream, .user_id = user, .device_id = d.device_id, .json = json });
+    }
+}
+
+/// Records a `/sendToDevice` transaction, and returns whether it was done
+/// before.
+pub fn noteToDeviceTransaction(world: *World, token: []const u8, transaction_id: []const u8) Allocator.Error!bool {
+    for (world.to_device_transactions.items) |t| {
+        if (t.len == token.len + 1 + transaction_id.len and std.mem.startsWith(u8, t, token) and std.mem.endsWith(u8, t, transaction_id)) return true;
+    }
+    try world.to_device_transactions.append(world.gpa, try world.print("{s} {s}", .{ token, transaction_id }));
+    return false;
+}
+
+/// Whether `a` and `b` are both joined to some room.
+pub fn shareRoom(world: *const World, a: []const u8, b: []const u8) bool {
+    for (world.rooms.items) |room| {
+        const ma = room.membershipOf(a) orelse continue;
+        const mb = room.membershipOf(b) orelse continue;
+        if (std.mem.eql(u8, ma, "join") and std.mem.eql(u8, mb, "join")) return true;
+    }
+    return false;
+}
+
+fn hasDeviceNews(world: *const World, session: Session, since: u64) bool {
+    for (world.to_device.items) |m| {
+        if (m.pos > since and std.mem.eql(u8, m.user_id, session.user_id) and std.mem.eql(u8, m.device_id, session.device_id)) return true;
+    }
+    for (world.key_changes.items) |c| {
+        if (c.pos > since and world.shareRoom(c.user_id, session.user_id)) return true;
+    }
+    return false;
+}
+
+/// Writes the parts of a sync for end-to-end encryption: the to-device
+/// messages, the users whose devices changed or who no longer share a room,
+/// and how many keys the device has left on the server.
+fn writeDeviceParts(world: *const World, w: *Writer, request: SyncRequest, scratch: *std.ArrayList([]const u8)) !void {
+    const session = request.session;
+    const since = request.since orelse 0;
+    try w.writeAll("\"to_device\":{\"events\":[");
+    var first = true;
+    for (world.to_device.items) |m| {
+        if (m.pos <= since or !std.mem.eql(u8, m.user_id, session.user_id) or !std.mem.eql(u8, m.device_id, session.device_id)) continue;
+        if (!first) try w.writeByte(',');
+        first = false;
+        try w.writeAll(m.json);
+    }
+    try w.writeAll("]},\"device_lists\":{\"changed\":[");
+    scratch.clearRetainingCapacity();
+    if (request.since != null) {
+        for (world.key_changes.items) |c| {
+            if (c.pos <= since or !world.shareRoom(c.user_id, session.user_id)) continue;
+            try appendOnce(world.gpa, scratch, c.user_id);
+        }
+        // A user who joins a room shared with this one has devices that
+        // are new to it.
+        for (world.rooms.items) |room| {
+            const own = room.membershipOf(session.user_id) orelse continue;
+            if (!std.mem.eql(u8, own, "join")) continue;
+            for (room.state.items) |i| {
+                const e = &room.events.items[i];
+                if (e.pos <= since or !std.mem.eql(u8, e.type, "m.room.member")) continue;
+                if (std.mem.eql(u8, room.membershipOf(e.state_key.?).?, "join")) try appendOnce(world.gpa, scratch, e.state_key.?);
+            }
+        }
+    }
+    for (scratch.items, 0..) |user_id, i| {
+        if (i != 0) try w.writeByte(',');
+        try writeString(w, user_id);
+    }
+    try w.writeAll("],\"left\":[");
+    scratch.clearRetainingCapacity();
+    if (request.since != null) for (world.rooms.items) |room| {
+        const own = room.membershipOf(session.user_id) orelse continue;
+        if (!std.mem.eql(u8, own, "join")) continue;
+        for (room.state.items) |i| {
+            const e = &room.events.items[i];
+            if (e.pos <= since or !std.mem.eql(u8, e.type, "m.room.member")) continue;
+            const user_id = e.state_key.?;
+            if (std.mem.eql(u8, room.membershipOf(user_id).?, "join") or world.shareRoom(user_id, session.user_id)) continue;
+            try appendOnce(world.gpa, scratch, user_id);
+        }
+    };
+    for (scratch.items, 0..) |user_id, i| {
+        if (i != 0) try w.writeByte(',');
+        try writeString(w, user_id);
+    }
+    const device = world.findDevice(session.user_id, session.device_id);
+    const count = if (device) |d| d.one_time_keys.items.len else 0;
+    try w.print("]}},\"device_one_time_keys_count\":{{\"signed_curve25519\":{d}}},\"device_unused_fallback_key_types\":[", .{count});
+    if (device) |d| if (d.fallback_key != null and !d.is_fallback_used) try w.writeAll("\"signed_curve25519\"");
+    try w.writeAll("],");
+}
+
+fn appendOnce(gpa: Allocator, list: *std.ArrayList([]const u8), s: []const u8) Allocator.Error!void {
+    for (list.items) |item| if (std.mem.eql(u8, item, s)) return;
+    try list.append(gpa, s);
+}
+
 // Responses.
 
 /// Writes an event as a response carries it. `token` is the session asking,
@@ -383,9 +594,11 @@ pub const SyncRequest = struct {
     lazy_load_members: bool = false,
 };
 
-/// Whether a sync from `since` has anything to say to `user_id`.
-pub fn hasNews(world: *const World, user_id: []const u8, since: u64) bool {
+/// Whether a sync from `since` has anything to say to `session`.
+pub fn hasNews(world: *const World, session: Session, since: u64) bool {
     if (world.stream <= since) return false;
+    const user_id = session.user_id;
+    if (world.hasDeviceNews(session, since)) return true;
     for (world.account_data.items) |a| if (a.pos > since and std.mem.eql(u8, a.user_id, user_id)) return true;
     for (world.rooms.items) |room| {
         const membership = room.membershipOf(user_id) orelse continue;
@@ -408,7 +621,12 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
     const user_id = request.session.user_id;
     const since = request.since orelse 0;
     const is_initial = request.since == null;
-    try w.print("{{\"next_batch\":\"s{d}\",\"rooms\":{{\"join\":{{", .{world.stream});
+    // The to-device messages come before the rooms, as Synapse writes
+    // them, so that a room key reaches a client before the events it
+    // decrypts.
+    try w.print("{{\"next_batch\":\"s{d}\",", .{world.stream});
+    try world.writeDeviceParts(w, request, scratch);
+    try w.writeAll("\"rooms\":{\"join\":{");
     var first_room = true;
     for (world.rooms.items) |room| {
         const membership = room.membershipOf(user_id) orelse continue;
@@ -882,5 +1100,5 @@ test initBench {
     defer parsed.deinit();
     const before = world.stream;
     try world.inject(20, 10);
-    try std.testing.expect(world.hasNews(session.user_id, before));
+    try std.testing.expect(world.hasNews(session, before));
 }
