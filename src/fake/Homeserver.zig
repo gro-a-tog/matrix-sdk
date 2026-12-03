@@ -150,6 +150,10 @@ fn reapConnections(hs: *Homeserver) void {
 fn serveConnection(hs: *Homeserver, c: *Connection) void {
     defer c.is_done.store(true, .release);
     const io = hs.io;
+    // The peer sees the end of the stream as soon as the connection ends,
+    // as when the client asked to close it, not when the accept loop
+    // reaps it.
+    defer c.stream.shutdown(io, .both) catch {};
     var recv_buffer: [16 * 1024]u8 = undefined;
     var send_buffer: [64 * 1024]u8 = undefined;
     var reader = c.stream.reader(io, &recv_buffer);
@@ -161,16 +165,17 @@ fn serveConnection(hs: *Homeserver, c: *Connection) void {
     defer scratch.deinit(hs.gpa);
     while (server.reader.state == .ready) {
         var request = server.receiveHead() catch return;
+        // Read now: once the handler has read a body, std's reader is ready
+        // for the next request, even when this one asked to close.
+        const keep_alive = request.head.keep_alive;
         hs.handle(&request, &response, &scratch) catch |err| switch (err) {
-            // The peer sees the end of the stream at once, as when a server
-            // dies partway through a response, not when the accept loop
-            // reaps the connection.
-            error.ConnectionDropped => return c.stream.shutdown(io, .both) catch {},
+            error.ConnectionDropped => return,
             else => {
                 std.log.err("fake homeserver: {s} failed: {t}", .{ request.head.target, err });
                 return;
             },
         };
+        if (!keep_alive) return;
     }
 }
 
