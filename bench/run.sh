@@ -16,6 +16,10 @@
 # and round in front; `uptime` goes before and after the rounds, and the
 # rival's version beside them. bench/summarize.py prints the table.
 #
+# Both sides run with end-to-end encryption on: the rival is built with
+# matrix-sdk's e2e-encryption, and matrix-bench gives its client a pickle
+# key.
+#
 # Build with `-Dolm-src=DIR` by setting ZIG_BUILD_FLAGS, as when olm's
 # own checkout is in the middle of a change.
 set -eu
