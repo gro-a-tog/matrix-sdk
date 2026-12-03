@@ -65,9 +65,10 @@ server_one_time_keys: ?u32 = null,
 has_unused_fallback: ?bool = null,
 /// The Olm sessions, by the other device's identity key.
 olm_sessions: std.AutoHashMapUnmanaged([32]u8, OlmSessions) = .empty,
-/// The Megolm sessions that decrypt, by session id, and for an id the
-/// store does not have either, why the sender withheld it.
-group_sessions: std.AutoHashMapUnmanaged([32]u8, GroupEntry) = .empty,
+/// The Megolm sessions that decrypt, by session id in base64, as events
+/// and the store name them, so that finding one decodes nothing, and for
+/// an id the store does not have either, why the sender withheld it.
+group_sessions: std.AutoHashMapUnmanaged(EncodedKey, GroupEntry) = .empty,
 /// The Megolm sessions with fingerprints the store lacks.
 dirty: std.ArrayList(*GroupSession) = .empty,
 /// Grows whenever the devices the machine knows change, so that a
@@ -1021,8 +1022,8 @@ const GroupSessionInfo = struct {
 /// what the old one decrypted.
 fn addGroupSession(m: *Machine, store: *Store, session: olm.megolm.InboundSession, info: GroupSessionInfo) !?*GroupSession {
     const gpa = m.gpa;
-    const id = session.id();
-    const old = try m.getGroupSession(store, id);
+    const id = canonical_json.encodeKey(session.id());
+    const old = try m.getGroupSession(store, &id);
     if (old) |o| {
         // A session that decrypts from an earlier index, or a signed one
         // in place of a forwarded one, is better; any other is not.
@@ -1059,10 +1060,9 @@ fn addGroupSession(m: *Machine, store: *Store, session: olm.megolm.InboundSessio
     }
     try m.pickle_buffer.resize(gpa, olm.megolm.InboundSession.pickled_length);
     const pickled = try g.session.pickle(m.pickle_key, m.pickle_buffer.items);
-    const id_text = canonical_json.encodeKey(id);
     const sender_key_text = canonical_json.encodeKey(info.sender_key);
     const signing_key_text = canonical_json.encodeKey(info.signing_key);
-    try store.putInboundGroupSession(&id_text, .{
+    try store.putInboundGroupSession(&id, .{
         .room_id = info.room_id,
         .sender_user = info.sender_user,
         .sender_key = &sender_key_text,
@@ -1089,7 +1089,7 @@ fn addGroupSession(m: *Machine, store: *Store, session: olm.megolm.InboundSessio
 
 /// The Megolm session `id`, from memory or the store, or null when the
 /// device has none.
-fn getGroupSession(m: *Machine, store: *Store, id: [32]u8) !?*GroupSession {
+fn getGroupSession(m: *Machine, store: *Store, id: *const EncodedKey) !?*GroupSession {
     return switch (try m.findGroupSession(store, id, "")) {
         .session => |g| g,
         .missing => null,
@@ -1100,14 +1100,13 @@ fn getGroupSession(m: *Machine, store: *Store, id: [32]u8) !?*GroupSession {
 /// memory or the store, or why its sender withheld it. `claimed_key` is
 /// the identity key in base64 that an event names for its sender, which a
 /// notice for every session of a device matches, or "".
-fn findGroupSession(m: *Machine, store: *Store, id: [32]u8, claimed_key: []const u8) !GroupEntry {
+fn findGroupSession(m: *Machine, store: *Store, id: *const EncodedKey, claimed_key: []const u8) !GroupEntry {
     const gpa = m.gpa;
-    if (m.group_sessions.get(id)) |entry| return entry;
+    if (m.group_sessions.get(id.*)) |entry| return entry;
     try m.group_sessions.ensureUnusedCapacity(gpa, 1);
-    const id_text = canonical_json.encodeKey(id);
     var loaded: ?*GroupSession = null;
     errdefer if (loaded) |g| destroyGroupSession(gpa, g);
-    _ = try store.getInboundGroupSession(&id_text, struct {
+    _ = try store.getInboundGroupSession(id, struct {
         m: *Machine,
         out: *?*GroupSession,
         pub fn groupSession(v: @This(), row: Store.InboundGroupSessionRow) !void {
@@ -1134,9 +1133,9 @@ fn findGroupSession(m: *Machine, store: *Store, id: [32]u8, claimed_key: []const
         }
     }{ .m = m, .out = &loaded });
     const entry: GroupEntry = if (loaded) |g| .{ .session = g } else .{
-        .missing = if (try store.getWithheld(&id_text, claimed_key)) |code| Withheld.parse(code) else .none,
+        .missing = if (try store.getWithheld(id, claimed_key)) |code| Withheld.parse(code) else .none,
     };
-    m.group_sessions.putAssumeCapacity(id, entry);
+    m.group_sessions.putAssumeCapacity(id.*, entry);
     loaded = null;
     return entry;
 }
@@ -1291,18 +1290,31 @@ pub const Decryption = union(enum) {
     failed: Failure,
 };
 
+/// The id of the Megolm session that an event names in `text`, as
+/// `group_sessions` and the store key it: the text itself, which costs no
+/// decoding, or the canonical base64 when the event pads it. Null when it
+/// names no key.
+fn sessionKey(text: []const u8) ?EncodedKey {
+    if (text.len == @sizeOf(EncodedKey)) return text[0..@sizeOf(EncodedKey)].*;
+    const id = canonical_json.decodeKey(text) catch return null;
+    return canonical_json.encodeKey(id);
+}
+
 /// Decrypts `e`, an `m.room.encrypted` event of `room_id`, from what the
 /// reader noted of its content.
 pub fn decryptRoomEvent(m: *Machine, store: *Store, room_id: []const u8, e: Event) !Decryption {
-    defer _ = m.arena.reset(.retain_capacity);
-    const arena = m.arena.allocator();
     const c = e.encrypted;
     if (!c.is_megolm) return .{ .failed = .unsupported_algorithm };
-    if (c.session_id.len == 0 or c.ciphertext.len == 0) return .{ .failed = .bad_event };
-    const session_id = canonical_json.decodeKey(c.session_id) catch return .{ .failed = .bad_event };
-    const g = switch (try m.findGroupSession(store, session_id, c.sender_key)) {
+    if (c.ciphertext.len == 0) return .{ .failed = .bad_event };
+    const session_id = sessionKey(c.session_id) orelse return .{ .failed = .bad_event };
+    const entry = m.group_sessions.get(session_id) orelse entry: {
+        // An id new to the machine is checked once, before it is kept.
+        _ = canonical_json.decodeKey(&session_id) catch return .{ .failed = .bad_event };
+        break :entry try m.findGroupSession(store, &session_id, c.sender_key);
+    };
+    const g = switch (entry) {
         .session => |g| g,
-        .missing => |withheld| return .{ .missing_session = .{ .session_id = canonical_json.encodeKey(session_id), .withheld = withheld } },
+        .missing => |withheld| return .{ .missing_session = .{ .session_id = session_id, .withheld = withheld } },
     };
     if (!std.mem.eql(u8, g.room_id, room_id)) return .{ .failed = .mismatched };
     if (!g.is_imported and !std.mem.eql(u8, g.sender_user, e.sender)) return .{ .failed = .mismatched };
@@ -1313,14 +1325,16 @@ pub fn decryptRoomEvent(m: *Machine, store: *Store, room_id: []const u8, e: Even
     const max = olm.megolm.InboundSession.maxPlaintextLength(bytes) catch return .{ .failed = .bad_message };
     try m.plaintext.resize(m.gpa, max);
     const result = g.session.decrypt(bytes, m.plaintext.items) catch |err| switch (err) {
-        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = canonical_json.encodeKey(session_id) } },
+        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = session_id } },
         else => return .{ .failed = .bad_message },
     };
     var decrypted: Decrypted = .{ .plaintext = result.plaintext, .type = "", .content = "{}", .sender_device = null };
     var plain_room: ?[]const u8 = null;
     {
+        // What the arena held for the previous plaintext goes now.
+        _ = m.arena.reset(.retain_capacity);
         var nesting: json.Nesting = .{};
-        var r = nesting.reader(result.plaintext, arena);
+        var r = nesting.reader(result.plaintext, m.arena.allocator());
         readPlaintext(&r, &decrypted, &plain_room) catch return .{ .failed = .bad_message };
     }
     if (!std.mem.eql(u8, plain_room orelse "", room_id)) return .{ .failed = .mismatched };
@@ -1424,7 +1438,7 @@ pub fn receiveWithheld(m: *Machine, store: *Store, e: Event) !?WithheldNotice {
     const id_text: ?EncodedKey = if (session_id) |id| canonical_json.encodeKey(id) else null;
     try store.putWithheld(if (id_text) |*t| t else "", sender_key, c.room_id orelse "", e.sender, c.code.?);
     // What the machine noted of the sessions it names is out of date.
-    if (session_id) |id| {
+    if (id_text) |id| {
         if (m.group_sessions.getPtr(id)) |entry| if (entry.* == .missing) {
             entry.* = .{ .missing = code };
         };

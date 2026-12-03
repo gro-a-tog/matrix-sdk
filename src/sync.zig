@@ -357,8 +357,8 @@ pub const Parser = struct {
         _ = p;
         if (try r.peek() != .array_begin) return r.skip();
         try r.beginArray();
-        while (try r.hasNextItem()) {
-            if (try r.peek() != .object_begin) {
+        while (try r.nextItem()) |item| {
+            if (item != .object_begin) {
                 try r.skip();
                 continue;
             }

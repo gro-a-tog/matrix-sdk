@@ -5,8 +5,9 @@
 //! content, to store as they came.
 //!
 //! Modelled on how `std/json/static.zig` drives a `Scanner` in
-//! `innerParse`: it peeks at the next token's type, takes object keys with
-//! `.alloc_if_needed`, and skips what it does not know with `skipValue`.
+//! `innerParse`: it peeks at the next token's type where a value may be of
+//! several, takes object keys without a copy when they have no escapes,
+//! and skips what it does not know with `skipValue`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -82,16 +83,13 @@ pub const Reader = struct {
     }
 
     /// Returns the next key of the object being read, or null at its end.
-    /// A key with escapes is decoded into the arena.
+    /// A key with escapes is decoded into the arena. It takes the token
+    /// without a peek, since the scanner allows only a key or the end of
+    /// the object here.
     pub fn nextKey(r: *Reader) Error!?[]const u8 {
-        switch (try r.peek()) {
-            .object_end => {
-                _ = try r.next();
-                return null;
-            },
-            .string => return try r.string(),
-            else => return error.UnexpectedToken,
-        }
+        const token = try r.next();
+        if (token == .object_end) return null;
+        return try r.finishString(token);
     }
 
     /// Whether the array being read has another value. Reads the `]` when
@@ -104,13 +102,33 @@ pub const Reader = struct {
         return true;
     }
 
+    /// The type of the next value of the array being read, or null at its
+    /// end, whose `]` it reads. It peeks once, where `hasNextItem` and a
+    /// look at the value peek twice.
+    pub fn nextItem(r: *Reader) Error!?std.json.TokenType {
+        const next_type = try r.peek();
+        if (next_type == .array_end) {
+            _ = try r.next();
+            return null;
+        }
+        return next_type;
+    }
+
     /// Reads a string. One without escapes is a slice of the document, and
     /// one with escapes is decoded into the arena.
     pub fn string(r: *Reader) Error![]const u8 {
         if (try r.peek() != .string) return error.UnexpectedToken;
+        return r.finishString(try r.next());
+    }
+
+    /// Reads the string that starts with `first`, the token the reader
+    /// took, without peeking again, as `Scanner.nextAllocMax` takes the
+    /// value it peeked at.
+    fn finishString(r: *Reader, first: std.json.Token) Error![]const u8 {
         var decoded: std.ArrayList(u8) = .empty;
-        while (true) {
-            switch (try r.next()) {
+        var token = first;
+        while (true) : (token = try r.next()) {
+            switch (token) {
                 .string => |s| {
                     if (decoded.items.len == 0) return s;
                     try decoded.appendSlice(r.arena, s);
@@ -129,7 +147,7 @@ pub const Reader = struct {
     /// Reads a string, or null for `null` and for a value of another type,
     /// which it skips.
     pub fn optionalString(r: *Reader) Error!?[]const u8 {
-        if (try r.peek() == .string) return try r.string();
+        if (try r.peek() == .string) return try r.finishString(try r.next());
         try r.skip();
         return null;
     }

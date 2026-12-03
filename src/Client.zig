@@ -882,13 +882,31 @@ fn markWithheld(client: *Client, r: *Room, session_id: []const u8, code: Machine
     if (count != 0) try client.noteChange(r, .{ .withheld = true }, 0);
 }
 
-/// Records in the store that events of `r` wait for the session
-/// `session_id`, once for each session.
-fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey) !void {
-    for (r.waiting_sessions.items) |*id| if (std.mem.eql(u8, id, session_id)) return;
-    try r.waiting_sessions.ensureUnusedCapacity(client.gpa, 1);
-    try client.store.putWaiting(r.store_id, session_id);
-    r.waiting_sessions.appendAssumeCapacity(session_id.*);
+/// Notes that the event in the store's row `row` of `r` waits for the
+/// session `session_id`, for `saveWaiting` to record.
+fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey, row: i64) !void {
+    for (r.waiting_sessions.items) |*w| if (std.mem.eql(u8, &w.session_id, session_id)) {
+        if (row < w.first_event) {
+            w.first_event = row;
+            w.is_saved = false;
+        }
+        if (row > w.last_event) {
+            w.last_event = row;
+            w.is_saved = false;
+        }
+        return;
+    };
+    try r.waiting_sessions.append(client.gpa, .{ .session_id = session_id.*, .first_event = row, .last_event = row, .is_saved = false });
+}
+
+/// Records in the store, with one row for each session, what `noteWaiting`
+/// noted of `r` since the last time.
+fn saveWaiting(client: *Client, r: *Room) !void {
+    for (r.waiting_sessions.items) |*w| {
+        if (w.is_saved) continue;
+        try client.store.putWaiting(r.store_id, &w.session_id, .{ .first_event = w.first_event, .last_event = w.last_event });
+        w.is_saved = true;
+    }
 }
 
 /// An event that waited for a room key, as a range of `stored_json` that
@@ -902,12 +920,12 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     const gpa = client.gpa;
     const m = &client.crypto.?;
     // Most room keys come before any event waits for them.
-    if (!try client.store.hasWaiting(r.store_id, session_id)) return;
+    const waiting = (try client.store.getWaiting(r.store_id, session_id)) orelse return;
     // The rows are read before any changes, since a statement that steps
     // over rows may skip one that changes under it.
     client.stored_json.clearRetainingCapacity();
     client.waiting.clearRetainingCapacity();
-    try client.store.loadMissing(r.store_id, session_id, struct {
+    try client.store.loadMissing(r.store_id, waiting, struct {
         client: *Client,
         pub fn event(v: @This(), event_id: []const u8, raw: []const u8) !void {
             const c = v.client;
@@ -927,6 +945,8 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
         var nesting: json.Nesting = .{};
         var reader = nesting.reader(raw, arena);
         const e = Event.read(&reader) catch continue;
+        // Between the rows wait the events of other sessions too.
+        if (!e.isEncrypted() or !std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
         const d = switch (try m.decryptRoomEvent(&client.store, r.id, e)) {
             .decrypted => |d| d,
             .missing_session => {
@@ -954,7 +974,7 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     }
     if (!still_waiting) {
         try client.store.deleteWaiting(r.store_id, session_id);
-        for (r.waiting_sessions.items, 0..) |*id, i| if (std.mem.eql(u8, id, session_id)) {
+        for (r.waiting_sessions.items, 0..) |*w, i| if (std.mem.eql(u8, &w.session_id, session_id)) {
             _ = r.waiting_sessions.swapRemove(i);
             break;
         };
@@ -1163,8 +1183,8 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         if (may_repeat and r.timeline.find(e.id, 2 * update.timeline.len) != null) continue;
         const position: Timeline.Position = .{ .chunk = r.chunk, .index = r.next_index };
         const d = try client.decryptEvent(r, e);
-        if (!try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) continue;
-        if (d.missing_session) |*id| try client.noteWaiting(r, id);
+        const row = (try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) orelse continue;
+        if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         r.next_index += 1;
         try r.timeline.append(gpa, e, try client.relationOf(e, d.clear), position, d.clear);
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
@@ -1172,6 +1192,7 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         if (e.state_key != null) try client.applyState(r, e, what);
         if (std.mem.eql(u8, e.type, "m.room.redaction")) try client.applyRedaction(r, e);
     }
+    try client.saveWaiting(r);
     if (added != 0) what.timeline = true;
     return added;
 }
@@ -1196,15 +1217,11 @@ const Decrypting = struct {
     /// The Megolm session an encrypted event waits for.
     missing_session: ?EncodedKey = null,
 
-    /// What the store keeps of it, valid while `d` and the decrypted
-    /// plaintext are.
+    /// What the store keeps of it, valid while the decrypted plaintext
+    /// is.
     fn forStore(d: *const Decrypting) Store.Decryption {
-        const is_decrypted = d.clear.encryption == .decrypted;
-        return .{
-            .decrypted = if (is_decrypted) d.clear.plaintext else null,
-            .sender_device = if (is_decrypted) d.clear.sender_device else null,
-            .missing_session = if (d.missing_session) |*id| id else null,
-        };
+        if (d.clear.encryption != .decrypted) return .{};
+        return .{ .decrypted = d.clear.plaintext, .sender_device = d.clear.sender_device };
     }
 };
 
@@ -1338,11 +1355,34 @@ fn readClear(r: *json.Reader, clear: *Timeline.Clear) json.Error!void {
 fn readRelation(client: *Client, content: []const u8) !Relation {
     // Most events relate to nothing, and a search for the key costs less
     // than a parse.
-    if (std.mem.find(u8, content, "m.relates_to") == null) return .{};
+    if (!mayRelate(content)) return .{};
     var nesting: json.Nesting = .{};
     var r = nesting.reader(content, client.arena.allocator());
     // Content that cannot be read relates to nothing.
     return Relation.read(&r) catch .{};
+}
+
+/// Whether `content` has the bytes `m.relates_to`. It looks for the key's
+/// `_`, which content seldom has, with `std.mem.findScalarPos`, which
+/// compares many bytes at once. `std.mem.find` would fill a table of 256
+/// entries for each event before it searched.
+fn mayRelate(content: []const u8) bool {
+    const key = "m.relates_to";
+    const underscore = comptime std.mem.findScalar(u8, key, '_').?;
+    var from: usize = underscore;
+    while (std.mem.findScalarPos(u8, content, from, '_')) |at| : (from = at + 1) {
+        const start = at - underscore;
+        if (start + key.len <= content.len and std.mem.eql(u8, content[start..][0..key.len], key)) return true;
+    }
+    return false;
+}
+
+test mayRelate {
+    try std.testing.expect(mayRelate("{\"m.relates_to\":{}}"));
+    try std.testing.expect(mayRelate("m.relates_to"));
+    try std.testing.expect(!mayRelate("{\"body\":\"a_b\",\"m.relates_t\":1}"));
+    try std.testing.expect(!mayRelate("_to"));
+    try std.testing.expect(!mayRelate(""));
 }
 
 /// Removes the content of the event that `redaction` redacts, in memory
@@ -1966,7 +2006,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         if (e.id.len == 0) continue;
         const index = oldest.index - 1 - @as(i64, @intCast(kept));
         const d = try client.decryptEvent(r, e);
-        if (!try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) {
+        const row = (try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) orelse {
             // The store has this event: the gap is closed. An older chunk
             // that holds it joins this one.
             const found = (try client.store.findEvent(r.store_id, e.id, gpa, null)).?;
@@ -1975,13 +2015,14 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
                 merged = true;
             }
             break;
-        }
-        if (d.missing_session) |*id| try client.noteWaiting(r, id);
+        };
+        if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         client.events.items[kept] = e;
         try client.addPending(d.clear);
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = index });
         kept += 1;
     }
+    try client.saveWaiting(r);
     const is_start = !merged and end == null;
     if (!merged) try client.store.setChunkToken(oldest.chunk, end);
     for (client.parser.state.items) |e| {
@@ -2000,8 +2041,8 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
 fn readEvents(gpa: Allocator, reader: *json.Reader, list: *std.ArrayList(Event)) !void {
     if (try reader.peek() != .array_begin) return reader.skip();
     try reader.beginArray();
-    while (try reader.hasNextItem()) {
-        if (try reader.peek() != .object_begin) {
+    while (try reader.nextItem()) |item| {
+        if (item != .object_begin) {
             try reader.skip();
             continue;
         }

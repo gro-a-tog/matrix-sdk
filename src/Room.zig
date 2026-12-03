@@ -64,10 +64,23 @@ is_loaded: bool = false,
 has_all_members: bool = false,
 /// Where the room's entry is in the changes of the sync being processed.
 change_index: ?u32 = null,
-/// The Megolm sessions, in base64, that the store records events of the
-/// room as waiting for, as far as this client wrote or found them, so
-/// that a sync of many waiting events writes one row for each session.
-waiting_sessions: std.ArrayList([43]u8) = .empty,
+/// The Megolm sessions that events of the room wait for, as far as this
+/// client noted them, with the store's rows of the first and the last of
+/// those events, so that a sync of many waiting events writes one row for
+/// each session.
+waiting_sessions: std.ArrayList(WaitingSession) = .empty,
+
+/// A Megolm session that events of a room wait for.
+pub const WaitingSession = struct {
+    /// The session's id in base64.
+    session_id: [43]u8,
+    /// The store's row of the first event that waits.
+    first_event: i64,
+    /// The store's row of the last event that waits.
+    last_event: i64,
+    /// Whether the store has these rows.
+    is_saved: bool,
+};
 
 pub const Membership = enum(u8) {
     join,
