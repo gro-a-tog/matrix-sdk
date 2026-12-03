@@ -3,7 +3,10 @@
 //! The parser hands each room to a sink as soon as the room's object ends,
 //! with its sections in the order they must be applied: the summary, the
 //! state before the timeline, the timeline, then receipts, typing, account
-//! data and unread counts. The server may send a room's keys in any order,
+//! data and unread counts. It hands the to-device events and the changed
+//! device lists to the sink as it reads them; a server that sends them
+//! before the rooms, as Synapse does, lets a room key decrypt the events
+//! of the same sync as they are filed. The server may send a room's keys in any order,
 //! so the parser gathers a room's events in lists it keeps between syncs,
 //! and a steady sync allocates nothing.
 
@@ -27,6 +30,9 @@ pub const Changes = struct {
         what: What,
         /// How many events the timeline gained.
         new_events: u32 = 0,
+        /// How many events already in the timeline decrypted, as their
+        /// room key came.
+        decrypted_events: u32 = 0,
     };
 
     /// What changed in a room.
@@ -51,7 +57,9 @@ pub const Changes = struct {
         /// The unread notification or highlight count.
         unread: bool = false,
         account_data: bool = false,
-        _: u5 = 0,
+        /// Events that waited for their room key decrypted.
+        decrypted: bool = false,
+        _: u4 = 0,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;
@@ -110,6 +118,17 @@ pub const RoomUpdate = struct {
     highlight_count: ?u32 = null,
 };
 
+/// What a parse returns beside what it hands the sink.
+pub const Result = struct {
+    /// The token the next sync starts from, a slice of the response.
+    next_batch: ?[]const u8 = null,
+    /// `device_one_time_keys_count.signed_curve25519`.
+    one_time_keys: ?u32 = null,
+    /// Whether `device_unused_fallback_key_types` names
+    /// `signed_curve25519`, or null when the response lacks it.
+    has_unused_fallback: ?bool = null,
+};
+
 /// The lists a parse fills, kept between syncs.
 pub const Parser = struct {
     state: std.ArrayList(Event) = .empty,
@@ -117,6 +136,9 @@ pub const Parser = struct {
     ephemeral: std.ArrayList(Event) = .empty,
     account_data: std.ArrayList(Event) = .empty,
     heroes: std.ArrayList([]const u8) = .empty,
+    to_device: std.ArrayList(Event) = .empty,
+    changed: std.ArrayList([]const u8) = .empty,
+    left: std.ArrayList([]const u8) = .empty,
 
     pub fn deinit(p: *Parser, gpa: Allocator) void {
         p.state.deinit(gpa);
@@ -124,30 +146,86 @@ pub const Parser = struct {
         p.ephemeral.deinit(gpa);
         p.account_data.deinit(gpa);
         p.heroes.deinit(gpa);
+        p.to_device.deinit(gpa);
+        p.changed.deinit(gpa);
+        p.left.deinit(gpa);
         p.* = undefined;
     }
 
     /// Reads a sync response and calls the sink for each room, as
-    /// `sink.room(*const RoomUpdate)`, and for the global account data, as
-    /// `sink.accountData([]const Event)`. Returns `next_batch`, a slice of
-    /// the response.
-    pub fn parse(p: *Parser, gpa: Allocator, r: *json.Reader, sink: anytype) !?[]const u8 {
-        var next_batch: ?[]const u8 = null;
+    /// `sink.room(*const RoomUpdate)`, for the global account data, as
+    /// `sink.accountData([]const Event)`, for the to-device events, as
+    /// `sink.toDevice([]const Event)`, and for the users whose devices
+    /// changed or who no longer share an encrypted room, as
+    /// `sink.deviceLists(changed, left)`.
+    pub fn parse(p: *Parser, gpa: Allocator, r: *json.Reader, sink: anytype) !Result {
+        var result: Result = .{};
         try r.beginObject();
         while (try r.nextKey()) |key| {
             if (std.mem.eql(u8, key, "next_batch")) {
-                next_batch = try r.optionalString();
+                result.next_batch = try r.optionalString();
             } else if (std.mem.eql(u8, key, "rooms")) {
                 try p.parseRooms(gpa, r, sink);
             } else if (std.mem.eql(u8, key, "account_data")) {
                 p.account_data.clearRetainingCapacity();
                 try p.parseEventList(gpa, r, &p.account_data);
                 if (p.account_data.items.len != 0) try sink.accountData(p.account_data.items);
+            } else if (std.mem.eql(u8, key, "to_device")) {
+                p.to_device.clearRetainingCapacity();
+                try p.parseEventList(gpa, r, &p.to_device);
+                if (p.to_device.items.len != 0) try sink.toDevice(p.to_device.items);
+            } else if (std.mem.eql(u8, key, "device_lists")) {
+                try p.parseDeviceLists(gpa, r);
+                if (p.changed.items.len != 0 or p.left.items.len != 0) try sink.deviceLists(p.changed.items, p.left.items);
+            } else if (std.mem.eql(u8, key, "device_one_time_keys_count")) {
+                if (try r.peek() != .object_begin) {
+                    try r.skip();
+                    continue;
+                }
+                try r.beginObject();
+                while (try r.nextKey()) |algorithm| {
+                    if (std.mem.eql(u8, algorithm, "signed_curve25519")) {
+                        result.one_time_keys = try r.optionalInt(u32);
+                    } else try r.skip();
+                }
+                if (result.one_time_keys == null) result.one_time_keys = 0;
+            } else if (std.mem.eql(u8, key, "device_unused_fallback_key_types")) {
+                if (try r.peek() != .array_begin) {
+                    try r.skip();
+                    continue;
+                }
+                result.has_unused_fallback = false;
+                try r.beginArray();
+                while (try r.hasNextItem()) {
+                    const algorithm = (try r.optionalString()) orelse continue;
+                    if (std.mem.eql(u8, algorithm, "signed_curve25519")) result.has_unused_fallback = true;
+                }
             } else {
                 try r.skip();
             }
         }
-        return next_batch;
+        return result;
+    }
+
+    fn parseDeviceLists(p: *Parser, gpa: Allocator, r: *json.Reader) !void {
+        p.changed.clearRetainingCapacity();
+        p.left.clearRetainingCapacity();
+        if (try r.peek() != .object_begin) return r.skip();
+        try r.beginObject();
+        while (try r.nextKey()) |key| {
+            const list = if (std.mem.eql(u8, key, "changed")) &p.changed else if (std.mem.eql(u8, key, "left")) &p.left else {
+                try r.skip();
+                continue;
+            };
+            if (try r.peek() != .array_begin) {
+                try r.skip();
+                continue;
+            }
+            try r.beginArray();
+            while (try r.hasNextItem()) {
+                if (try r.optionalString()) |user_id| try list.append(gpa, user_id);
+            }
+        }
     }
 
     fn parseRooms(p: *Parser, gpa: Allocator, r: *json.Reader, sink: anytype) !void {
@@ -303,11 +381,17 @@ test Parser {
         \\  "unread_notifications":{"notification_count":3,"highlight_count":1}}},
         \\  "invite":{"!b:x":{"invite_state":{"events":[{"type":"m.room.name","state_key":"","sender":"@c:x","content":{"name":"B"}}]}}}},
         \\ "account_data":{"events":[{"type":"m.direct","content":{}}]},
+        \\ "to_device":{"events":[{"type":"m.room.encrypted","sender":"@b:x","content":{}}]},
+        \\ "device_lists":{"changed":["@b:x"],"left":[]},
+        \\ "device_one_time_keys_count":{"signed_curve25519":12},
+        \\ "device_unused_fallback_key_types":["signed_curve25519"],
         \\ "next_batch":"s2"}
     ;
     const Sink = struct {
         rooms: usize = 0,
         account_data: usize = 0,
+        to_device: usize = 0,
+        changed: usize = 0,
         fn room(s: *@This(), update: *const RoomUpdate) !void {
             s.rooms += 1;
             if (update.membership == .join) {
@@ -327,15 +411,25 @@ test Parser {
         fn accountData(s: *@This(), events: []const Event) !void {
             s.account_data += events.len;
         }
+        fn toDevice(s: *@This(), events: []const Event) !void {
+            s.to_device += events.len;
+        }
+        fn deviceLists(s: *@This(), changed: []const []const u8, left: []const []const u8) !void {
+            s.changed += changed.len + left.len;
+        }
     };
     var sink: Sink = .{};
     var r: json.Reader = .init(gpa, body, .empty, arena.allocator());
-    const next_batch = try parser.parse(gpa, &r, &sink);
+    const result = try parser.parse(gpa, &r, &sink);
     var stack = r.finish();
     stack.deinit(gpa);
-    try std.testing.expectEqualStrings("s2", next_batch.?);
+    try std.testing.expectEqualStrings("s2", result.next_batch.?);
     try std.testing.expectEqual(@as(usize, 2), sink.rooms);
     try std.testing.expectEqual(@as(usize, 1), sink.account_data);
+    try std.testing.expectEqual(@as(usize, 1), sink.to_device);
+    try std.testing.expectEqual(@as(usize, 1), sink.changed);
+    try std.testing.expectEqual(@as(?u32, 12), result.one_time_keys);
+    try std.testing.expectEqual(@as(?bool, true), result.has_unused_fallback);
 }
 
 test "What.format" {

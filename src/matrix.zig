@@ -8,6 +8,9 @@
 //!     const changes = try client.sync(.{});
 //!     for (changes.rooms.items) |change| std.log.info("{f} changed", .{change.room});
 //!
+//! With a `pickle_key` in its options, the client encrypts and decrypts
+//! the events of encrypted rooms, as `crypto` describes.
+//!
 //! `include/matrix-sdk.h` offers the same calls to C.
 
 pub const json = @import("json.zig");
@@ -21,6 +24,7 @@ pub const Store = @import("Store.zig");
 pub const sync = @import("sync.zig");
 pub const Changes = sync.Changes;
 pub const Client = @import("Client.zig");
+pub const crypto = @import("crypto.zig");
 
 test {
     _ = json;
@@ -30,4 +34,5 @@ test {
     _ = Store;
     _ = sync;
     _ = Client;
+    _ = crypto;
 }

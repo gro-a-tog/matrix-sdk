@@ -219,17 +219,38 @@ pub fn findString(document: []const u8, path: []const []const u8, arena: Allocat
 }
 
 fn findIn(r: *Reader, path: []const []const u8) Error!?[]const u8 {
-    if (try r.peek() != .object_begin) return null;
-    try r.beginObject();
-    while (try r.nextKey()) |key| {
-        if (!std.mem.eql(u8, key, path[0])) {
-            try r.skip();
-            continue;
-        }
-        if (path.len == 1) return try r.optionalString();
-        return findIn(r, path[1..]);
+    if (!try seek(r, path[0 .. path.len - 1])) return null;
+    return if (try findKey(r, path[path.len - 1])) try r.optionalString() else null;
+}
+
+/// Reads the integer at `path` in the object `document`, or null when the
+/// path leads to no integer that fits `T`.
+pub fn findInt(comptime T: type, document: []const u8, path: []const []const u8, arena: Allocator) Error!?T {
+    var nesting: Nesting = .{};
+    var r = nesting.reader(document, arena);
+    if (!try seek(&r, path[0 .. path.len - 1])) return null;
+    return if (try findKey(&r, path[path.len - 1])) try r.optionalInt(T) else null;
+}
+
+/// Moves the reader into the object at `path`, and returns whether there
+/// is one.
+fn seek(r: *Reader, path: []const []const u8) Error!bool {
+    for (path) |key| {
+        if (!try findKey(r, key)) return false;
     }
-    return null;
+    return true;
+}
+
+/// Moves the reader to the value of `key` in the object that starts at its
+/// position, and returns whether the object has the key.
+fn findKey(r: *Reader, key: []const u8) Error!bool {
+    if (try r.peek() != .object_begin) return false;
+    try r.beginObject();
+    while (try r.nextKey()) |k| {
+        if (std.mem.eql(u8, k, key)) return true;
+        try r.skip();
+    }
+    return false;
 }
 
 /// Writes `s` as a JSON string, with its quotes. Wraps
@@ -281,4 +302,6 @@ test findString {
     try std.testing.expectEqualStrings("hi", (try findString(content, &.{"body"}, scratch)).?);
     try std.testing.expectEqual(null, try findString(content, &.{"missing"}, scratch));
     try std.testing.expectEqual(null, try findString("[1]", &.{"body"}, scratch));
+    try std.testing.expectEqual(@as(?u32, 7), try findInt(u32, "{\"a\":{\"b\":7}}", &.{ "a", "b" }, scratch));
+    try std.testing.expectEqual(@as(?u32, null), try findInt(u32, "{\"a\":{\"c\":7}}", &.{ "a", "b" }, scratch));
 }
