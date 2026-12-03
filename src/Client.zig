@@ -1559,7 +1559,9 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
     for (r.members.keys(), r.members.values()) |user_id, member| {
         if (member.membership == .join) try client.user_ids.append(gpa, user_id);
     }
-    {
+    // A message after the first in a room finds every member followed and
+    // the session current, and opens no transaction for either.
+    if (!m.isTracking(client.user_ids.items)) {
         try client.begin();
         errdefer client.rollback();
         try m.trackUsers(store, client.user_ids.items);
@@ -1580,7 +1582,7 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
         const user = try m.getUser(store, user_id);
         for (user.devices.items) |*device| try client.recipients.append(gpa, .{ .user_id = user_id, .device = device });
     }
-    const out = out: {
+    const out = m.currentOutbound(r.id, settings, client.recipients.items) orelse out: {
         try client.begin();
         errdefer client.rollback();
         const out = try m.outboundSession(store, r.id, settings, client.recipients.items);

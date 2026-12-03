@@ -1490,6 +1490,16 @@ pub fn getUser(m: *Machine, store: *Store, user_id: []const u8) !*User {
 
 /// Follows the devices of each of `user_ids`, as members of an encrypted
 /// room. A user new to the device has an out-of-date list.
+/// Whether memory tells that the client follows the device list of every
+/// user of `user_ids`, so that `trackUsers` would write nothing.
+pub fn isTracking(m: *const Machine, user_ids: []const []const u8) bool {
+    for (user_ids) |user_id| {
+        const user = m.users.get(user_id) orelse return false;
+        if (!user.is_tracked) return false;
+    }
+    return true;
+}
+
 pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
         const user = try m.getUser(store, user_id);
@@ -1656,6 +1666,14 @@ fn readDeviceKeys(object: []const u8, device_id: []const u8, arena: Allocator) j
 /// when there is none, when the old one has sent `rotation_period_msgs`
 /// messages or lived `rotation_period_ms`, or when a device it went to is
 /// no longer among `recipients`, as when its user left.
+/// The outbound Megolm session of `room_id` in memory when it encrypts for
+/// `recipients` without a rotation, so that `outboundSession` would write
+/// nothing, or null.
+pub fn currentOutbound(m: *Machine, room_id: []const u8, settings: RoomSettings, recipients: []const Recipient) ?*Outbound {
+    const out = m.outbound.get(room_id) orelse return null;
+    return if (m.mustRotate(out, settings, recipients)) null else out;
+}
+
 pub fn outboundSession(m: *Machine, store: *Store, room_id: []const u8, settings: RoomSettings, recipients: []const Recipient) !*Outbound {
     const gpa = m.gpa;
     const current = m.outbound.get(room_id) orelse try m.loadOutbound(store, room_id);
