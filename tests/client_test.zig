@@ -1202,12 +1202,12 @@ test "a room key from a device not known yet names the device once its keys come
     // The device's keys reach the server, and its list's change the sync.
     try showKeys(s, bob);
     const changes = try a.sync(.{});
+    for (vault.timeline.len() - 3..vault.timeline.len()) |i| {
+        try expectEqualStrings("BOBBOT", vault.timeline.get(i).sender_device orelse "");
+    }
     const change = changes.get(vault).?;
     try expect(change.what.checked and !change.what.timeline);
     try expectEqual(@as(u32, 3), change.checked_events);
-    for (vault.timeline.len() - 3..vault.timeline.len()) |i| {
-        try expectEqualStrings("BOBBOT", vault.timeline.get(i).sender_device.?);
-    }
 
     // The store has the device too.
     a.deinit();
