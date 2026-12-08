@@ -519,12 +519,14 @@ fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Au
 /// Lets go of the response body's buffer once a large response grew it,
 /// as `std.ArrayList.clearAndFree` lets go of a list's, so that memory
 /// after a first sync or a long page keeps no megabytes for the small
-/// responses that follow. A steady sync keeps its buffer and allocates
-/// nothing.
+/// responses that follow. The buffer that takes its place has room for
+/// them from the start, and holds no memory until a response is written
+/// into it, so that the next sync grows nothing. A steady sync keeps its
+/// buffer and allocates nothing.
 fn releaseBody(client: *Client) void {
     if (client.body.writer.buffer.len <= max_kept_body) return;
     client.body.deinit();
-    client.body = .init(client.gpa);
+    client.body = Io.Writer.Allocating.initCapacity(client.gpa, max_kept_body) catch .init(client.gpa);
 }
 
 /// The largest buffer `releaseBody` keeps: room for an incremental sync of
@@ -989,6 +991,7 @@ fn noteUnchecked(client: *Client, e: Event, row: i64) !void {
 /// Records in the store, with one row for each room key, what
 /// `noteUnchecked` noted of `r`.
 fn saveUnchecked(client: *Client, r: *const Room) !void {
+    if (client.unchecked.items.len == 0) return;
     defer {
         client.unchecked.clearRetainingCapacity();
         client.unchecked_senders.clearRetainingCapacity();
@@ -1367,7 +1370,7 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         }
         if (may_repeat and r.timeline.find(e.id, 2 * update.timeline.len) != null) continue;
         const position: Timeline.Position = .{ .chunk = r.chunk, .index = r.next_index };
-        const d = try client.decryptAt(r, e, i);
+        const d: Decrypting = if (e.isEncrypted()) try client.decryptAt(r, e, i) else .{};
         const row = (try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) orelse continue;
         if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         if (d.is_unchecked) try client.noteUnchecked(e, row);
@@ -1428,11 +1431,12 @@ fn beginBatch(client: *Client, r: *const Room, events: []const Event) void {
     if (client.crypto) |*m| m.beginBatch(r.id, events);
 }
 
-/// Decrypts `e`, the event at `index` of the batch `beginBatch` started,
-/// when it came encrypted. What it decrypted to stays valid until the
-/// batch reads its next events.
+/// Decrypts `e`, the encrypted event at `index` of the batch `beginBatch`
+/// started. What it decrypted to stays valid until the batch reads its
+/// next events. A caller files an event that came in the clear, as most
+/// do, without this call, which copies the event.
 fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decrypting {
-    if (!e.isEncrypted()) return .{};
+    std.debug.assert(e.isEncrypted());
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
         var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };
@@ -2219,7 +2223,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
     for (client.events.items, 0..) |e, i| {
         if (e.id.len == 0) continue;
         const index = oldest.index - 1 - @as(i64, @intCast(kept));
-        const d = try client.decryptAt(r, e, i);
+        const d: Decrypting = if (e.isEncrypted()) try client.decryptAt(r, e, i) else .{};
         const row = (try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) orelse {
             // The store has this event: the gap is closed. An older chunk
             // that holds it joins this one.

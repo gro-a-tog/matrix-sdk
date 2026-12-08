@@ -23,7 +23,9 @@
 //! when that session comes. A room key from a device the client did not
 //! know yet is kept the same way, with the first and the last row of the
 //! events it decrypted, until the keys of its sender's devices come and
-//! name the device or refuse the key.
+//! name the device or refuse the key. It is a row of `value`, keyed by its
+//! sender and session, and not a table of its own, since SQLite reads the
+//! schema of every table at each open, and few keys wait so.
 //!
 //! Each statement is prepared the first time it runs and kept until the
 //! store closes, so that opening costs only the statements that run, and
@@ -122,11 +124,6 @@ const schema =
     \\  first_event INTEGER NOT NULL, last_event INTEGER NOT NULL,
     \\  PRIMARY KEY (room, session_id)
     \\) WITHOUT ROWID;
-    \\CREATE TABLE IF NOT EXISTS unchecked_session (
-    \\  sender_user TEXT NOT NULL, session_id TEXT NOT NULL, room INTEGER NOT NULL,
-    \\  first_event INTEGER NOT NULL, last_event INTEGER NOT NULL,
-    \\  PRIMARY KEY (sender_user, session_id)
-    \\) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS megolm_seen (
     \\  session_id TEXT NOT NULL, batch INTEGER NOT NULL, entries BLOB NOT NULL,
     \\  PRIMARY KEY (session_id, batch)
@@ -144,7 +141,7 @@ const schema =
 /// that has an event table was written before encryption; a new one gets
 /// every table from `schema` and needs no step. The steps run after
 /// `schema`, so the tables it adds are there for them.
-const schema_version = 3;
+const schema_version = 2;
 const migrations = [schema_version][:0]const u8{
     // 0 to 1: what an encrypted event decrypted to, or the session it
     // waits for.
@@ -163,9 +160,6 @@ const migrations = [schema_version][:0]const u8{
     \\ALTER TABLE event DROP COLUMN decrypted;
     \\ALTER TABLE event DROP COLUMN missing_session;
     ,
-    // 2 to 3: the room keys from devices not known yet, whose table
-    // `schema` adds.
-    "-- unchecked_session",
 };
 
 /// The statements the store runs, by name.
@@ -309,21 +303,34 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     ,
     .get_waiting = "SELECT first_event, last_event FROM waiting_session WHERE room = ?1 AND session_id = ?2",
     .delete_waiting = "DELETE FROM waiting_session WHERE room = ?1 AND session_id = ?2",
+    // A room key from a device not known yet is the row of `value` whose
+    // key is "unchecked:", its sender, a unit separator and its session,
+    // and whose value is the room and the first and the last row of its
+    // events as a JSON array. The keys of one sender lie between its
+    // prefix ending in the separator and the same ending in a space, which
+    // SQLite searches by the table's key; one whose session holds a
+    // separator is another sender's whose id holds one.
     .put_unchecked =
-    \\INSERT INTO unchecked_session (sender_user, session_id, room, first_event, last_event) VALUES (?1, ?2, ?3, ?4, ?5)
-    \\ON CONFLICT (sender_user, session_id) DO UPDATE SET first_event = min(first_event, excluded.first_event),
-    \\  last_event = max(last_event, excluded.last_event)
+    \\INSERT INTO value (key, value) VALUES ('unchecked:' || ?1 || char(31) || ?2, json_array(?3, ?4, ?5))
+    \\ON CONFLICT (key) DO UPDATE SET value = json_array(?3, min(value ->> '$[1]', ?4), max(value ->> '$[2]', ?5))
     ,
-    .load_unchecked = "SELECT session_id, room, first_event, last_event FROM unchecked_session WHERE sender_user = ?1",
-    .delete_unchecked = "DELETE FROM unchecked_session WHERE sender_user = ?1 AND session_id = ?2",
-    .has_unchecked = "SELECT 1 FROM unchecked_session WHERE sender_user = ?1 LIMIT 1",
+    .load_unchecked =
+    \\SELECT substr(key, length(?1) + 12), value ->> '$[0]', value ->> '$[1]', value ->> '$[2]' FROM value
+    \\WHERE key > 'unchecked:' || ?1 || char(31) AND key < 'unchecked:' || ?1 || char(32)
+    \\  AND instr(substr(key, length(?1) + 12), char(31)) = 0
+    ,
+    .delete_unchecked = "DELETE FROM value WHERE key = 'unchecked:' || ?1 || char(31) || ?2",
+    .has_unchecked =
+    \\SELECT 1 FROM value WHERE key > 'unchecked:' || ?1 || char(31) AND key < 'unchecked:' || ?1 || char(32)
+    \\  AND instr(substr(key, length(?1) + 12), char(31)) = 0 LIMIT 1
+    ,
     // The events of a Megolm session between two rows, in the order of the
     // table as for `load_missing`, which SQLite's JSON functions pick out
     // without a round trip for each event. An event may pad the id.
     .set_session_device =
-    \\UPDATE event_clear SET sender_device = ?5 WHERE event IN (
-    \\  SELECT e.id FROM event e WHERE e.id BETWEEN ?2 AND ?3 AND +e.room = ?1
-    \\    AND rtrim(json_extract(e.json, '$.content.session_id'), '=') = ?4)
+    \\UPDATE event_clear SET sender_device = ?2 WHERE event IN (
+    \\  SELECT e.id FROM event e WHERE e.id BETWEEN ?4 AND ?5 AND +e.room = ?3
+    \\    AND rtrim(json_extract(e.json, '$.content.session_id'), '=') = ?1)
     ,
     .delete_session_clears =
     \\DELETE FROM event_clear WHERE event IN (
@@ -730,7 +737,10 @@ pub fn hasUnchecked(store: *Store, sender_user: []const u8) Error!bool {
 /// between the rows `unchecked` names came from `device_id`. Returns how
 /// many.
 pub fn setSessionDevice(store: *Store, session_id: []const u8, unchecked: Unchecked, device_id: []const u8) Error!usize {
-    try store.run(.set_session_device, .{ unchecked.room, unchecked.first_event, unchecked.last_event, session_id, device_id });
+    // The values bind in another order than `putEvent`'s, of the same
+    // types, so that each call has its own `run` and the one that runs for
+    // every event a sync brings stays inline.
+    try store.run(.set_session_device, .{ session_id, device_id, unchecked.room, unchecked.first_event, unchecked.last_event });
     return @intCast(store.db.getChanges());
 }
 
@@ -1116,6 +1126,11 @@ test "a key from a device not known yet names it on the events it decrypted, or 
     try store.putUnchecked("@a:x", "T", .{ .room = room, .first_event = rows[1], .last_event = rows[3] });
     try std.testing.expect(try store.hasUnchecked("@a:x"));
     try std.testing.expect(!try store.hasUnchecked("@b:x"));
+    // Neither a sender whose id starts with another's nor one whose id
+    // holds the separator shows among the other's keys.
+    try store.putUnchecked("@a:xy", "S", .{ .room = room, .first_event = rows[0], .last_event = rows[0] });
+    try store.putUnchecked("@a:x\x1fT", "S", .{ .room = room, .first_event = rows[0], .last_event = rows[0] });
+    try std.testing.expect(!try store.hasUnchecked("@a:"));
 
     var found: [2]Unchecked = undefined;
     var count: usize = 0;

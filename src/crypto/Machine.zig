@@ -1440,7 +1440,7 @@ pub fn decryptAt(m: *Machine, store: *Store, index: usize) !?Decryption {
     const b = &m.batch;
     std.debug.assert(index >= b.start and index < b.events.len);
     if (index >= b.end) try m.readBatch(store, index);
-    const e = b.events[index];
+    const e = &b.events[index];
     return switch (b.slots.items[index - b.start]) {
         .none => null,
         .missing => |withheld| .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).?, .withheld = withheld } },
@@ -1467,50 +1467,58 @@ fn readBatch(m: *Machine, store: *Store, from: usize) !void {
     var count: usize = 0;
     var bytes: usize = 0;
     while (end < b.events.len and count < Batch.max_items) : (end += 1) {
-        const e = b.events[end];
+        const e = &b.events[end];
         if (!e.isEncrypted()) continue;
         count += 1;
-        bytes += olm.base64.decodedLength(std.mem.trimEnd(u8, e.encrypted.ciphertext, "=").len) catch 0;
+        // Base64 holds three bytes in four characters, so this is at
+        // least what the ciphertext decodes to, padded or not.
+        bytes += e.encrypted.ciphertext.len / 4 * 3 + 2;
     }
     try b.slots.ensureTotalCapacity(gpa, end - from);
     try b.items.ensureTotalCapacity(gpa, count);
     try b.groups.ensureTotalCapacity(gpa, count);
     try b.messages.ensureTotalCapacity(gpa, bytes);
     try b.plaintexts.ensureTotalCapacity(gpa, bytes);
-    for (b.events[from..end]) |e| b.slots.appendAssumeCapacity(try m.readEvent(store, e));
+    var recent: ?Recent = null;
+    for (b.events[from..end]) |*e| b.slots.appendAssumeCapacity(try m.readEvent(store, e, &recent));
     b.end = end;
     olm.megolm.decryptBatch(b.items.items);
 }
 
+/// The session the previous event of a read named, which the next most
+/// often names too, so that a run of a room's events looks it up once.
+/// No room key comes while a batch reads, so the entry holds.
+const Recent = struct { id: EncodedKey, entry: GroupEntry };
+
 /// Finds the session of `e`, checks that it may decrypt the event, and
 /// adds the event's message to the batch.
-fn readEvent(m: *Machine, store: *Store, e: Event) !Batch.Slot {
+fn readEvent(m: *Machine, store: *Store, e: *const Event, recent: *?Recent) !Batch.Slot {
     if (!e.isEncrypted()) return .none;
     const b = &m.batch;
     const c = e.encrypted;
     if (!c.is_megolm) return .{ .failed = .unsupported_algorithm };
     if (c.ciphertext.len == 0) return .{ .failed = .bad_event };
     const session_id = sessionKey(c.session_id) orelse return .{ .failed = .bad_event };
-    const entry = m.group_sessions.get(session_id) orelse entry: {
+    const entry = if (recent.*) |r| if (std.mem.eql(u8, &r.id, &session_id)) r.entry else null else null;
+    const found = entry orelse m.group_sessions.get(session_id) orelse found: {
         // An id new to the machine is checked once, before it is kept,
         // and the identity key the event names, which a notice that
         // withholds every key of a device matches, is read only then.
         _ = canonical_json.decodeKey(&session_id) catch return .{ .failed = .bad_event };
         defer _ = m.arena.reset(.retain_capacity);
         const claimed_key = (json.findString(e.content, &.{"sender_key"}, m.arena.allocator()) catch null) orelse "";
-        break :entry try m.findGroupSession(store, &session_id, claimed_key);
+        break :found try m.findGroupSession(store, &session_id, claimed_key);
     };
-    const g = switch (entry) {
+    recent.* = .{ .id = session_id, .entry = found };
+    const g = switch (found) {
         .session => |g| g,
         .missing => |withheld| return .{ .missing = withheld },
     };
     if (!std.mem.eql(u8, g.room_id, b.room_id)) return .{ .failed = .mismatched };
     if (!g.is_imported and !std.mem.eql(u8, g.sender_user, e.sender)) return .{ .failed = .mismatched };
 
-    const length = olm.base64.decodedLength(std.mem.trimEnd(u8, c.ciphertext, "=").len) catch return .{ .failed = .bad_event };
-    const start = b.messages.items.len;
-    const bytes = canonical_json.decodeBase64(b.messages.unusedCapacitySlice()[0..length], c.ciphertext) catch return .{ .failed = .bad_event };
-    b.messages.items.len = start + bytes.len;
+    const bytes = canonical_json.decodeBase64(b.messages.unusedCapacitySlice(), c.ciphertext) catch return .{ .failed = .bad_event };
+    b.messages.items.len += bytes.len;
     const out = b.plaintexts.unusedCapacitySlice()[0..bytes.len];
     b.plaintexts.items.len += bytes.len;
     b.items.appendAssumeCapacity(.{ .session = &g.session, .message = bytes, .out = out });
@@ -1522,7 +1530,7 @@ fn readEvent(m: *Machine, store: *Store, e: Event) !Batch.Slot {
 /// would: the plaintext names the room, the device that shared the session
 /// holds its keys as far as the machine knows them, and no other event
 /// decrypted the same message before.
-fn finishItem(m: *Machine, store: *Store, e: Event, g: *GroupSession, decrypted_item: olm.megolm.InboundSession.DecryptError!olm.megolm.InboundSession.Decrypted) !Decryption {
+fn finishItem(m: *Machine, store: *Store, e: *const Event, g: *GroupSession, decrypted_item: olm.megolm.InboundSession.DecryptError!olm.megolm.InboundSession.Decrypted) !Decryption {
     const room_id = m.batch.room_id;
     const result = decrypted_item catch |err| switch (err) {
         error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).? } },

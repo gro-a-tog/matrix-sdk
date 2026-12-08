@@ -40,8 +40,17 @@ pub const Span = struct {
     start: u32 = 0,
     len: u32 = 0,
 
+    /// No field at all, which an empty one is not: the state key of an
+    /// event that is not state. No range of `bytes` starts there, as
+    /// `std.zig.Ast` keeps `none` among a node's indices.
+    pub const absent: Span = .{ .start = std.math.maxInt(u32) };
+
     pub fn slice(span: Span, bytes: []const u8) []const u8 {
         return bytes[span.start..][0..span.len];
+    }
+
+    pub fn sliceOptional(span: Span, bytes: []const u8) ?[]const u8 {
+        return if (span.start == absent.start) null else span.slice(bytes);
     }
 };
 
@@ -151,13 +160,7 @@ pub const Item = struct {
     encryption: Encryption,
     failure: Failure,
     withheld: Withheld,
-    flags: Flags,
-
-    pub const Flags = bitpack struct(u8) {
-        has_state_key: bool,
-        is_redacted: bool,
-        _: u6 = 0,
-    };
+    is_redacted: bool,
 
     comptime {
         std.debug.assert(@sizeOf(Item) == 112);
@@ -228,7 +231,7 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
         .id = item.id.slice(b),
         .type = item.type.slice(b),
         .sender = item.sender.slice(b),
-        .state_key = if (item.flags.has_state_key) item.state_key.slice(b) else null,
+        .state_key = item.state_key.sliceOptional(b),
         .content = item.content.slice(b),
         .transaction_id = item.transaction_id.slice(b),
         .origin_server_ts = item.origin_server_ts,
@@ -239,7 +242,7 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
             .key = item.relation_key.slice(b),
         },
         .send_state = item.send_state,
-        .is_redacted = item.flags.is_redacted,
+        .is_redacted = item.is_redacted,
         .encryption = item.encryption,
         .plaintext = item.plaintext.slice(b),
         .sender_device = if (item.sender_device.unwrap()) |i| timeline.devices.items[i].slice(b) else null,
@@ -376,7 +379,7 @@ pub fn appendLocal(timeline: *Timeline, gpa: Allocator, transaction_id: []const 
         .id = .{},
         .type = type_span,
         .sender = sender_span,
-        .state_key = .{},
+        .state_key = .absent,
         .content = .{ .start = @intCast(content_start), .len = @intCast(content.len) },
         .transaction_id = txn_span,
         .relation_event_id = .{},
@@ -390,7 +393,7 @@ pub fn appendLocal(timeline: *Timeline, gpa: Allocator, transaction_id: []const 
         .encryption = .none,
         .failure = .none,
         .withheld = .none,
-        .flags = .{ .has_state_key = false, .is_redacted = false },
+        .is_redacted = false,
     });
 }
 
@@ -458,7 +461,7 @@ pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted_raw: [
     item.sender_device = .unknown;
     // What it decrypted to is gone with the rest of it.
     if (item.encryption != .none) item.encryption = .failed;
-    item.flags.is_redacted = true;
+    item.is_redacted = true;
 }
 
 /// Copies `e`, and what it decrypted to, into `bytes`, and returns its
@@ -472,7 +475,7 @@ fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, posi
         .id = try timeline.spanOf(gpa, base, e.raw, e.id),
         .type = undefined,
         .sender = try timeline.spanOf(gpa, base, e.raw, e.sender),
-        .state_key = if (e.state_key) |k| try timeline.spanOf(gpa, base, e.raw, k) else .{},
+        .state_key = if (e.state_key) |k| try timeline.spanOf(gpa, base, e.raw, k) else .absent,
         .content = undefined,
         .transaction_id = if (e.transaction_id) |t| try timeline.spanOf(gpa, base, e.raw, t) else .{},
         .relation_event_id = undefined,
@@ -486,7 +489,7 @@ fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, posi
         .encryption = decryption.encryption,
         .failure = decryption.failure,
         .withheld = decryption.withheld,
-        .flags = .{ .has_state_key = e.state_key != null, .is_redacted = e.is_redacted },
+        .is_redacted = e.is_redacted,
     };
     if (decryption.encryption == .decrypted) {
         const clear_base = timeline.bytes.items.len;
