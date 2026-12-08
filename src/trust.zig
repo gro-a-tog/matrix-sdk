@@ -317,6 +317,20 @@ pub fn userTrust(client: *Client, user_id: []const u8) !UserTrust {
     return Trust.userTrust(m, &client.store, user_id);
 }
 
+/// The master key of `user_id` that the client knows, or null when it
+/// knows no cross-signing identity of the user.
+pub fn masterKey(client: *Client, user_id: []const u8) !?[32]u8 {
+    const m = try machine(client);
+    const identity = (try Trust.getIdentity(m, &client.store, user_id)) orelse return null;
+    return identity.master;
+}
+
+/// Calls `visitor.device(device_id, curve25519, ed25519)` for each device
+/// of `user_id` that the client knows, with its keys in base64.
+pub fn loadDevices(client: *Client, user_id: []const u8, visitor: anytype) !void {
+    return client.store.loadDevices(user_id, visitor);
+}
+
 /// The trust of the device that sent the event at `index` of `r`'s
 /// timeline, or null for an event that did not come decrypted.
 pub fn eventTrust(client: *Client, r: *const Room, index: usize) !?DeviceTrust {

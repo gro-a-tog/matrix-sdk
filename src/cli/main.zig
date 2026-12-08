@@ -8,6 +8,9 @@
 //!     matrix [--store PATH] send ROOM TEXT
 //!     matrix [--store PATH] logout
 //!
+//! and the commands of trust that `trust.zig` describes: `cross-signing`,
+//! `trust`, `verify`, `secrets` and `backup`.
+//!
 //! The store is `matrix.db` unless `--store` names another. `rooms` reads
 //! the store alone and sends no request. `timeline` prints the newest
 //! COUNT events of ROOM, 20 by default, from the store and then from the
@@ -23,6 +26,7 @@
 
 const std = @import("std");
 const matrix = @import("matrix");
+const trust = @import("trust.zig");
 
 const Command = enum { login, sync, rooms, timeline, send, logout };
 
@@ -45,7 +49,9 @@ pub fn main(init: std.process.Init) !void {
     }
     if (options.pickle_key == null) options.pickle_key = init.environ_map.get("MATRIX_PICKLE_KEY");
     if (i == args.len) usage(args[0]);
-    const command = std.meta.stringToEnum(Command, args[i]) orelse usage(args[0]);
+    const command = std.meta.stringToEnum(Command, args[i]);
+    const trust_command = std.meta.stringToEnum(trust.Command, args[i]);
+    if (command == null and trust_command == null) usage(args[0]);
     const rest = args[i + 1 ..];
 
     var buffer: [4096]u8 = undefined;
@@ -55,13 +61,14 @@ pub fn main(init: std.process.Init) !void {
 
     var client = try matrix.Client.init(gpa, io, options);
     defer client.deinit();
-    run(&client, command, rest, out) catch |err| {
+    const result = if (command) |c| run(&client, c, rest, out) else trust.run(&client, trust_command.?, rest, out);
+    result catch |err| {
         out.flush() catch {};
         if (err == error.Usage) usage(args[0]);
         if (client.diagnostics.status != 0) {
-            std.process.fatal("{t} failed: {t} ({f})", .{ command, err, client.diagnostics });
+            std.process.fatal("{s} failed: {t} ({f})", .{ args[i], err, client.diagnostics });
         }
-        std.process.fatal("{t} failed: {t}", .{ command, err });
+        std.process.fatal("{s} failed: {t}", .{ args[i], err });
     };
 }
 
@@ -148,5 +155,8 @@ fn usage(argv0: []const u8) noreturn {
     std.process.fatal(
         \\usage: {s} [--store PATH] [--homeserver URL] [--pickle-key-file PATH] COMMAND
         \\  login USER PASSWORD | sync [--timeout MS] | rooms | timeline ROOM [COUNT] | send ROOM TEXT | logout
+        \\  cross-signing [PASSWORD] | trust USER | verify USER [DEVICE] [--room ROOM] | verify --wait
+        \\  secrets enable [PASSPHRASE] | secrets open RECOVERY_KEY | secrets open --passphrase PASSPHRASE
+        \\  backup enable | backup upload | backup restore
     , .{argv0});
 }
