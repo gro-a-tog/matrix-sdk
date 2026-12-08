@@ -20,7 +20,12 @@
 //! that waits for a session costs no row and no index entry: the store
 //! keeps one row for each room and session that events wait for, with the
 //! first and the last row of those events, and looks between them only
-//! when that session comes.
+//! when that session comes. A room key from a device the client did not
+//! know yet is kept the same way, with the first and the last row of the
+//! events it decrypted, until the keys of its sender's devices come and
+//! name the device or refuse the key. It is a row of `value`, keyed by its
+//! sender and session, and not a table of its own, since SQLite reads the
+//! schema of every table at each open, and few keys wait so.
 //!
 //! Each statement is prepared the first time it runs and kept until the
 //! store closes, so that opening costs only the statements that run, and
@@ -192,6 +197,12 @@ pub const Query = enum {
     put_waiting,
     get_waiting,
     delete_waiting,
+    put_unchecked,
+    load_unchecked,
+    delete_unchecked,
+    has_unchecked,
+    set_session_device,
+    delete_session_clears,
     load_seen,
     put_seen,
     delete_seen,
@@ -258,7 +269,7 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .set_event_json = "UPDATE event SET json = ?3 WHERE room = ?1 AND event_id = ?2",
     .delete_clear = "DELETE FROM event_clear WHERE event IN (SELECT id FROM event WHERE room = ?1 AND event_id = ?2)",
     .load_events =
-    \\SELECT e.idx, e.json, c.decrypted, c.sender_device FROM event e LEFT JOIN event_clear c ON c.event = e.id
+    \\SELECT e.id, e.idx, e.json, c.decrypted, c.sender_device FROM event e LEFT JOIN event_clear c ON c.event = e.id
     \\WHERE e.chunk = ?1 AND e.idx < ?2 ORDER BY e.idx DESC LIMIT ?3
     ,
     .put_receipt =
@@ -281,7 +292,7 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     // of the table, which `+` keeps SQLite from taking the room's index
     // for, and of those the room's that decrypted to nothing yet.
     .load_missing =
-    \\SELECT e.event_id, e.json FROM event e
+    \\SELECT e.id, e.event_id, e.json FROM event e
     \\WHERE e.id BETWEEN ?2 AND ?3 AND +e.room = ?1
     \\  AND NOT EXISTS (SELECT 1 FROM event_clear c WHERE c.event = e.id)
     ,
@@ -292,6 +303,40 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     ,
     .get_waiting = "SELECT first_event, last_event FROM waiting_session WHERE room = ?1 AND session_id = ?2",
     .delete_waiting = "DELETE FROM waiting_session WHERE room = ?1 AND session_id = ?2",
+    // A room key from a device not known yet is the row of `value` whose
+    // key is "unchecked:", its sender, a unit separator and its session,
+    // and whose value is the room and the first and the last row of its
+    // events as a JSON array. The keys of one sender lie between its
+    // prefix ending in the separator and the same ending in a space, which
+    // SQLite searches by the table's key; one whose session holds a
+    // separator is another sender's whose id holds one.
+    .put_unchecked =
+    \\INSERT INTO value (key, value) VALUES ('unchecked:' || ?1 || char(31) || ?2, json_array(?3, ?4, ?5))
+    \\ON CONFLICT (key) DO UPDATE SET value = json_array(?3, min(value ->> '$[1]', ?4), max(value ->> '$[2]', ?5))
+    ,
+    .load_unchecked =
+    \\SELECT substr(key, length(?1) + 12), value ->> '$[0]', value ->> '$[1]', value ->> '$[2]' FROM value
+    \\WHERE key > 'unchecked:' || ?1 || char(31) AND key < 'unchecked:' || ?1 || char(32)
+    \\  AND instr(substr(key, length(?1) + 12), char(31)) = 0
+    ,
+    .delete_unchecked = "DELETE FROM value WHERE key = 'unchecked:' || ?1 || char(31) || ?2",
+    .has_unchecked =
+    \\SELECT 1 FROM value WHERE key > 'unchecked:' || ?1 || char(31) AND key < 'unchecked:' || ?1 || char(32)
+    \\  AND instr(substr(key, length(?1) + 12), char(31)) = 0 LIMIT 1
+    ,
+    // The events of a Megolm session between two rows, in the order of the
+    // table as for `load_missing`, which SQLite's JSON functions pick out
+    // without a round trip for each event. An event may pad the id.
+    .set_session_device =
+    \\UPDATE event_clear SET sender_device = ?2 WHERE event IN (
+    \\  SELECT e.id FROM event e WHERE e.id BETWEEN ?4 AND ?5 AND +e.room = ?3
+    \\    AND rtrim(json_extract(e.json, '$.content.session_id'), '=') = ?1)
+    ,
+    .delete_session_clears =
+    \\DELETE FROM event_clear WHERE event IN (
+    \\  SELECT e.id FROM event e WHERE e.id BETWEEN ?2 AND ?3 AND +e.room = ?1
+    \\    AND rtrim(json_extract(e.json, '$.content.session_id'), '=') = ?4)
+    ,
     .load_seen = "SELECT batch, entries FROM megolm_seen WHERE session_id = ?1",
     .put_seen =
     \\INSERT INTO megolm_seen (session_id, batch, entries) VALUES (?1, ?2, ?3)
@@ -637,16 +682,74 @@ pub fn deleteWaiting(store: *Store, room: i64, session_id: []const u8) Error!voi
     return store.run(.delete_waiting, .{ room, session_id });
 }
 
-/// Calls `visitor.event(event_id, json)` for each event of `room` between
-/// the rows `waiting` names that decrypted to nothing yet, whichever
-/// session it waits for.
+/// Calls `visitor.event(row, event_id, json)` for each event of `room`
+/// between the rows `waiting` names that decrypted to nothing yet,
+/// whichever session it waits for.
 pub fn loadMissing(store: *Store, room: i64, waiting: Waiting, visitor: anytype) !void {
     const s = try store.statement(.load_missing);
     defer s.reset();
     try s.bindAll(.{ room, waiting.first_event, waiting.last_event });
     while (try s.step(&store.diagnostics)) {
-        try visitor.event(try s.getColumn([]const u8, 0), try s.getColumn([]const u8, 1));
+        try visitor.event(try s.getColumn(i64, 0), try s.getColumn([]const u8, 1), try s.getColumn([]const u8, 2));
     }
+}
+
+/// A room key from a device the client did not know when it decrypted the
+/// events between `first_event` and `last_event` of `room`.
+pub const Unchecked = struct { room: i64, first_event: i64, last_event: i64 };
+
+/// Records that the Megolm session `session_id`, which `sender_user`
+/// shared from a device the client did not know, decrypted events of
+/// `unchecked.room` between the rows it names, beside those recorded
+/// before.
+pub fn putUnchecked(store: *Store, sender_user: []const u8, session_id: []const u8, unchecked: Unchecked) Error!void {
+    return store.run(.put_unchecked, .{ sender_user, session_id, unchecked.room, unchecked.first_event, unchecked.last_event });
+}
+
+/// Calls `visitor.session(session_id, unchecked)` for each room key from a
+/// device of `sender_user` that the client did not know.
+pub fn loadUnchecked(store: *Store, sender_user: []const u8, visitor: anytype) !void {
+    const s = try store.statement(.load_unchecked);
+    defer s.reset();
+    try s.bindAll(.{sender_user});
+    while (try s.step(&store.diagnostics)) {
+        try visitor.session(try s.getColumn([]const u8, 0), Unchecked{
+            .room = try s.getColumn(i64, 1),
+            .first_event = try s.getColumn(i64, 2),
+            .last_event = try s.getColumn(i64, 3),
+        });
+    }
+}
+
+pub fn deleteUnchecked(store: *Store, sender_user: []const u8, session_id: []const u8) Error!void {
+    return store.run(.delete_unchecked, .{ sender_user, session_id });
+}
+
+/// Whether a room key from a device of `sender_user` waits for the keys of
+/// the user's devices.
+pub fn hasUnchecked(store: *Store, sender_user: []const u8) Error!bool {
+    const s = (try store.first(.has_unchecked, .{sender_user})) orelse return false;
+    s.reset();
+    return true;
+}
+
+/// Records that the events the Megolm session `session_id` decrypted
+/// between the rows `unchecked` names came from `device_id`. Returns how
+/// many.
+pub fn setSessionDevice(store: *Store, session_id: []const u8, unchecked: Unchecked, device_id: []const u8) Error!usize {
+    // The values bind in another order than `putEvent`'s, of the same
+    // types, so that each call has its own `run` and the one that runs for
+    // every event a sync brings stays inline.
+    try store.run(.set_session_device, .{ session_id, device_id, unchecked.room, unchecked.first_event, unchecked.last_event });
+    return @intCast(store.db.getChanges());
+}
+
+/// Forgets what the events the Megolm session `session_id` decrypted
+/// between the rows `unchecked` names decrypted to, since the key was
+/// refused. Returns how many.
+pub fn deleteSessionClears(store: *Store, session_id: []const u8, unchecked: Unchecked) Error!usize {
+    try store.run(.delete_session_clears, .{ unchecked.room, unchecked.first_event, unchecked.last_event, session_id });
+    return @intCast(store.db.getChanges());
 }
 
 /// Where the store keeps an event.
@@ -671,16 +774,23 @@ pub fn setEventJson(store: *Store, room: i64, event_id: []const u8, json: []cons
     return store.run(.set_event_json, .{ room, event_id, json });
 }
 
-/// Calls `visitor.event(index, json, decrypted, sender_device)` for at
-/// most `limit` events of `chunk` before `before`, newest first.
-/// `decrypted` is what an encrypted event decrypted to, or null, and
-/// `sender_device` the device it came from, or null when unknown.
+/// Calls `visitor.event(row, index, json, decrypted, sender_device)` for
+/// at most `limit` events of `chunk` before `before`, newest first. `row`
+/// is the event's row, as `putEvent` returned it, `decrypted` what an
+/// encrypted event decrypted to, or null, and `sender_device` the device
+/// it came from, or null when unknown.
 pub fn loadEvents(store: *Store, chunk: i64, before: i64, limit: usize, visitor: anytype) !void {
     const s = try store.statement(.load_events);
     defer s.reset();
     try s.bindAll(.{ chunk, before, @as(i64, @intCast(limit)) });
     while (try s.step(&store.diagnostics)) {
-        try visitor.event(try s.getColumn(i64, 0), try s.getColumn([]const u8, 1), try s.getColumn(?[]const u8, 2), try s.getColumn(?[]const u8, 3));
+        try visitor.event(
+            try s.getColumn(i64, 0),
+            try s.getColumn(i64, 1),
+            try s.getColumn([]const u8, 2),
+            try s.getColumn(?[]const u8, 3),
+            try s.getColumn(?[]const u8, 4),
+        );
     }
 }
 
@@ -968,7 +1078,8 @@ test Store {
     defer seen.deinit(gpa);
     const Visitor = struct {
         list: *std.ArrayList(i64),
-        fn event(v: @This(), index: i64, json: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
+        fn event(v: @This(), row: i64, index: i64, json: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
+            _ = row;
             _ = json;
             // Only $b, now at -1, decrypted, and from device D.
             try std.testing.expectEqual(index == -1, decrypted != null);
@@ -982,12 +1093,74 @@ test Store {
     // A redaction forgets what the event decrypted to.
     try store.setEventJson(room, "$b", "{\"event_id\":\"$b\",\"content\":{}}");
     const Plain = struct {
-        fn event(_: @This(), _: i64, _: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
+        fn event(_: @This(), _: i64, _: i64, _: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
             try std.testing.expectEqual(null, decrypted);
             try std.testing.expectEqual(null, sender_device);
         }
     };
     try store.loadEvents(newer, 1, 10, Plain{});
+}
+
+test "a key from a device not known yet names it on the events it decrypted, or loses them" {
+    var store: Store = try .open(":memory:", .{});
+    defer store.close();
+    const room: i64 = 1;
+    const chunk = try store.newChunk(room, null);
+    var rows: [4]i64 = undefined;
+    const events = [_][]const u8{
+        \\{"content":{"session_id":"S"}}
+        ,
+        \\{"content":{"session_id":"T"}}
+        ,
+        \\{"content":{"session_id":"S=="}}
+        ,
+        \\{"content":{"session_id":"T"}}
+        ,
+    };
+    for (events, &rows, 0..) |json, *row, i| {
+        const id: [2]u8 = .{ '$', 'a' + @as(u8, @intCast(i)) };
+        row.* = (try store.putEvent(room, chunk, @intCast(i), &id, json, .{ .decrypted = "{}" })).?;
+    }
+    try store.putUnchecked("@a:x", "S", .{ .room = room, .first_event = rows[2], .last_event = rows[2] });
+    try store.putUnchecked("@a:x", "S", .{ .room = room, .first_event = rows[0], .last_event = rows[0] });
+    try store.putUnchecked("@a:x", "T", .{ .room = room, .first_event = rows[1], .last_event = rows[3] });
+    try std.testing.expect(try store.hasUnchecked("@a:x"));
+    try std.testing.expect(!try store.hasUnchecked("@b:x"));
+    // Neither a sender whose id starts with another's nor one whose id
+    // holds the separator shows among the other's keys.
+    try store.putUnchecked("@a:xy", "S", .{ .room = room, .first_event = rows[0], .last_event = rows[0] });
+    try store.putUnchecked("@a:x\x1fT", "S", .{ .room = room, .first_event = rows[0], .last_event = rows[0] });
+    try std.testing.expect(!try store.hasUnchecked("@a:"));
+
+    var found: [2]Unchecked = undefined;
+    var count: usize = 0;
+    try store.loadUnchecked("@a:x", struct {
+        found: *[2]Unchecked,
+        count: *usize,
+        pub fn session(v: @This(), session_id: []const u8, unchecked: Unchecked) !void {
+            const at: usize = if (std.mem.eql(u8, session_id, "S")) 0 else 1;
+            v.found[at] = unchecked;
+            v.count.* += 1;
+        }
+    }{ .found = &found, .count = &count });
+    try std.testing.expectEqual(2, count);
+    try std.testing.expectEqual(Unchecked{ .room = room, .first_event = rows[0], .last_event = rows[2] }, found[0]);
+    // S's events take the device, padded id or not, and T's lose what
+    // they decrypted to.
+    try std.testing.expectEqual(2, try store.setSessionDevice("S", found[0], "DEV"));
+    try std.testing.expectEqual(2, try store.deleteSessionClears("T", found[1]));
+    try store.deleteUnchecked("@a:x", "S");
+    try store.deleteUnchecked("@a:x", "T");
+    try std.testing.expect(!try store.hasUnchecked("@a:x"));
+    const Visitor = struct {
+        rows: *const [4]i64,
+        fn event(v: @This(), row: i64, _: i64, _: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
+            const is_s = row == v.rows[0] or row == v.rows[2];
+            try std.testing.expectEqual(is_s, decrypted != null);
+            if (is_s) try std.testing.expectEqualStrings("DEV", sender_device.?);
+        }
+    };
+    try store.loadEvents(chunk, 10, 10, Visitor{ .rows = &rows });
 }
 
 test "a store of version 1 moves what events decrypted to out of the event table" {
@@ -1016,7 +1189,7 @@ test "a store of version 1 moves what events decrypted to out of the event table
     try std.testing.expectEqual(Waiting{ .first_event = 3, .last_event = 5 }, (try store.getWaiting(7, "S")).?);
     try std.testing.expectEqual(Waiting{ .first_event = 4, .last_event = 4 }, (try store.getWaiting(7, "T")).?);
     const Visitor = struct {
-        fn event(_: @This(), index: i64, _: []const u8, decrypted: ?[]const u8, _: ?[]const u8) !void {
+        fn event(_: @This(), _: i64, index: i64, _: []const u8, decrypted: ?[]const u8, _: ?[]const u8) !void {
             if (index == 1) try std.testing.expectEqualStrings("{\"type\":\"x\"}", decrypted.?) else try std.testing.expectEqual(null, decrypted);
         }
     };

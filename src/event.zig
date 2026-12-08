@@ -107,7 +107,10 @@ pub const megolm_algorithm = "m.megolm.v1.aes-sha2";
 /// What the content of an `m.room.encrypted` event names: enough to find
 /// the session that decrypts it and to decrypt it, which the reader notes
 /// in passing so that decrypting reads the content no second time. The
-/// slices point where the event's do.
+/// slices point where the event's do. The deprecated `sender_key`, which
+/// only a notice that withholds every key of a device needs, is read from
+/// the content when a session is new to the machine, so that the events a
+/// page holds do not each carry it.
 pub const Encrypted = struct {
     /// Whether `algorithm` is `m.megolm.v1.aes-sha2`.
     is_megolm: bool = false,
@@ -118,10 +121,6 @@ pub const Encrypted = struct {
     session_id: []const u8 = "",
     /// The Megolm message in base64.
     ciphertext: []const u8 = "",
-    /// The identity key of the sending device as the sender gives it,
-    /// which the specification deprecates and a notice that withholds
-    /// every key of a device names.
-    sender_key: []const u8 = "",
 
     /// Reads the content that starts at the reader's position. Content
     /// that is no object names nothing.
@@ -145,9 +144,6 @@ pub const Encrypted = struct {
                     // An Olm message's ciphertext is an object, which
                     // names no Megolm message.
                     encrypted.ciphertext = (try r.optionalString()) orelse "";
-                    continue;
-                } else if (std.mem.eql(u8, key, "sender_key")) {
-                    encrypted.sender_key = (try r.optionalString()) orelse "";
                     continue;
                 },
                 12 => if (std.mem.eql(u8, key, "m.relates_to")) {
@@ -436,7 +432,6 @@ test Encrypted {
         try std.testing.expect(e.encrypted.is_megolm and e.encrypted.has_relation);
         try std.testing.expectEqualStrings("Id", e.encrypted.session_id);
         try std.testing.expectEqualStrings("AwgA", e.encrypted.ciphertext);
-        try std.testing.expectEqualStrings("Sk", e.encrypted.sender_key);
     }
     // Any other event names nothing.
     var r: json.Reader = .init(gpa, "{\"type\":\"m.room.message\",\"content\":" ++ content ++ "}", stack, arena.allocator());

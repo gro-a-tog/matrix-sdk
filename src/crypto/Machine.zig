@@ -19,6 +19,20 @@
 //! message that does not decrypt marks its sender's session as wedged,
 //! which the client mends with a new session and an `m.dummy`.
 //!
+//! A room's encrypted events decrypt in batches (`Batch`): their messages
+//! are read, each session's signatures are checked together in one
+//! multi-scalar check (`olm.megolm.decryptBatch`), and each event is then
+//! checked as it would be alone, in order, so that replays and failures
+//! come out as one decryption after another gives them. A message whose
+//! signature fails fails alone.
+//!
+//! A room key from a device whose keys the machine does not know yet
+//! decrypts, and its events say that the device is unknown. The client
+//! asks for the keys of such a sender's devices after the sync
+//! (`queries`), and once they come it checks each such key again
+//! (`checkSession`): a match names the device, and a mismatch refuses the
+//! key.
+//!
 //! What a transaction changes in memory must not outlive it, so `rollback`
 //! undoes the transaction and forgets every session, which the next use
 //! reads from the store again; `commit` writes the fingerprints the
@@ -105,6 +119,13 @@ scratch: Writer.Allocating,
 /// Strings with escapes, and the keys canonical JSON sorts. Reset after
 /// each call that reads a document.
 arena: std.heap.ArenaAllocator,
+/// The encrypted events being decrypted together, with the buffers that
+/// hold their messages and plaintexts.
+batch: Batch = .{},
+/// The users whose devices the client asks for after the sync: senders of
+/// messages from a device the machine did not know, and users whose
+/// device list changed while a room key from them waits for its check.
+queries: std.ArrayList([]u8) = .empty,
 
 /// The most one-time keys the client keeps on the server: half of what an
 /// account holds, as matrix-rust-sdk keeps.
@@ -372,6 +393,9 @@ pub fn deinit(m: *Machine) void {
     m.told_no_olm.deinit(gpa);
     std.crypto.secureZero(u8, m.plaintext.allocatedSlice());
     std.crypto.secureZero(u8, m.pickle_buffer.allocatedSlice());
+    m.batch.deinit(gpa);
+    m.clearQueries();
+    m.queries.deinit(gpa);
     m.message.deinit(gpa);
     m.plaintext.deinit(gpa);
     m.pickle_buffer.deinit(gpa);
@@ -429,6 +453,15 @@ fn clearGroupSessions(m: *Machine) void {
     };
     m.group_sessions.clearRetainingCapacity();
     m.dirty.clearRetainingCapacity();
+    // The batch's items point at the sessions.
+    m.batch.reset();
+}
+
+/// Forgets the users `queries` names, once the client has asked for their
+/// devices.
+pub fn clearQueries(m: *Machine) void {
+    for (m.queries.items) |user_id| m.gpa.free(user_id);
+    m.queries.clearRetainingCapacity();
 }
 
 fn clearUsers(m: *Machine) void {
@@ -473,6 +506,7 @@ fn forget(m: *Machine, store: *Store) !void {
     m.clearGroupSessions();
     m.clearUsers();
     m.clearWedged();
+    m.clearQueries();
     m.unwedged.clearRetainingCapacity();
     m.told_no_olm.clearRetainingCapacity();
     if (m.account == null) return;
@@ -1280,6 +1314,10 @@ pub const Decrypted = struct {
     /// The id of the device that sent it, or null when the machine knows
     /// no device of the sender with the session's keys.
     sender_device: ?[]const u8,
+    /// Whether the device that shared the session was unknown and may
+    /// become known: the session came from its sender, not forwarded, so
+    /// `checkSession` checks it once the sender's devices come.
+    is_unchecked: bool = false,
 };
 
 /// Why an event does not decrypt and never will.
@@ -1320,38 +1358,182 @@ pub const Decryption = union(enum) {
 /// `group_sessions` and the store key it: the text itself, which costs no
 /// decoding, or the canonical base64 when the event pads it. Null when it
 /// names no key.
-fn sessionKey(text: []const u8) ?EncodedKey {
+pub fn sessionKey(text: []const u8) ?EncodedKey {
     if (text.len == @sizeOf(EncodedKey)) return text[0..@sizeOf(EncodedKey)].*;
     const id = canonical_json.decodeKey(text) catch return null;
     return canonical_json.encodeKey(id);
 }
 
-/// Decrypts `e`, an `m.room.encrypted` event of `room_id`, from what the
-/// reader noted of its content.
-pub fn decryptRoomEvent(m: *Machine, store: *Store, room_id: []const u8, e: Event) !Decryption {
+/// The encrypted events of a timeline, a page, or the events that waited
+/// for a room key, as `beginBatch` and `decryptAt` decrypt them together:
+/// up to `max_items` messages at a time are read, their signatures are
+/// checked one session at a time in one batch each, and their plaintexts
+/// go into buffers that keep their capacity, so that a batch allocates
+/// nothing for each message, and nothing at all once warm.
+pub const Batch = struct {
+    room_id: []const u8 = "",
+    events: []const Event = &.{},
+    /// The events from `start` to `end` have been read and decrypted.
+    start: usize = 0,
+    end: usize = 0,
+    /// What reading each event from `start` to `end` found.
+    slots: std.ArrayList(Slot) = .empty,
+    items: std.ArrayList(olm.megolm.BatchItem) = .empty,
+    /// The session of each item, with who shared it.
+    groups: std.ArrayList(*GroupSession) = .empty,
+    /// The messages, decoded from base64, back to back.
+    messages: std.ArrayList(u8) = .empty,
+    /// Room for each message's plaintext, which is no longer than the
+    /// message, back to back.
+    plaintexts: std.ArrayList(u8) = .empty,
+
+    /// How many encrypted events decrypt at once: enough that each
+    /// session's batch check pays for the table it builds many times
+    /// over, and few enough that the buffers stay small.
+    pub const max_items = 128;
+
+    /// What reading an event found before anything was decrypted.
+    pub const Slot = union(enum) {
+        /// It came in the clear.
+        none,
+        /// It decrypts with this item.
+        item: u16,
+        /// It waits for its session, which its sender may have withheld.
+        missing: Withheld,
+        failed: Failure,
+    };
+
+    fn deinit(b: *Batch, gpa: Allocator) void {
+        std.crypto.secureZero(u8, b.plaintexts.allocatedSlice());
+        b.slots.deinit(gpa);
+        b.items.deinit(gpa);
+        b.groups.deinit(gpa);
+        b.messages.deinit(gpa);
+        b.plaintexts.deinit(gpa);
+        b.* = undefined;
+    }
+
+    /// Forgets the events, whose items may point at sessions that are
+    /// gone.
+    fn reset(b: *Batch) void {
+        b.events = &.{};
+        b.start = 0;
+        b.end = 0;
+        b.items.clearRetainingCapacity();
+        b.groups.clearRetainingCapacity();
+    }
+};
+
+/// Starts a batch of `events`, all of `room_id`, which `decryptAt` then
+/// decrypts. Both stay valid while the batch is read.
+pub fn beginBatch(m: *Machine, room_id: []const u8, events: []const Event) void {
+    m.batch.reset();
+    m.batch.room_id = room_id;
+    m.batch.events = events;
+}
+
+/// What the event at `index` of the batch decrypted to, or null when it
+/// came in the clear. Events are asked for in order; those passed over
+/// are never decrypted, unless they shared a read with one asked for, and
+/// change nothing. A plaintext stays valid until the next batch.
+pub fn decryptAt(m: *Machine, store: *Store, index: usize) !?Decryption {
+    const b = &m.batch;
+    std.debug.assert(index >= b.start and index < b.events.len);
+    if (index >= b.end) try m.readBatch(store, index);
+    const e = &b.events[index];
+    return switch (b.slots.items[index - b.start]) {
+        .none => null,
+        .missing => |withheld| .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).?, .withheld = withheld } },
+        .failed => |failure| .{ .failed = failure },
+        .item => |i| try m.finishItem(store, e, b.groups.items[i], b.items.items[i].result),
+    };
+}
+
+/// Reads the events of the batch from `from` on, up to `Batch.max_items`
+/// encrypted ones, and decrypts their messages together.
+fn readBatch(m: *Machine, store: *Store, from: usize) !void {
+    const gpa = m.gpa;
+    const b = &m.batch;
+    b.start = from;
+    b.end = from;
+    b.slots.clearRetainingCapacity();
+    b.items.clearRetainingCapacity();
+    b.groups.clearRetainingCapacity();
+    b.messages.clearRetainingCapacity();
+    b.plaintexts.clearRetainingCapacity();
+    // The buffers take their size first, so that none moves once an item
+    // points into it.
+    var end = from;
+    var count: usize = 0;
+    var bytes: usize = 0;
+    while (end < b.events.len and count < Batch.max_items) : (end += 1) {
+        const e = &b.events[end];
+        if (!e.isEncrypted()) continue;
+        count += 1;
+        // Base64 holds three bytes in four characters, so this is at
+        // least what the ciphertext decodes to, padded or not.
+        bytes += e.encrypted.ciphertext.len / 4 * 3 + 2;
+    }
+    try b.slots.ensureTotalCapacity(gpa, end - from);
+    try b.items.ensureTotalCapacity(gpa, count);
+    try b.groups.ensureTotalCapacity(gpa, count);
+    try b.messages.ensureTotalCapacity(gpa, bytes);
+    try b.plaintexts.ensureTotalCapacity(gpa, bytes);
+    var recent: ?Recent = null;
+    for (b.events[from..end]) |*e| b.slots.appendAssumeCapacity(try m.readEvent(store, e, &recent));
+    b.end = end;
+    olm.megolm.decryptBatch(b.items.items);
+}
+
+/// The session the previous event of a read named, which the next most
+/// often names too, so that a run of a room's events looks it up once.
+/// No room key comes while a batch reads, so the entry holds.
+const Recent = struct { id: EncodedKey, entry: GroupEntry };
+
+/// Finds the session of `e`, checks that it may decrypt the event, and
+/// adds the event's message to the batch.
+fn readEvent(m: *Machine, store: *Store, e: *const Event, recent: *?Recent) !Batch.Slot {
+    if (!e.isEncrypted()) return .none;
+    const b = &m.batch;
     const c = e.encrypted;
     if (!c.is_megolm) return .{ .failed = .unsupported_algorithm };
     if (c.ciphertext.len == 0) return .{ .failed = .bad_event };
     const session_id = sessionKey(c.session_id) orelse return .{ .failed = .bad_event };
-    const entry = m.group_sessions.get(session_id) orelse entry: {
-        // An id new to the machine is checked once, before it is kept.
+    const entry = if (recent.*) |r| if (std.mem.eql(u8, &r.id, &session_id)) r.entry else null else null;
+    const found = entry orelse m.group_sessions.get(session_id) orelse found: {
+        // An id new to the machine is checked once, before it is kept,
+        // and the identity key the event names, which a notice that
+        // withholds every key of a device matches, is read only then.
         _ = canonical_json.decodeKey(&session_id) catch return .{ .failed = .bad_event };
-        break :entry try m.findGroupSession(store, &session_id, c.sender_key);
+        defer _ = m.arena.reset(.retain_capacity);
+        const claimed_key = (json.findString(e.content, &.{"sender_key"}, m.arena.allocator()) catch null) orelse "";
+        break :found try m.findGroupSession(store, &session_id, claimed_key);
     };
-    const g = switch (entry) {
+    recent.* = .{ .id = session_id, .entry = found };
+    const g = switch (found) {
         .session => |g| g,
-        .missing => |withheld| return .{ .missing_session = .{ .session_id = session_id, .withheld = withheld } },
+        .missing => |withheld| return .{ .missing = withheld },
     };
-    if (!std.mem.eql(u8, g.room_id, room_id)) return .{ .failed = .mismatched };
+    if (!std.mem.eql(u8, g.room_id, b.room_id)) return .{ .failed = .mismatched };
     if (!g.is_imported and !std.mem.eql(u8, g.sender_user, e.sender)) return .{ .failed = .mismatched };
 
-    const length = olm.base64.decodedLength(std.mem.trimEnd(u8, c.ciphertext, "=").len) catch return .{ .failed = .bad_event };
-    try m.message.resize(m.gpa, length);
-    const bytes = canonical_json.decodeBase64(m.message.items, c.ciphertext) catch return .{ .failed = .bad_event };
-    const max = olm.megolm.InboundSession.maxPlaintextLength(bytes) catch return .{ .failed = .bad_message };
-    try m.plaintext.resize(m.gpa, max);
-    const result = g.session.decrypt(bytes, m.plaintext.items) catch |err| switch (err) {
-        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = session_id } },
+    const bytes = canonical_json.decodeBase64(b.messages.unusedCapacitySlice(), c.ciphertext) catch return .{ .failed = .bad_event };
+    b.messages.items.len += bytes.len;
+    const out = b.plaintexts.unusedCapacitySlice()[0..bytes.len];
+    b.plaintexts.items.len += bytes.len;
+    b.items.appendAssumeCapacity(.{ .session = &g.session, .message = bytes, .out = out });
+    b.groups.appendAssumeCapacity(g);
+    return .{ .item = @intCast(b.items.items.len - 1) };
+}
+
+/// Checks what the session `g` decrypted `e` to as one decryption alone
+/// would: the plaintext names the room, the device that shared the session
+/// holds its keys as far as the machine knows them, and no other event
+/// decrypted the same message before.
+fn finishItem(m: *Machine, store: *Store, e: *const Event, g: *GroupSession, decrypted_item: olm.megolm.InboundSession.DecryptError!olm.megolm.InboundSession.Decrypted) !Decryption {
+    const room_id = m.batch.room_id;
+    const result = decrypted_item catch |err| switch (err) {
+        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).? } },
         else => return .{ .failed = .bad_message },
     };
     var decrypted: Decrypted = .{ .plaintext = result.plaintext, .type = "", .content = "{}", .sender_device = null };
@@ -1368,7 +1550,7 @@ pub fn decryptRoomEvent(m: *Machine, store: *Store, room_id: []const u8, e: Even
     // resets; such a type is not one any client sends.
     if (!isWithin(decrypted.type, result.plaintext)) return .{ .failed = .bad_message };
     switch (try m.senderDevice(store, g)) {
-        .unknown => {},
+        .unknown => decrypted.is_unchecked = !g.is_imported,
         .forged => return .{ .failed = .mismatched },
         .known => |device_id| decrypted.sender_device = device_id,
     }
@@ -1380,13 +1562,16 @@ pub fn decryptRoomEvent(m: *Machine, store: *Store, room_id: []const u8, e: Even
 }
 
 /// The device that shared `g`, as the devices the machine knows say,
-/// checked again when they have changed.
+/// checked again when they have changed. A device the machine does not
+/// know puts its user among `queries`, unless the machine holds a list of
+/// the user's devices that is up to date, which a change of it will mark.
 fn senderDevice(m: *Machine, store: *Store, g: *GroupSession) !SenderDevice {
     if (g.checked_generation == m.device_generation) return g.sender_device;
     const user = try m.getUser(store, g.sender_user);
     // A forwarded session names the keys its sender claimed, which no Olm
     // session proved, so it is never from a known device.
     const found: Claim = if (g.is_imported) .unknown else findSender(user, g.sender_key, g.signing_key, null);
+    if (found == .unknown and !g.is_imported and !(user.is_tracked and !user.is_outdated)) try m.addQuery(g.sender_user);
     const device: SenderDevice = switch (found) {
         .unknown => .unknown,
         .forged => .forged,
@@ -1396,6 +1581,24 @@ fn senderDevice(m: *Machine, store: *Store, g: *GroupSession) !SenderDevice {
     g.sender_device = device;
     g.checked_generation = m.device_generation;
     return device;
+}
+
+/// The device that shared the Megolm session `session_id`, as the devices
+/// the machine knows now say: `known` when a device of its sender holds
+/// both keys, `forged` when a device holds one of them, which refuses the
+/// session from now on, and `unknown` while none does.
+pub fn checkSession(m: *Machine, store: *Store, session_id: []const u8) !SenderDevice {
+    const id = sessionKey(session_id) orelse return .unknown;
+    const g = (try m.getGroupSession(store, &id)) orelse return .unknown;
+    if (g.is_imported) return .unknown;
+    return m.senderDevice(store, g);
+}
+
+/// Puts `user_id` among `queries`, once.
+fn addQuery(m: *Machine, user_id: []const u8) Allocator.Error!void {
+    for (m.queries.items) |q| if (std.mem.eql(u8, q, user_id)) return;
+    try m.queries.ensureUnusedCapacity(m.gpa, 1);
+    m.queries.appendAssumeCapacity(try m.gpa.dupe(u8, user_id));
 }
 
 fn isWithin(field: []const u8, buffer: []const u8) bool {
@@ -1538,9 +1741,17 @@ pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !voi
 
 /// Marks the device lists of the users a sync names in
 /// `device_lists.changed` or `left` as out of date, when the client
-/// follows them.
+/// follows them, and puts among `queries` those from whom a room key
+/// waits for its check, since the change may be the device it came from.
 pub fn markChanged(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
+        if (try store.hasUnchecked(user_id)) {
+            const user = try m.getUser(store, user_id);
+            if (user.is_tracked and !user.is_outdated) try store.putTrackedUser(user_id, true);
+            user.is_outdated = true;
+            try m.addQuery(user_id);
+            continue;
+        }
         const user = if (m.users.get(user_id)) |u| u else blk: {
             if (try store.getTrackedUser(user_id) == null) continue;
             break :blk try m.getUser(store, user_id);

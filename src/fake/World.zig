@@ -64,6 +64,9 @@ pub const Device = struct {
     /// Whether a claim has handed out the fallback key, which the server
     /// then reports as no longer unused.
     is_fallback_used: bool = false,
+    /// Whether `/keys/query` leaves the device out, as a server does
+    /// before a new device's keys have reached it.
+    is_hidden: bool = false,
 };
 
 /// A signed key, with its name such as `signed_curve25519:AAAAAQ`.
@@ -434,6 +437,35 @@ pub fn setDeviceKeys(world: *World, device: *Device, keys: []const u8) Allocator
     device.keys = try world.dupe(keys);
     world.stream += 1;
     try world.key_changes.append(world.gpa, .{ .pos = world.stream, .user_id = device.user_id });
+}
+
+/// Leaves the devices of `user_id` out of `/keys/query` from now on, until
+/// `showKeys`, and returns how many.
+pub fn hideKeys(world: *World, user_id: []const u8) usize {
+    var count: usize = 0;
+    for (world.devices.items) |d| {
+        if (!std.mem.eql(u8, d.user_id, user_id)) continue;
+        d.is_hidden = true;
+        count += 1;
+    }
+    return count;
+}
+
+/// Puts the devices of `user_id` back in `/keys/query`, reports the change
+/// of the user's device list, and returns how many came back.
+pub fn showKeys(world: *World, user_id: []const u8) Allocator.Error!usize {
+    var count: usize = 0;
+    var owned: []const u8 = undefined;
+    for (world.devices.items) |d| {
+        if (!std.mem.eql(u8, d.user_id, user_id) or !d.is_hidden) continue;
+        d.is_hidden = false;
+        owned = d.user_id;
+        count += 1;
+    }
+    if (count == 0) return 0;
+    world.stream += 1;
+    try world.key_changes.append(world.gpa, .{ .pos = world.stream, .user_id = owned });
+    return count;
 }
 
 pub fn addOneTimeKey(world: *World, device: *Device, id: []const u8, json: []const u8) Allocator.Error!void {

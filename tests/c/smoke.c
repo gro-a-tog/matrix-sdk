@@ -39,7 +39,7 @@ int main(int argc, char **argv) {
     printf("%zu rooms\n", count);
     for (size_t i = 0; i < count; i++) {
         matrix_room *room = matrix_client_room_at(client, i);
-        matrix_room_info info;
+        matrix_room_info info = {.size = sizeof info};
         check(client, matrix_room_get_info(room, &info), "room info");
         matrix_string name;
         check(client, matrix_client_room_display_name(client, room, &name), "display name");
@@ -51,7 +51,7 @@ int main(int argc, char **argv) {
     matrix_room *garden = matrix_client_get_room(client, "!garden:fake.local");
     if (garden != NULL) {
         size_t len = matrix_room_timeline_len(garden);
-        matrix_timeline_item item;
+        matrix_timeline_item item = {.size = sizeof item};
         check(client, matrix_room_timeline_item(garden, len - 1, &item), "timeline item");
         printf("newest in the garden: %.*s from %.*s: %.*s\n", (int)item.type.len, item.type.ptr,
                (int)item.sender.len, item.sender.ptr, (int)item.content.len, item.content.ptr);

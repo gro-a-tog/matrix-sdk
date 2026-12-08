@@ -542,7 +542,7 @@ fn handleKeys(hs: *Homeserver, request: *http.Server.Request, session: World.Ses
                 try w.writeAll(":{");
                 var first = true;
                 for (world.devices.items) |d| {
-                    if (!std.mem.eql(u8, d.user_id, user_id)) continue;
+                    if (!std.mem.eql(u8, d.user_id, user_id) or d.is_hidden) continue;
                     const keys = d.keys orelse continue;
                     if (entry.value_ptr.* == .array and entry.value_ptr.array.items.len != 0) {
                         for (entry.value_ptr.array.items) |id| {
@@ -651,7 +651,11 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 /// under a new event id, as a hostile server may,
 /// `POST /_fake/hold-to-device?user=ID` keeps the user's to-device
 /// messages from now on out of every sync until
-/// `POST /_fake/release-to-device`, and
+/// `POST /_fake/release-to-device`,
+/// `POST /_fake/hide-keys?user=ID` leaves the user's devices out of
+/// `/keys/query` until `POST /_fake/show-keys?user=ID` puts them back and
+/// reports the change in the next syncs of those who share a room with
+/// the user, and
 /// `POST /_fake/rotation?room=ID&msgs=N` gives each Megolm session of the
 /// room N messages.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
@@ -708,6 +712,15 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         const count = try world.releaseToDevice();
         var response: [64]u8 = undefined;
         return respond(request, std.mem.print(&response, "{{\"released\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/hide-keys") or std.mem.eql(u8, path, "/_fake/show-keys")) {
+        var user_buffer: [256]u8 = undefined;
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const world = hs.lock();
+        defer hs.unlock();
+        const count = if (std.mem.eql(u8, path, "/_fake/hide-keys")) world.hideKeys(user_id) else try world.showKeys(user_id);
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"devices\":{d}}}", .{count}) catch unreachable, .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/rotation")) {
         var room_buffer: [256]u8 = undefined;

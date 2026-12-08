@@ -583,6 +583,9 @@ test "two clients in an encrypted room decrypt each other's messages" {
     _ = try a.sendText(a.getRoom(vault_id).?, "hello bob", .{});
     _ = try b.sync(.{});
     try expectEqualStrings("hello bob", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+    // Bob's client knew none of alice's devices, and asked for them after
+    // the sync that brought her first message.
+    try expectEqualStrings(a.device_id.?, b.getRoom(vault_id).?.timeline.last().?.sender_device.?);
 
     _ = try b.sendText(b.getRoom(vault_id).?, "hello alice", .{});
     _ = try a.sync(.{});
@@ -1074,4 +1077,254 @@ test "after a sync whose transaction failed, the client decrypts again" {
     _ = try a.sendText(a.getRoom(vault_id).?, "second", .{});
     _ = try b.sync(.{});
     try expectEqualStrings("second", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
+}
+
+// Batch decryption, devices checked after their keys come, and late keys
+// for rooms whose timeline is not in memory.
+
+/// Bob's device "BOBBOT", driven by the test, and its Megolm session in the
+/// vault, whose keys `/keys/query` leaves out while `is_hidden` says so.
+fn startBot(s: *Server, bots: *fake.Bots, is_hidden: bool) !fake.Bots.Writing {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    const device = try bots.addDevice(world, io, bob, "BOBBOT", 4);
+    if (is_hidden) _ = world.hideKeys(bob);
+    return bots.startWriting(io, vault_id, device);
+}
+
+/// Has the bot say each of `bodies` in the vault, and then send its room
+/// key to `c`, claiming `claimed_ed25519` as its signing key.
+fn botSays(s: *Server, bots: *fake.Bots, writing: *fake.Bots.Writing, c: *const matrix.Client, claimed_ed25519: []const u8, messages: []const []const u8) !void {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    var content: std.Io.Writer.Allocating = .init(gpa);
+    defer content.deinit();
+    var buffer: [128]u8 = undefined;
+    for (messages) |body| {
+        const json = try std.mem.print(&buffer, "{{\"msgtype\":\"m.text\",\"body\":\"{s}\"}}", .{body});
+        try writing.say(world, world.findRoom(vault_id).?, &content, "m.room.message", json);
+    }
+    try bots.sendRoomKey(world, io, writing, alice, c.device_id.?, claimed_ed25519);
+}
+
+fn showKeys(s: *Server, user_id: []const u8) !void {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    _ = try world.showKeys(user_id);
+}
+
+test "a sync of 500 encrypted messages decrypts them in batches, and refuses the one with a forged signature alone" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var bots: fake.Bots = .init(gpa);
+    defer bots.deinit();
+    var writing = try startBot(s, &bots, false);
+    defer writing.deinit(gpa);
+    // One sync brings all 500.
+    var a = try s.client(.{ .pickle_key = "alice", .timeline_limit = 1000 });
+    defer a.deinit();
+    try a.login(.{ .user = "alice", .password = "wonderland" });
+    _ = try a.sync(.{});
+
+    const count = 500;
+    const forged = 321;
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        var content: std.Io.Writer.Allocating = .init(gpa);
+        defer content.deinit();
+        var buffer: [128]u8 = undefined;
+        for (0..count) |i| {
+            const json = try std.mem.print(&buffer, "{{\"msgtype\":\"m.text\",\"body\":\"message {d}\"}}", .{i});
+            const room = world.findRoom(vault_id).?;
+            if (i == forged) {
+                try writing.sayForged(world, room, &content, "m.room.message", json);
+            } else try writing.say(world, room, &content, "m.room.message", json);
+        }
+        try bots.sendRoomKey(world, io, &writing, alice, a.device_id.?, &writing.device.ed25519);
+    }
+    const changes = try a.sync(.{});
+    const vault = a.getRoom(vault_id).?;
+    const first = vault.timeline.len() - count;
+    var buffer: [32]u8 = undefined;
+    for (0..count) |i| {
+        const entry = vault.timeline.get(first + i);
+        try expectEqualStrings(bob, entry.sender);
+        if (i == forged) {
+            try expectEqual(matrix.room.Timeline.Encryption.failed, entry.encryption);
+            try expectEqual(matrix.room.Timeline.Failure.bad_message, entry.failure);
+            try expectEqualStrings("m.room.encrypted", entry.type);
+            continue;
+        }
+        // The rest decrypted, each to its own body, in order, and name
+        // the device, whose keys the client asked for after the sync.
+        try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
+        const body = (try matrix.json.findString(entry.content, &.{"body"}, arena.allocator())).?;
+        try expectEqualStrings(try std.mem.print(&buffer, "message {d}", .{i}), body);
+        try expectEqualStrings("BOBBOT", entry.sender_device.?);
+    }
+    const change = changes.get(vault).?;
+    try expect(change.what.checked);
+    try expectEqual(@as(u32, count - 1), change.checked_events);
+    // The messages went through full batches.
+    try expect(a.crypto.?.batch.items.capacity >= matrix.crypto.Machine.Batch.max_items);
+}
+
+test "a room key from a device not known yet names the device once its keys come" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const alice_path = try storePath(&tmp, "alice", &path_buffer);
+    var bots: fake.Bots = .init(gpa);
+    defer bots.deinit();
+    var writing = try startBot(s, &bots, true);
+    defer writing.deinit(gpa);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", alice_path);
+    var is_open = true;
+    defer if (is_open) a.deinit();
+
+    try botSays(s, &bots, &writing, &a, &writing.device.ed25519, &.{ "one", "two", "three" });
+    const first_changes = try a.sync(.{});
+    const vault = a.getRoom(vault_id).?;
+    try expect(!first_changes.get(vault).?.what.checked);
+    for (vault.timeline.len() - 3..vault.timeline.len()) |i| {
+        try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault.timeline.get(i).encryption);
+        try expectEqual(null, vault.timeline.get(i).sender_device);
+    }
+
+    // The device's keys reach the server, and its list's change the sync.
+    try showKeys(s, bob);
+    const changes = try a.sync(.{});
+    for (vault.timeline.len() - 3..vault.timeline.len()) |i| {
+        try expectEqualStrings("BOBBOT", vault.timeline.get(i).sender_device orelse "");
+    }
+    const change = changes.get(vault).?;
+    try expect(change.what.checked and !change.what.timeline);
+    try expectEqual(@as(u32, 3), change.checked_events);
+
+    // The store has the device too.
+    a.deinit();
+    is_open = false;
+    a = try matrix.Client.init(gpa, io, .{ .store_path = alice_path, .pickle_key = "alice" });
+    is_open = true;
+    const stored = a.getRoom(vault_id).?;
+    _ = try a.paginateBack(stored, 10);
+    try expectEqualStrings("three", try lastDecryptedBody(stored, arena.allocator()));
+    try expectEqualStrings("BOBBOT", stored.timeline.last().?.sender_device.?);
+}
+
+test "a room key whose claim the device's keys contradict when they come is refused, and its events fail" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const alice_path = try storePath(&tmp, "alice", &path_buffer);
+    var bots: fake.Bots = .init(gpa);
+    defer bots.deinit();
+    var writing = try startBot(s, &bots, true);
+    defer writing.deinit(gpa);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", alice_path);
+    var is_open = true;
+    defer if (is_open) a.deinit();
+
+    // The key claims alice's signing key for the bot's device, which the
+    // client cannot tell while it knows none of bob's devices.
+    const alice_ed25519 = a.identityKeys().?.ed25519;
+    try botSays(s, &bots, &writing, &a, alice_ed25519, &.{ "trust me", "really" });
+    _ = try a.sync(.{});
+    const vault = a.getRoom(vault_id).?;
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault.timeline.last().?.encryption);
+
+    try showKeys(s, bob);
+    const changes = try a.sync(.{});
+    const change = changes.get(vault).?;
+    try expect(change.what.checked);
+    try expectEqual(@as(u32, 2), change.checked_events);
+    for (vault.timeline.len() - 2..vault.timeline.len()) |i| {
+        const entry = vault.timeline.get(i);
+        try expectEqual(matrix.room.Timeline.Encryption.failed, entry.encryption);
+        try expectEqual(matrix.room.Timeline.Failure.mismatched, entry.failure);
+        try expectEqualStrings("m.room.encrypted", entry.type);
+        try expectEqual(null, entry.sender_device);
+    }
+
+    // The session's next message fails as well.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        var content: std.Io.Writer.Allocating = .init(gpa);
+        defer content.deinit();
+        try writing.say(world, world.findRoom(vault_id).?, &content, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"again\"}");
+    }
+    _ = try a.sync(.{});
+    try expectEqual(matrix.room.Timeline.Failure.mismatched, vault.timeline.last().?.failure);
+
+    // And so do the events the store holds, after a restart.
+    a.deinit();
+    is_open = false;
+    a = try matrix.Client.init(gpa, io, .{ .store_path = alice_path, .pickle_key = "alice" });
+    is_open = true;
+    const stored = a.getRoom(vault_id).?;
+    _ = try a.paginateBack(stored, 10);
+    for (stored.timeline.len() - 3..stored.timeline.len()) |i| {
+        try expectEqual(matrix.room.Timeline.Failure.mismatched, stored.timeline.get(i).failure);
+    }
+}
+
+test "a late room key for a room whose timeline is not in memory raises decrypted" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const bob_path = try storePath(&tmp, "bob", &path_buffer);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", bob_path);
+    var is_open = true;
+    defer if (is_open) b.deinit();
+
+    // The room key waits on the server while the event goes to bob.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.holdToDevice(bob);
+    }
+    _ = try a.sendText(a.getRoom(vault_id).?, "while you were out", .{});
+    _ = try b.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, b.getRoom(vault_id).?.timeline.last().?.encryption);
+
+    // After a restart, the vault's timeline is not in memory.
+    b.deinit();
+    is_open = false;
+    b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
+    is_open = true;
+    const vault = b.getRoom(vault_id).?;
+    try expectEqual(@as(usize, 0), vault.timeline.len());
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        _ = try world.releaseToDevice();
+    }
+    const changes = try b.sync(.{});
+    const change = changes.get(vault).?;
+    try expect(change.what.decrypted);
+    try expectEqual(@as(u32, 1), change.decrypted_events);
+    try expectEqual(@as(usize, 0), vault.timeline.len());
+    // The event the store holds has decrypted.
+    _ = try b.paginateBack(vault, 10);
+    try expectEqualStrings("while you were out", try lastDecryptedBody(vault, arena.allocator()));
 }

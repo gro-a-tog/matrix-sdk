@@ -11,7 +11,10 @@
 //! Each event's bytes go once into one buffer, and an `Item` holds where
 //! its fields are in that buffer, so that a timeline of thousands of events
 //! makes two allocations and grows them, as `std.MultiArrayList` keeps its
-//! columns in one allocation.
+//! columns in one allocation. The few devices a room's events come from go
+//! into the buffer once each, and an item names its device by its place in
+//! `devices`, as `std.zig.Ast` names a node by its index, so that a device
+//! learnt after the event decrypted costs the item no copy.
 
 const Timeline = @This();
 
@@ -26,16 +29,28 @@ items: std.ArrayList(Item),
 bytes: std.ArrayList(u8),
 /// Where `prepend` builds a page before it moves it to the front.
 page: std.ArrayList(Item),
+/// The ids of the devices that the events came from, each once, as spans
+/// of `bytes`, in the order the timeline met them.
+devices: std.ArrayList(Span),
 
-pub const empty: Timeline = .{ .items = .empty, .bytes = .empty, .page = .empty };
+pub const empty: Timeline = .{ .items = .empty, .bytes = .empty, .page = .empty, .devices = .empty };
 
 /// A range of `bytes`.
 pub const Span = struct {
     start: u32 = 0,
     len: u32 = 0,
 
+    /// No field at all, which an empty one is not: the state key of an
+    /// event that is not state. No range of `bytes` starts there, as
+    /// `std.zig.Ast` keeps `none` among a node's indices.
+    pub const absent: Span = .{ .start = std.math.maxInt(u32) };
+
     pub fn slice(span: Span, bytes: []const u8) []const u8 {
         return bytes[span.start..][0..span.len];
+    }
+
+    pub fn sliceOptional(span: Span, bytes: []const u8) ?[]const u8 {
+        return if (span.start == absent.start) null else span.slice(bytes);
     }
 };
 
@@ -112,7 +127,18 @@ pub const Clear = struct {
     withheld: Withheld = .none,
 };
 
-/// An event in the timeline, as spans of `bytes`.
+/// Where a device's id is in `devices`, or `unknown`.
+pub const Device = enum(u16) {
+    unknown = std.math.maxInt(u16),
+    _,
+
+    pub fn unwrap(d: Device) ?usize {
+        return if (d == .unknown) null else @backingInt(d);
+    }
+};
+
+/// An event in the timeline, as spans of `bytes`. Every event the client
+/// holds takes one, so its fields are packed into 112 bytes.
 pub const Item = struct {
     raw: Span,
     id: Span,
@@ -125,17 +151,20 @@ pub const Item = struct {
     relation_key: Span,
     /// What an encrypted event decrypted to.
     plaintext: Span,
-    /// The device a decrypted event came from, empty when unknown.
-    sender_device: Span,
     origin_server_ts: i64,
     position: Position,
+    /// The device a decrypted event came from.
+    sender_device: Device,
     relation_kind: Relation.Kind,
     send_state: SendState,
     encryption: Encryption,
     failure: Failure,
     withheld: Withheld,
-    has_state_key: bool,
     is_redacted: bool,
+
+    comptime {
+        std.debug.assert(@sizeOf(Item) == 112);
+    }
 };
 
 /// An event of the timeline with its fields as slices, which stay valid
@@ -175,6 +204,7 @@ pub fn deinit(timeline: *Timeline, gpa: Allocator) void {
     timeline.items.deinit(gpa);
     timeline.bytes.deinit(gpa);
     timeline.page.deinit(gpa);
+    timeline.devices.deinit(gpa);
     timeline.* = undefined;
 }
 
@@ -201,7 +231,7 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
         .id = item.id.slice(b),
         .type = item.type.slice(b),
         .sender = item.sender.slice(b),
-        .state_key = if (item.has_state_key) item.state_key.slice(b) else null,
+        .state_key = item.state_key.sliceOptional(b),
         .content = item.content.slice(b),
         .transaction_id = item.transaction_id.slice(b),
         .origin_server_ts = item.origin_server_ts,
@@ -215,7 +245,7 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
         .is_redacted = item.is_redacted,
         .encryption = item.encryption,
         .plaintext = item.plaintext.slice(b),
-        .sender_device = if (item.sender_device.len != 0) item.sender_device.slice(b) else null,
+        .sender_device = if (item.sender_device.unwrap()) |i| timeline.devices.items[i].slice(b) else null,
         .failure = item.failure,
         .withheld = item.withheld,
     };
@@ -225,6 +255,7 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
 pub fn clear(timeline: *Timeline) void {
     timeline.items.clearRetainingCapacity();
     timeline.bytes.clearRetainingCapacity();
+    timeline.devices.clearRetainingCapacity();
 }
 
 /// Adds `e` as the newest event, with what it decrypted to when it came
@@ -254,9 +285,9 @@ pub fn prepend(timeline: *Timeline, gpa: Allocator, events: []const Event, relat
 /// session it waited for came, and the relation its decrypted content
 /// declares, when it declares one.
 pub fn setDecrypted(timeline: *Timeline, gpa: Allocator, index: usize, decryption: Clear, relation: ?Relation) Allocator.Error!void {
+    const device = try timeline.internDevice(gpa, decryption.sender_device);
     const base = timeline.bytes.items.len;
     try timeline.bytes.appendSlice(gpa, decryption.plaintext);
-    const device = try timeline.copy(gpa, decryption.sender_device orelse "");
     const item = &timeline.items.items[index];
     item.plaintext = .{ .start = @intCast(base), .len = @intCast(decryption.plaintext.len) };
     item.sender_device = device;
@@ -276,6 +307,49 @@ pub fn setDecrypted(timeline: *Timeline, gpa: Allocator, index: usize, decryptio
 /// `index` waits for.
 pub fn setWithheld(timeline: *Timeline, index: usize, withheld: Withheld) void {
     timeline.items.items[index].withheld = withheld;
+}
+
+/// Records that the decrypted event at `index` came from the device
+/// `device_id`, which the client learnt after it decrypted.
+pub fn setDevice(timeline: *Timeline, gpa: Allocator, index: usize, device_id: []const u8) Allocator.Error!void {
+    timeline.items.items[index].sender_device = try timeline.internDevice(gpa, device_id);
+}
+
+/// Records that the event at `index` will never decrypt, for `failure`,
+/// and forgets what it decrypted to: its `type` and `content` are those of
+/// `e`, the event as it came, whose fields are slices of the item's `raw`.
+pub fn setFailed(timeline: *Timeline, gpa: Allocator, index: usize, failure: Failure, e: Event) Allocator.Error!void {
+    const raw_span = timeline.items.items[index].raw;
+    const raw = raw_span.slice(timeline.bytes.items);
+    // Both are found in the raw bytes before either copy, which may move
+    // them; a field with escapes lives in the reader's arena and is copied.
+    const type_at = offsetIn(raw, e.type);
+    const content_at = offsetIn(raw, e.content);
+    const type_span: Span = if (type_at) |at| .{ .start = raw_span.start + at, .len = @intCast(e.type.len) } else try timeline.copy(gpa, e.type);
+    const content_span: Span = if (content_at) |at| .{ .start = raw_span.start + at, .len = @intCast(e.content.len) } else try timeline.copy(gpa, e.content);
+    const item = &timeline.items.items[index];
+    item.type = type_span;
+    item.content = content_span;
+    item.plaintext = .{};
+    item.sender_device = .unknown;
+    item.encryption = .failed;
+    item.failure = failure;
+}
+
+/// Where `field` starts in `raw`, when it is a slice of it.
+fn offsetIn(raw: []const u8, field: []const u8) ?u32 {
+    const r = @intFromPtr(raw.ptr);
+    const f = @intFromPtr(field.ptr);
+    if (f < r or f + field.len > r + raw.len) return null;
+    return @intCast(f - r);
+}
+
+/// The span of a copy of `s` at the end of `bytes`.
+fn copy(timeline: *Timeline, gpa: Allocator, s: []const u8) Allocator.Error!Span {
+    if (s.len == 0) return .{};
+    const start = timeline.bytes.items.len;
+    try timeline.bytes.appendSlice(gpa, s);
+    return .{ .start = @intCast(start), .len = @intCast(s.len) };
 }
 
 /// Adds a message this client is about to send, with no event id yet.
@@ -305,21 +379,20 @@ pub fn appendLocal(timeline: *Timeline, gpa: Allocator, transaction_id: []const 
         .id = .{},
         .type = type_span,
         .sender = sender_span,
-        .state_key = .{},
+        .state_key = .absent,
         .content = .{ .start = @intCast(content_start), .len = @intCast(content.len) },
         .transaction_id = txn_span,
         .relation_event_id = .{},
         .relation_key = .{},
         .plaintext = .{},
-        .sender_device = .{},
         .origin_server_ts = now_ms,
         .position = .{},
+        .sender_device = .unknown,
         .relation_kind = .none,
         .send_state = .sending,
         .encryption = .none,
         .failure = .none,
         .withheld = .none,
-        .has_state_key = false,
         .is_redacted = false,
     });
 }
@@ -385,7 +458,7 @@ pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted_raw: [
     item.content = .{ .start = @intCast(start + redacted_raw.len), .len = 2 };
     item.relation_kind = .none;
     item.plaintext = .{};
-    item.sender_device = .{};
+    item.sender_device = .unknown;
     // What it decrypted to is gone with the rest of it.
     if (item.encryption != .none) item.encryption = .failed;
     item.is_redacted = true;
@@ -394,6 +467,7 @@ pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted_raw: [
 /// Copies `e`, and what it decrypted to, into `bytes`, and returns its
 /// item. The relation's strings are slices of either.
 fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, position: Position, decryption: Clear) Allocator.Error!Item {
+    const device: Device = if (decryption.encryption == .decrypted) try timeline.internDevice(gpa, decryption.sender_device) else .unknown;
     const base = timeline.bytes.items.len;
     try timeline.bytes.appendSlice(gpa, e.raw);
     var item: Item = .{
@@ -401,21 +475,20 @@ fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, posi
         .id = try timeline.spanOf(gpa, base, e.raw, e.id),
         .type = undefined,
         .sender = try timeline.spanOf(gpa, base, e.raw, e.sender),
-        .state_key = if (e.state_key) |k| try timeline.spanOf(gpa, base, e.raw, k) else .{},
+        .state_key = if (e.state_key) |k| try timeline.spanOf(gpa, base, e.raw, k) else .absent,
         .content = undefined,
         .transaction_id = if (e.transaction_id) |t| try timeline.spanOf(gpa, base, e.raw, t) else .{},
         .relation_event_id = undefined,
         .relation_key = undefined,
         .plaintext = .{},
-        .sender_device = .{},
         .origin_server_ts = e.origin_server_ts,
         .position = position,
+        .sender_device = device,
         .relation_kind = relation.kind,
         .send_state = .remote,
         .encryption = decryption.encryption,
         .failure = decryption.failure,
         .withheld = decryption.withheld,
-        .has_state_key = e.state_key != null,
         .is_redacted = e.is_redacted,
     };
     if (decryption.encryption == .decrypted) {
@@ -424,7 +497,6 @@ fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, posi
         item.plaintext = .{ .start = @intCast(clear_base), .len = @intCast(decryption.plaintext.len) };
         item.type = try timeline.spanOf(gpa, clear_base, decryption.plaintext, decryption.type);
         item.content = try timeline.spanOf(gpa, clear_base, decryption.plaintext, decryption.content);
-        item.sender_device = try timeline.copy(gpa, decryption.sender_device orelse "");
     } else {
         item.type = try timeline.spanOf(gpa, base, e.raw, e.type);
         item.content = try timeline.spanOf(gpa, base, e.raw, e.content);
@@ -448,12 +520,25 @@ fn spanOfEither(timeline: *Timeline, gpa: Allocator, base: usize, raw: []const u
     return timeline.spanOf(gpa, base, raw, field);
 }
 
-/// The span of a copy of `s` at the end of `bytes`.
-fn copy(timeline: *Timeline, gpa: Allocator, s: []const u8) Allocator.Error!Span {
-    if (s.len == 0) return .{};
+/// The place of `device_id` in `devices`, which it joins when it is new,
+/// or `unknown` for null. A room's events come from few devices, and most
+/// often from one the timeline met lately, so the search starts there.
+fn internDevice(timeline: *Timeline, gpa: Allocator, device_id: ?[]const u8) Allocator.Error!Device {
+    const id = device_id orelse return .unknown;
+    if (id.len == 0) return .unknown;
+    const b = timeline.bytes.items;
+    var i = timeline.devices.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (std.mem.eql(u8, timeline.devices.items[i].slice(b), id)) return @fromBackingInt(@intCast(i));
+    }
+    // A timeline that met as many devices as an index holds names no more.
+    if (timeline.devices.items.len >= @backingInt(Device.unknown)) return .unknown;
+    try timeline.devices.ensureUnusedCapacity(gpa, 1);
     const start = timeline.bytes.items.len;
-    try timeline.bytes.appendSlice(gpa, s);
-    return .{ .start = @intCast(start), .len = @intCast(s.len) };
+    try timeline.bytes.appendSlice(gpa, id);
+    timeline.devices.appendAssumeCapacity(.{ .start = @intCast(start), .len = @intCast(id.len) });
+    return @fromBackingInt(@intCast(timeline.devices.items.len - 1));
 }
 
 /// The span of `field`, a slice of `raw` when it has no escapes, which is
@@ -529,4 +614,39 @@ test setDecrypted {
     try std.testing.expectEqualStrings("{\"body\":\"hi\"}", got.content);
     try std.testing.expectEqualStrings(raw, got.raw);
     try std.testing.expectEqualStrings(plaintext, got.plaintext);
+
+    // A second event from the device takes no second copy of its id.
+    const bytes_before = timeline.bytes.items.len;
+    try timeline.append(gpa, e, .{}, .{ .chunk = 1, .index = 1 }, .{ .encryption = .decrypted, .plaintext = plaintext, .type = plaintext[9..23], .content = plaintext[35..48], .sender_device = "DEVICE" });
+    try std.testing.expectEqual(bytes_before + raw.len + plaintext.len, timeline.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 1), timeline.devices.items.len);
+}
+
+test setDevice {
+    const gpa = std.testing.allocator;
+    var timeline: Timeline = .empty;
+    defer timeline.deinit(gpa);
+    const raw = "{\"event_id\":\"$e\",\"type\":\"m.room.encrypted\",\"content\":{\"ciphertext\":\"x\"}}";
+    const content_start = std.mem.find(u8, raw, "{\"ciphertext").?;
+    const e: Event = .{ .raw = raw, .id = raw[13..15], .type = raw[25..41], .content = raw[content_start .. raw.len - 1] };
+    const plaintext = "{\"type\":\"m.room.message\",\"content\":{\"body\":\"hi\"},\"room_id\":\"!r\"}";
+    const decrypted: Clear = .{ .encryption = .decrypted, .plaintext = plaintext, .type = plaintext[9..23], .content = plaintext[35..48] };
+    try timeline.append(gpa, e, .{}, .{ .chunk = 1 }, decrypted);
+    try timeline.append(gpa, e, .{}, .{ .chunk = 1, .index = 1 }, decrypted);
+    try std.testing.expectEqual(null, timeline.get(0).sender_device);
+
+    // The device of the first event is learnt later.
+    try timeline.setDevice(gpa, 0, "LATER");
+    try std.testing.expectEqualStrings("LATER", timeline.get(0).sender_device.?);
+    try std.testing.expectEqualStrings("m.room.message", timeline.get(0).type);
+
+    // The second turns out forged: it shows as it came, and failed.
+    try timeline.setFailed(gpa, 1, .mismatched, e);
+    const failed = timeline.get(1);
+    try std.testing.expectEqual(Encryption.failed, failed.encryption);
+    try std.testing.expectEqual(Failure.mismatched, failed.failure);
+    try std.testing.expectEqualStrings("m.room.encrypted", failed.type);
+    try std.testing.expectEqualStrings("{\"ciphertext\":\"x\"}", failed.content);
+    try std.testing.expectEqual(null, failed.sender_device);
+    try std.testing.expectEqualStrings("", failed.plaintext);
 }
