@@ -1329,6 +1329,567 @@ test "a late room key for a room whose timeline is not in memory raises decrypte
     try expectEqualStrings("while you were out", try lastDecryptedBody(vault, arena.allocator()));
 }
 
+// Media: downloads through the cache on disk, uploads of each kind of
+// file message, and encrypted attachments.
+
+/// The path of a media cache named `name` in `tmp`, in `buffer`.
+fn cachePath(tmp: *const std.testing.TmpDir, name: []const u8, buffer: []u8) ![]const u8 {
+    return std.mem.print(buffer, ".zig-cache/tmp/{s}/{s}.media", .{ tmp.sub_path, name });
+}
+
+fn mediaRequests(s: *Server) u32 {
+    _ = s.hs.lock();
+    defer s.hs.unlock();
+    return s.hs.media_requests;
+}
+
+test "a download, a thumbnail, and a download the cache serves" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{ .media_cache_path = try cachePath(&tmp, "alice", &path_buffer) });
+    defer c.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+
+    const first = try c.download("mxc://fake.local/rose", &out.writer);
+    try expect(!first.is_cached);
+    try expectEqualStrings("image/png", first.content_type);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nrose pixels", out.written());
+    out.clearRetainingCapacity();
+    const thumbnail = try c.downloadThumbnail("mxc://fake.local/rose", .{ .width = 32, .height = 32, .method = .crop }, &out.writer);
+    try expect(!thumbnail.is_cached);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nsmall rose", out.written());
+    try expectEqual(@as(u32, 2), mediaRequests(s));
+
+    // Both again, from disk: the server is asked nothing.
+    out.clearRetainingCapacity();
+    const again = try c.download("mxc://fake.local/rose", &out.writer);
+    try expect(again.is_cached);
+    try expectEqualStrings("image/png", again.content_type);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nrose pixels", out.written());
+    out.clearRetainingCapacity();
+    const small = try c.downloadThumbnail("mxc://fake.local/rose", .{ .width = 32, .height = 32, .method = .crop }, &out.writer);
+    try expect(small.is_cached);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nsmall rose", out.written());
+    try expectEqual(@as(u32, 2), mediaRequests(s));
+    // Another size or method is another thumbnail.
+    out.clearRetainingCapacity();
+    _ = try c.downloadThumbnail("mxc://fake.local/rose", .{ .width = 32, .height = 32 }, &out.writer);
+    try expectEqual(@as(u32, 3), mediaRequests(s));
+
+    // Into a caller's buffer of the right size, from the cache.
+    var buffer: [19]u8 = undefined;
+    var fixed: std.Io.Writer = .fixed(&buffer);
+    _ = try c.download("mxc://fake.local/rose", &fixed);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nrose pixels", fixed.buffered());
+    // A buffer too small fails.
+    var tiny: [4]u8 = undefined;
+    var tiny_writer: std.Io.Writer = .fixed(&tiny);
+    try std.testing.expectError(error.WriteFailed, c.download("mxc://fake.local/rose", &tiny_writer));
+
+    // A client that opens the same cache later finds the files there.
+    var later = try s.client(.{ .media_cache_path = try cachePath(&tmp, "alice", &path_buffer) });
+    defer later.deinit();
+    try later.login(.{ .user = "alice", .password = "wonderland" });
+    out.clearRetainingCapacity();
+    try expect((try later.download("mxc://fake.local/rose", &out.writer)).is_cached);
+    try expectEqual(@as(u32, 3), mediaRequests(s));
+}
+
+test "a cache past its limit drops the file used longest ago" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const bytes: [1000]u8 = @splat('x');
+        for ([_][]const u8{ "one", "two", "three" }) |id| try world.addMedia(id, "application/octet-stream", &bytes);
+    }
+    var path_buffer: [256]u8 = undefined;
+    var c: matrix.Client = undefined;
+    // Room for two files and their headers, not three.
+    try s.aliceClient(&c, .{ .media_cache_path = try cachePath(&tmp, "alice", &path_buffer), .media_cache_max_bytes = 2100 });
+    defer c.deinit();
+    var sink: std.Io.Writer.Discarding = .init(&.{});
+    _ = try c.download("mxc://fake.local/one", &sink.writer);
+    _ = try c.download("mxc://fake.local/two", &sink.writer);
+    // Using the first makes the second the oldest.
+    try expect((try c.download("mxc://fake.local/one", &sink.writer)).is_cached);
+    _ = try c.download("mxc://fake.local/three", &sink.writer);
+    try expectEqual(@as(u32, 3), mediaRequests(s));
+    try expect((try c.download("mxc://fake.local/one", &sink.writer)).is_cached);
+    try expect((try c.download("mxc://fake.local/three", &sink.writer)).is_cached);
+    try expect(!(try c.download("mxc://fake.local/two", &sink.writer)).is_cached);
+    try expectEqual(@as(u32, 4), mediaRequests(s));
+    // A file larger than the whole cache streams through and is not kept.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const big: [3000]u8 = @splat('y');
+        try world.addMedia("big", "application/octet-stream", &big);
+    }
+    try expectEqual(@as(u64, 3000), (try c.download("mxc://fake.local/big", &sink.writer)).size);
+    try expect(!(try c.download("mxc://fake.local/big", &sink.writer)).is_cached);
+}
+
+test "a server that lacks the authenticated media API is asked on the old routes" {
+    const s = try Server.start();
+    defer s.stop();
+    s.hs.is_legacy_media = true;
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    _ = try c.download("mxc://fake.local/rose", &out.writer);
+    try expect(c.has_legacy_media);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nrose pixels", out.written());
+    out.clearRetainingCapacity();
+    _ = try c.downloadThumbnail("mxc://fake.local/rose", .{ .width = 8, .height = 8 }, &out.writer);
+    try expectEqualStrings("\x89PNG\r\n\x1a\nsmall rose", out.written());
+    try expectEqual(@as(?u64, 100 * 1024 * 1024), (try c.mediaConfig()).upload_size);
+
+    // A server with both is asked on the new ones.
+    var d: matrix.Client = undefined;
+    s.hs.is_legacy_media = false;
+    try s.aliceClient(&d, .{});
+    defer d.deinit();
+    try expectEqual(@as(?u64, 100 * 1024 * 1024), (try d.mediaConfig()).upload_size);
+    try expect(!d.has_legacy_media);
+}
+
+test "an upload of each kind of file message" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    const garden = c.getRoom(garden_id).?;
+    const kinds = [_]matrix.Client.MediaKind{ .image, .file, .video, .audio };
+    const msgtypes = [_][]const u8{ "m.image", "m.file", "m.video", "m.audio" };
+    const types = [_][]const u8{ "image/png", "application/pdf", "video/webm", "audio/ogg" };
+    for (kinds, msgtypes, types, 0..) |kind, msgtype, content_type, i| {
+        var bytes: [5000]u8 = undefined;
+        for (&bytes, 0..) |*b, j| b.* = @truncate(j * 7 + i);
+        var reader: std.Io.Reader = .fixed(&bytes);
+        var thumbnail_reader: std.Io.Reader = .fixed("thumb");
+        const has_thumbnail = kind == .image or kind == .video;
+        _ = try c.sendMedia(garden, .{
+            .kind = kind,
+            .body = msgtypes[i],
+            .filename = "the-file.bin",
+            .content_type = content_type,
+            .reader = &reader,
+            .size = bytes.len,
+            .width = if (has_thumbnail) 640 else null,
+            .height = if (has_thumbnail) 480 else null,
+            .duration_ms = if (kind == .video or kind == .audio) 1500 else null,
+            .thumbnail = if (has_thumbnail) .{ .reader = &thumbnail_reader, .size = 5, .width = 64, .height = 48 } else null,
+        }, .{});
+        _ = try c.sync(.{});
+        const entry = garden.timeline.last().?;
+        try expectEqualStrings(msgtype, (try matrix.json.findString(entry.content, &.{"msgtype"}, a)).?);
+        try expectEqualStrings(msgtype, (try matrix.json.findString(entry.content, &.{"body"}, a)).?);
+        try expectEqualStrings("the-file.bin", (try matrix.json.findString(entry.content, &.{"filename"}, a)).?);
+        try expectEqualStrings(content_type, (try matrix.json.findString(entry.content, &.{ "info", "mimetype" }, a)).?);
+        try expectEqual(@as(?u64, bytes.len), try matrix.json.findInt(u64, entry.content, &.{ "info", "size" }, a));
+        const url = (try matrix.json.findString(entry.content, &.{"url"}, a)).?;
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        const got = try c.download(url, &out.writer);
+        try expectEqualStrings(content_type, got.content_type);
+        try std.testing.expectEqualSlices(u8, &bytes, out.written());
+        if (has_thumbnail) {
+            try expectEqual(@as(?u64, 640), try matrix.json.findInt(u64, entry.content, &.{ "info", "w" }, a));
+            try expectEqual(@as(?u64, 48), try matrix.json.findInt(u64, entry.content, &.{ "info", "thumbnail_info", "h" }, a));
+            const thumbnail_url = (try matrix.json.findString(entry.content, &.{ "info", "thumbnail_url" }, a)).?;
+            out.clearRetainingCapacity();
+            _ = try c.download(thumbnail_url, &out.writer);
+            try expectEqualStrings("thumb", out.written());
+        } else {
+            try expectEqual(@as(?[]const u8, null), try matrix.json.findString(entry.content, &.{ "info", "thumbnail_url" }, a));
+        }
+        if (kind == .video or kind == .audio) {
+            try expectEqual(@as(?u64, 1500), try matrix.json.findInt(u64, entry.content, &.{ "info", "duration" }, a));
+        }
+    }
+    // A reader shorter than the size it claims fails the upload.
+    var short: std.Io.Reader = .fixed("abc");
+    try std.testing.expectError(error.EndOfStream, c.upload(&short, 10, .{}));
+}
+
+/// The content of the newest event of `room`, which must have decrypted.
+fn lastDecryptedContent(room: *const matrix.Room) ![]const u8 {
+    const entry = room.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
+    return entry.content;
+}
+
+/// The `EncryptedFile` at `path` of `content`.
+fn encryptedFileAt(content: []const u8, path: []const []const u8, arena: std.mem.Allocator) !matrix.media.EncryptedFile {
+    var nesting: matrix.json.Nesting = .{};
+    var r = nesting.reader(content, arena);
+    try r.beginObject();
+    var rest = path;
+    while (try r.nextKey()) |key| {
+        if (!std.mem.eql(u8, key, rest[0])) {
+            try r.skip();
+            continue;
+        }
+        if (rest.len == 1) return matrix.media.EncryptedFile.read(&r);
+        rest = rest[1..];
+        try r.beginObject();
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "an encrypted attachment that one client sends, another reads" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var path_buffer: [256]u8 = undefined;
+    var b = try s.client(.{ .pickle_key = "bob", .media_cache_path = try cachePath(&tmp, "bob", &path_buffer) });
+    defer b.deinit();
+    try b.login(.{ .user = "bob", .password = "builder" });
+    _ = try b.sync(.{});
+
+    var picture: [70_000]u8 = undefined;
+    for (&picture, 0..) |*byte, i| byte.* = @truncate((i *% 2654435761) >> 13);
+    var reader: std.Io.Reader = .fixed(&picture);
+    var thumbnail_reader: std.Io.Reader = .fixed("a small picture");
+    _ = try a.sendMedia(a.getRoom(vault_id).?, .{
+        .kind = .image,
+        .body = "secret.png",
+        .content_type = "image/png",
+        .reader = &reader,
+        .size = picture.len,
+        .width = 100,
+        .height = 100,
+        .thumbnail = .{ .reader = &thumbnail_reader, .size = 15, .content_type = "image/png" },
+    }, .{});
+    _ = try b.sync(.{});
+    const content = try lastDecryptedContent(b.getRoom(vault_id).?);
+    try expectEqual(@as(?[]const u8, null), try matrix.json.findString(content, &.{"url"}, arena.allocator()));
+    const file = try encryptedFileAt(content, &.{"file"}, arena.allocator());
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try expect(!(try b.downloadEncrypted(&file, &out.writer)).is_cached);
+    try std.testing.expectEqualSlices(u8, &picture, out.written());
+    // The second time, from the cache, checked again.
+    out.clearRetainingCapacity();
+    try expect((try b.downloadEncrypted(&file, &out.writer)).is_cached);
+    try std.testing.expectEqualSlices(u8, &picture, out.written());
+    const thumbnail = try encryptedFileAt(content, &.{ "info", "thumbnail_file" }, arena.allocator());
+    out.clearRetainingCapacity();
+    _ = try b.downloadEncrypted(&thumbnail, &out.writer);
+    try expectEqualStrings("a small picture", out.written());
+    // The same through the message, which names its files.
+    const vault = b.getRoom(vault_id).?;
+    out.clearRetainingCapacity();
+    // The server holds only ciphertext, so the type is the message's.
+    try expectEqualStrings("image/png", (try b.downloadEventMedia(vault, vault.timeline.len() - 1, .{ .width = 32, .height = 32 }, &out.writer)).content_type);
+    try expectEqualStrings("a small picture", out.written());
+    out.clearRetainingCapacity();
+    try expectEqualStrings("image/png", (try b.downloadEventMedia(vault, vault.timeline.len() - 1, null, &out.writer)).content_type);
+    try std.testing.expectEqualSlices(u8, &picture, out.written());
+    try std.testing.expectError(error.NotFound, b.downloadEventMedia(vault, 0, null, &out.writer));
+
+    // The server holds only ciphertext, and no name or type.
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    const id = file.url["mxc://fake.local/".len..];
+    const stored = world.findMedia(id).?;
+    try expectEqual(picture.len, stored.bytes.len);
+    try expect(!std.mem.eql(u8, &picture, stored.bytes));
+    try expectEqualStrings("application/octet-stream", stored.content_type);
+}
+
+test "an attachment whose hash does not match is refused, and no plaintext comes out" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{ .media_cache_path = try cachePath(&tmp, "alice", &path_buffer) });
+    defer c.deinit();
+    const piece = "the plaintext that must never come out ";
+    const secret: [piece.len * 100]u8 = comptime blk: {
+        var bytes: [piece.len * 100]u8 = undefined;
+        for (0..100) |i| bytes[i * piece.len ..][0..piece.len].* = piece.*;
+        break :blk bytes;
+    };
+    var reader: std.Io.Reader = .fixed(&secret);
+    const uploaded = try c.uploadEncrypted(&reader, secret.len);
+    var url_buffer: [128]u8 = undefined;
+    var file = uploaded;
+    file.url = try std.mem.print(&url_buffer, "{s}", .{uploaded.url});
+
+    // A server that changed one byte.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const stored = world.findMedia(file.url["mxc://fake.local/".len..]).?;
+        @constCast(stored.bytes)[100] ^= 1;
+    }
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try std.testing.expectError(error.HashMismatch, c.downloadEncrypted(&file, &out.writer));
+    try expectEqual(@as(usize, 0), out.written().len);
+    // Nothing was kept: the next try asks the server again.
+    try std.testing.expectError(error.HashMismatch, c.downloadEncrypted(&file, &out.writer));
+    try expectEqual(@as(u32, 2), mediaRequests(s));
+    try expectEqual(@as(usize, 0), out.written().len);
+
+    // A cached file changed on disk is refused too.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const stored = world.findMedia(file.url["mxc://fake.local/".len..]).?;
+        @constCast(stored.bytes)[100] ^= 1;
+    }
+    _ = try c.downloadEncrypted(&file, &out.writer);
+    try std.testing.expectEqualStrings(&secret, out.written());
+    out.clearRetainingCapacity();
+    var key_buffer: [256]u8 = undefined;
+    const name = matrix.media.Cache.nameOf(try std.mem.print(&key_buffer, "download {s}", .{file.url}));
+    {
+        const dir = try c.media_cache.directory();
+        const cached = try dir.openFile(io, &name, .{ .mode = .read_write });
+        defer cached.close(io);
+        try cached.writePositionalAll(io, "!", 200);
+    }
+    try std.testing.expectError(error.HashMismatch, c.downloadEncrypted(&file, &out.writer));
+    try expectEqual(@as(usize, 0), out.written().len);
+}
+
+// Push rules: what each event of a sync decides, and the counts of each
+// room.
+
+/// Adds an event of `sender` to `room_id` on the server, and returns its id.
+fn addEvent(s: *Server, room_id: []const u8, new: fake.World.NewEvent, id: *[64]u8) ![]const u8 {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    const e = try world.addEvent(world.findRoom(room_id).?, new);
+    @memcpy(id[0..e.id.len], e.id);
+    return id[0..e.id.len];
+}
+
+/// What the push rules decided for the event `event_id` of `room_id`.
+fn actionsOf(c: *matrix.Client, room_id: []const u8, event_id: []const u8) !matrix.push.Actions {
+    const r = c.getRoom(room_id).?;
+    for (0..r.timeline.len()) |i| {
+        if (std.mem.eql(u8, r.timeline.get(i).id, event_id)) return c.pushActions(r, i);
+    }
+    return error.TestUnexpectedResult;
+}
+
+const Decision = struct { notify: bool, highlight: bool = false, sound: ?[]const u8 = null };
+
+fn expectDecision(expected: Decision, actual: matrix.push.Actions) !void {
+    try expectEqual(expected.notify, actual.notify);
+    try expectEqual(expected.highlight, actual.highlight);
+    if (expected.sound) |sound| try expectEqualStrings(sound, actual.sound orelse "(none)") else try expectEqual(@as(?[]const u8, null), actual.sound);
+}
+
+test "each default rule decides the events of a sync, and each room counts them" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    const Case = struct { room: []const u8, event: fake.World.NewEvent, decision: Decision };
+    const cases = [_]Case{
+        // `.m.rule.room_one_to_one`, in the chat of two.
+        .{ .room = chat_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"hi there\"}" }, .decision = .{ .notify = true, .sound = "default" } },
+        // `.m.rule.suppress_notices`.
+        .{ .room = chat_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.notice\",\"body\":\"a bot says\"}" }, .decision = .{ .notify = false } },
+        // `.m.rule.roomnotif`, from bob, whose power level allows it.
+        .{ .room = chat_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"@room look\"}" }, .decision = .{ .notify = true, .highlight = true } },
+        // `.m.rule.is_room_mention`.
+        .{ .room = chat_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"look\",\"m.mentions\":{\"room\":true}}" }, .decision = .{ .notify = true, .highlight = true } },
+        // `.m.rule.reaction`.
+        .{ .room = chat_id, .event = .{ .type = "m.reaction", .sender = bob, .content = "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":\"$x\",\"key\":\"y\"}}" }, .decision = .{ .notify = false } },
+        // `.m.rule.suppress_edits`.
+        .{ .room = chat_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"* hi\",\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"$x\"}}" }, .decision = .{ .notify = false } },
+        // `.m.rule.room.server_acl`.
+        .{ .room = chat_id, .event = .{ .type = "m.room.server_acl", .sender = bob, .state_key = "", .content = "{\"allow\":[\"*\"]}" }, .decision = .{ .notify = false } },
+        // `.m.rule.member_event`, in the garden, so that the chat stays a
+        // room of two.
+        .{ .room = garden_id, .event = .{ .type = "m.room.member", .sender = bob, .state_key = "@dave:fake.local", .content = "{\"membership\":\"invite\"}" }, .decision = .{ .notify = false } },
+        // `.m.rule.call`.
+        .{ .room = chat_id, .event = .{ .type = "m.call.invite", .sender = bob, .content = "{\"call_id\":\"1\",\"version\":1}" }, .decision = .{ .notify = true, .sound = "ring" } },
+        // `.m.rule.tombstone`.
+        .{ .room = chat_id, .event = .{ .type = "m.room.tombstone", .sender = bob, .state_key = "", .content = "{\"body\":\"moved\",\"replacement_room\":\"!new:fake.local\"}" }, .decision = .{ .notify = true, .highlight = true } },
+        // `.m.rule.message`, in the garden of three.
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"garden talk\"}" }, .decision = .{ .notify = true } },
+        // `.m.rule.contains_display_name`, which matches a whole word.
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"hey Alice!\"}" }, .decision = .{ .notify = true, .highlight = true, .sound = "default" } },
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"malice\"}" }, .decision = .{ .notify = true } },
+        // `.m.rule.is_user_mention`.
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"hello\",\"m.mentions\":{\"user_ids\":[\"@alice:fake.local\"]}}" }, .decision = .{ .notify = true, .highlight = true, .sound = "default" } },
+        // `m.mentions` turns off the rules that read the body.
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"hey alice\",\"m.mentions\":{}}" }, .decision = .{ .notify = true } },
+        // `@room` from carol, whose power level does not allow it.
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = carol, .content = "{\"msgtype\":\"m.text\",\"body\":\"@room look\"}" }, .decision = .{ .notify = true } },
+        // The user's own events never notify.
+        .{ .room = garden_id, .event = .{ .type = "m.room.message", .sender = alice, .content = "{\"msgtype\":\"m.text\",\"body\":\"alice here\"}" }, .decision = .{ .notify = false } },
+    };
+    var ids: [cases.len][64]u8 = undefined;
+    var id_slices: [cases.len][]const u8 = undefined;
+    for (cases, 0..) |case, i| id_slices[i] = try addEvent(s, case.room, case.event, &ids[i]);
+    // After alice's own event, bob says her name once more.
+    var last_id: [64]u8 = undefined;
+    _ = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"alice?\"}" }, &last_id);
+    _ = try c.sync(.{});
+    for (cases, id_slices) |case, id| {
+        expectDecision(case.decision, try actionsOf(&c, case.room, id)) catch |err| {
+            std.debug.print("the event {s} of {s} decided wrong\n", .{ case.event.content, case.room });
+            return err;
+        };
+    }
+    // `.m.rule.encrypted_room_one_to_one`: the vault's event that the
+    // client without keys cannot decrypt.
+    const vault = c.getRoom(vault_id).?;
+    try expectDecision(.{ .notify = true, .sound = "default" }, try c.pushActions(vault, vault.timeline.len() - 1));
+
+    // The chat counts what notified since the user last read it, which is
+    // never: "hi alice", which says her name, and the five of the cases
+    // above that notify, three of which highlight.
+    const chat = c.getRoom(chat_id).?;
+    try expectEqual(@as(u32, 6), chat.push_notification_count);
+    try expectEqual(@as(u32, 4), chat.push_highlight_count);
+    // The garden counts after alice's own event: one, which highlights.
+    const garden = c.getRoom(garden_id).?;
+    try expectEqual(@as(u32, 1), garden.push_notification_count);
+    try expectEqual(@as(u32, 1), garden.push_highlight_count);
+    // Beside the server's own counts.
+    try expectEqual(@as(u32, 4), garden.notification_count);
+
+    // A read receipt of alice's for the newest event clears the count.
+    _ = try c.sendReadReceipt(chat, chat.timeline.last().?.id);
+    _ = try c.sync(.{});
+    try expectEqual(@as(u32, 0), chat.push_notification_count);
+    try expectEqual(@as(u32, 0), chat.push_highlight_count);
+}
+
+test "a room rule, a sender rule, and rules the user changes" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    var id: [64]u8 = undefined;
+
+    // A room rule that silences the garden.
+    try c.setPushRule(.room, garden_id, "{\"actions\":[]}", .{});
+    // A sender rule that rings for carol.
+    try c.setPushRule(.sender, carol, "{\"actions\":[\"notify\",{\"set_tweak\":\"sound\",\"value\":\"ring\"}]}", .{});
+    // A content rule of the user's: "pizza" highlights.
+    try c.setPushRule(.content, "pizza", "{\"pattern\":\"pizza\",\"actions\":[\"notify\",{\"set_tweak\":\"highlight\"}]}", .{});
+    _ = try c.sync(.{});
+    const quiet = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"shh\"}" }, &id);
+    _ = try c.sync(.{});
+    try expectDecision(.{ .notify = false }, try actionsOf(&c, garden_id, quiet));
+    var id2: [64]u8 = undefined;
+    const ring = try addEvent(s, party_id, .{ .type = "m.room.message", .sender = carol, .content = "{\"msgtype\":\"m.text\",\"body\":\"come over\"}" }, &id2);
+    _ = ring;
+    var id3: [64]u8 = undefined;
+    // Carol in the chat, which alice is in, rings.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.join(world.findRoom(chat_id).?, carol);
+    }
+    const rings = try addEvent(s, chat_id, .{ .type = "m.room.message", .sender = carol, .content = "{\"msgtype\":\"m.text\",\"body\":\"ding\"}" }, &id3);
+    var id4: [64]u8 = undefined;
+    const pizza = try addEvent(s, chat_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"Pizza tonight?\"}" }, &id4);
+    _ = try c.sync(.{});
+    try expectDecision(.{ .notify = true, .sound = "ring" }, try actionsOf(&c, chat_id, rings));
+    try expectDecision(.{ .notify = true, .highlight = true }, try actionsOf(&c, chat_id, pizza));
+
+    // The user changes the pizza rule's actions, then turns it off, then
+    // removes it, and each change decides the next event.
+    try c.setPushRuleActions(.content, "pizza", "[\"notify\",{\"set_tweak\":\"sound\",\"value\":\"chime\"}]");
+    _ = try c.sync(.{});
+    var id5: [64]u8 = undefined;
+    const chime = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"pizza here too\"}" }, &id5);
+    _ = try c.sync(.{});
+    // The content rule comes before the room rule.
+    try expectDecision(.{ .notify = true, .sound = "chime" }, try actionsOf(&c, garden_id, chime));
+    try c.setPushRuleEnabled(.content, "pizza", false);
+    _ = try c.sync(.{});
+    var id6: [64]u8 = undefined;
+    const off = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"pizza again\"}" }, &id6);
+    _ = try c.sync(.{});
+    try expectDecision(.{ .notify = false }, try actionsOf(&c, garden_id, off));
+    try c.deletePushRule(.content, "pizza");
+    try c.deletePushRule(.room, garden_id);
+    _ = try c.sync(.{});
+    var id7: [64]u8 = undefined;
+    const back = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"pizza\"}" }, &id7);
+    _ = try c.sync(.{});
+    try expectDecision(.{ .notify = true }, try actionsOf(&c, garden_id, back));
+    try std.testing.expectError(error.NotFound, c.deletePushRule(.content, "pizza"));
+
+    // A default rule the user turned off, as the server sends it.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.setAccountData(null, alice, "m.push_rules",
+            \\{"global":{"override":[{"rule_id":".m.rule.suppress_notices","default":true,"enabled":false,"conditions":[{"kind":"event_match","key":"content.msgtype","pattern":"m.notice"}],"actions":[]}]}}
+        );
+    }
+    _ = try c.sync(.{});
+    var id8: [64]u8 = undefined;
+    const notice = try addEvent(s, chat_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.notice\",\"body\":\"a bot\"}" }, &id8);
+    _ = try c.sync(.{});
+    // The notice falls through to `.m.rule.message`; the chat has three
+    // members now.
+    try expectDecision(.{ .notify = true }, try actionsOf(&c, chat_id, notice));
+}
+
+test "an event that decrypts to a mention highlights" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: matrix.Client = undefined;
+    try startCryptoClient(s, &b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    const vault = a.getRoom(vault_id).?;
+    const before = vault.push_highlight_count;
+    _ = try b.sendEvent(b.getRoom(vault_id).?, "m.room.message", "{\"msgtype\":\"m.text\",\"body\":\"psst\",\"m.mentions\":{\"user_ids\":[\"@alice:fake.local\"]}}", .{});
+    _ = try b.sendText(b.getRoom(vault_id).?, "and hello alice", .{});
+    _ = try b.sendText(b.getRoom(vault_id).?, "and nothing", .{});
+    _ = try a.sync(.{});
+    const n = vault.timeline.len();
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault.timeline.get(n - 1).encryption);
+    // A mention by `m.mentions`, and by the display name in the body.
+    try expectDecision(.{ .notify = true, .highlight = true, .sound = "default" }, try a.pushActions(vault, n - 3));
+    try expectDecision(.{ .notify = true, .highlight = true, .sound = "default" }, try a.pushActions(vault, n - 2));
+    // The rest is a message in a room of two, as it decrypted to, not as
+    // `m.room.encrypted`.
+    try expectDecision(.{ .notify = true, .sound = "default" }, try a.pushActions(vault, n - 1));
+    try expectEqual(before + 2, vault.push_highlight_count);
+}
+
 test {
     _ = @import("trust_test.zig");
 }

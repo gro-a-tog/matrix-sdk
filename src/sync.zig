@@ -15,6 +15,7 @@ const Allocator = std.mem.Allocator;
 const json = @import("json.zig");
 const Event = @import("event.zig").Event;
 const Room = @import("Room.zig");
+const push = @import("push/root.zig");
 
 /// What one sync changed, which `Client.sync` returns. A view rebuilds for
 /// the rooms listed here, and in each only for what `what` names.
@@ -141,6 +142,9 @@ pub const RoomUpdate = struct {
     /// invite.
     state: []const Event = &.{},
     timeline: []const Event = &.{},
+    /// What the push rules read of each timeline event's content, which
+    /// the parser noted in passing: none of it for an encrypted event.
+    timeline_content: []const push.Content = &.{},
     /// Whether the server left events out between the previous sync and
     /// this timeline.
     is_limited: bool = false,
@@ -167,6 +171,7 @@ pub const Result = struct {
 pub const Parser = struct {
     state: std.ArrayList(Event) = .empty,
     timeline: std.ArrayList(Event) = .empty,
+    timeline_content: std.ArrayList(push.Content) = .empty,
     ephemeral: std.ArrayList(Event) = .empty,
     account_data: std.ArrayList(Event) = .empty,
     heroes: std.ArrayList([]const u8) = .empty,
@@ -177,6 +182,7 @@ pub const Parser = struct {
     pub fn deinit(p: *Parser, gpa: Allocator) void {
         p.state.deinit(gpa);
         p.timeline.deinit(gpa);
+        p.timeline_content.deinit(gpa);
         p.ephemeral.deinit(gpa);
         p.account_data.deinit(gpa);
         p.heroes.deinit(gpa);
@@ -293,6 +299,7 @@ pub const Parser = struct {
     fn parseRoom(p: *Parser, gpa: Allocator, r: *json.Reader, room_id: []const u8, membership: Room.Membership) !RoomUpdate {
         p.state.clearRetainingCapacity();
         p.timeline.clearRetainingCapacity();
+        p.timeline_content.clearRetainingCapacity();
         p.ephemeral.clearRetainingCapacity();
         p.account_data.clearRetainingCapacity();
         p.heroes.clearRetainingCapacity();
@@ -332,6 +339,7 @@ pub const Parser = struct {
         }
         update.state = p.state.items;
         update.timeline = p.timeline.items;
+        update.timeline_content = p.timeline_content.items;
         update.ephemeral = p.ephemeral.items;
         update.account_data = p.account_data.items;
         return update;
@@ -342,7 +350,7 @@ pub const Parser = struct {
         try r.beginObject();
         while (try r.nextKey()) |key| {
             if (std.mem.eql(u8, key, "events")) {
-                try p.parseEvents(gpa, r, &p.timeline);
+                try p.parseTimelineEvents(gpa, r);
             } else if (std.mem.eql(u8, key, "limited")) {
                 update.is_limited = try r.boolean();
             } else if (std.mem.eql(u8, key, "prev_batch")) {
@@ -381,6 +389,24 @@ pub const Parser = struct {
             if (std.mem.eql(u8, key, "events")) {
                 try p.parseEvents(gpa, r, list);
             } else try r.skip();
+        }
+    }
+
+    /// Reads the timeline's events, and what the push rules read of each
+    /// one's content beside it.
+    fn parseTimelineEvents(p: *Parser, gpa: Allocator, r: *json.Reader) !void {
+        if (try r.peek() != .array_begin) return r.skip();
+        try r.beginArray();
+        while (try r.nextItem()) |item| {
+            if (item != .object_begin) {
+                try r.skip();
+                continue;
+            }
+            try p.timeline.ensureUnusedCapacity(gpa, 1);
+            try p.timeline_content.ensureUnusedCapacity(gpa, 1);
+            var content: push.Content = .{};
+            p.timeline.appendAssumeCapacity(try Event.readNoting(r, &content));
+            p.timeline_content.appendAssumeCapacity(content);
         }
     }
 

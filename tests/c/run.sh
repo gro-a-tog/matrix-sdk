@@ -4,8 +4,10 @@
 # and runs each against the fake homeserver; then builds tests/c/e2ee.c,
 # in which two clients exchange encrypted messages, one refuses a replay,
 # and one checks a device whose keys come later, and runs it; then builds
-# tests/c/verify.c, in which two devices verify each other by emoji and
-# print the emoji they show, and runs it. Run it from
+# tests/c/media.c, which sends a picture, downloads thumbnails and reads
+# a highlight, and runs it; then builds tests/c/verify.c, in which two
+# devices verify each other by emoji and print the emoji they show, and
+# runs it. Run it from
 # the repository's root; any arguments go to `zig build`. The binaries go
 # to .zig-cache/c-smoke.
 set -eu
@@ -22,6 +24,8 @@ zig cc -o "$out/smoke-static" tests/c/smoke.c $(pkg-config --cflags "$pc") \
     "$lib/libmatrix-sdk.a" "$lib/libsqlite3.a" $(pkg-config --static --libs-only-l "$pc" | sed 's/-lmatrix-sdk//; s/-lsqlite3//')
 # shellcheck disable=SC2046
 zig cc -o "$out/e2ee" tests/c/e2ee.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
+# shellcheck disable=SC2046
+zig cc -o "$out/media" tests/c/media.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 # shellcheck disable=SC2046
 zig cc -o "$out/verify" tests/c/verify.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 
@@ -41,5 +45,9 @@ ldd "$out/smoke-static" | grep -c matrix-sdk || true
 "$out/smoke-static" "$url" alice wonderland
 echo "== e2ee: two clients exchange encrypted messages, one refuses a replay, and one checks a device later"
 "$out/e2ee" "$url"
+echo "== media: a picture sent, thumbnails downloaded, a highlight read"
+rm -rf "$out/media-files"
+mkdir -p "$out/media-files"
+"$out/media" "$url" "$out/media-files"
 echo "== verify: two devices verify each other by emoji"
 "$out/verify" "$url"

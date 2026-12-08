@@ -36,8 +36,14 @@ encryption_settings: ?RoomSettings = null,
 heroes: std.ArrayList([]const u8) = .empty,
 joined_member_count: u32 = 0,
 invited_member_count: u32 = 0,
+/// The server's unread counts, from the sync's `unread_notifications`.
 notification_count: u32 = 0,
 highlight_count: u32 = 0,
+/// The client's own unread counts, by the user's push rules: the events
+/// after the user's latest read receipt, or their own latest event, that
+/// notify, and of those the ones that highlight.
+push_notification_count: u32 = 0,
+push_highlight_count: u32 = 0,
 /// The members the client has seen, by user id. With lazy-loaded members
 /// these are the senders of the events it holds, not the whole room.
 members: std.StringArrayHashMapUnmanaged(Member) = .empty,

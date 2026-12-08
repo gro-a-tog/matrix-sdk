@@ -5,6 +5,18 @@
 //!     matrix-bench open STORE           opening from the store left by `sync`
 //!     matrix-bench e2ee URL STORE       the same in encrypted rooms, and sending
 //!     matrix-bench e2ee-open STORE      opening from the store left by `e2ee`
+//!     matrix-bench push URL DIR         the push rules over the first sync's events
+//!     matrix-bench media URL DIR        a cached thumbnail, and 10 MiB encrypted up and down
+//!
+//! and, as no measure, the steps of `.audit/probes/sdk-media/interop.sh`:
+//!
+//!     matrix-bench push-defaults USER   the default push rules of USER, as JSON
+//!     matrix-bench push-decisions URL DIR
+//!                                       what the rules decide for each event of the first sync
+//!     matrix-bench interop-login URL DIR
+//!                                       alice logs in, keeping her store in DIR
+//!     matrix-bench interop-media URL DIR
+//!                                       alice decrypts bob's picture and sends her own
 //!
 //! Both sides run with end-to-end encryption on, in every mode: the rival
 //! is built with matrix-sdk's `e2e-encryption`, and this side's client has
@@ -35,6 +47,7 @@ const Io = std.Io;
 const linux = std.os.linux;
 const posix = std.posix;
 const matrix = @import("matrix");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -48,8 +61,18 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 4 and std.mem.eql(u8, args[1], "sync")) return bench.sync(args[2], args[3]);
     if (args.len == 3 and (std.mem.eql(u8, args[1], "open") or std.mem.eql(u8, args[1], "e2ee-open"))) return bench.open(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "e2ee")) return bench.e2ee(args[2], args[3]);
-    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE", .{args[0]});
+    if (args.len == 4 and std.mem.eql(u8, args[1], "push")) return bench.evaluatePush(args[2]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "media")) return bench.media(args[2], args[3]);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "push-defaults")) return bench.writePushDefaults(args[2]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "push-decisions")) return bench.writePushDecisions(args[2]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "interop-login")) return bench.interopLogin(args[2], args[3]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "interop-media")) return bench.interopMedia(args[2], args[3]);
+    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | push URL DIR | media URL DIR" ++
+        " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR", .{args[0]});
 }
+
+/// The size of the encrypted attachment that `media` sends and fetches.
+const attachment_size = 10 * 1024 * 1024;
 
 /// The key that the encryption benchmark's store pickles its secrets with.
 const pickle_key = "bench pickle key";
@@ -248,6 +271,255 @@ const Bench = struct {
         const value = parsed.value.object.values()[0];
         if (value != .integer) return error.FakeRequestFailed;
         return @intCast(value.integer);
+    }
+
+    /// Evaluates the push rules over every event of the first sync, after
+    /// the sync, each room's context made first, as matrix-rust-sdk's
+    /// `Ruleset::get_actions` does for each event of a sync. The rules are
+    /// those of the account data, which the run script sets to the default
+    /// rules in full, as Synapse sends them, so that both sides evaluate
+    /// the same rules. The sync evaluated each event already; this measures
+    /// that work alone, reading each content again, as ruma reads each
+    /// event again.
+    fn evaluatePush(b: Bench, url: []const u8) !void {
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = ":memory:", .homeserver = url, .timeline_limit = 100 });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+        const rules = try client.pushRules();
+        var arena_state: std.heap.ArenaAllocator = .init(b.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const rooms = client.rooms.values();
+        const contexts = try arena.alloc(matrix.push.Context, rooms.len);
+        for (rooms, contexts) |room, *context| context.* = (try client.pushContext(room, arena)) orelse return error.NoPushContext;
+        var scratch: std.heap.ArenaAllocator = .init(b.gpa);
+        defer scratch.deinit();
+
+        var events: usize = 0;
+        var notify: usize = 0;
+        var highlight: usize = 0;
+        const start = try b.mark();
+        for (rooms, contexts) |room, *context| {
+            for (0..room.timeline.len()) |i| {
+                const entry = room.timeline.get(i);
+                const view: matrix.push.Event = .{
+                    .type = entry.type,
+                    .sender = entry.sender,
+                    .state_key = entry.state_key,
+                    .content = .readFrom(entry.content, scratch.allocator()),
+                    .raw = entry.raw,
+                };
+                const actions = rules.evaluate(&view, context);
+                events += 1;
+                notify += @intFromBool(actions.notify);
+                highlight += @intFromBool(actions.highlight);
+            }
+            _ = scratch.reset(.retain_capacity);
+        }
+        try b.report("push_evaluate", start, "events={d} notify={d} highlight={d} rooms={d}", .{ events, notify, highlight, rooms.len });
+    }
+
+    /// The media cache, and an encrypted attachment: a thumbnail of the
+    /// fake's first picture from the server, the same thumbnail 100 times
+    /// from the cache, each into memory as a program that shows it takes
+    /// it; then 10 MiB from a file, encrypted as it uploads, and fetched,
+    /// checked and decrypted into another file, whose SHA-256 is then
+    /// compared with the first's.
+    fn media(b: Bench, url: []const u8, dir: []const u8) !void {
+        var path_buffer: [512]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buffer, "{s}/media.db", .{dir}, 0);
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .pickle_key = pickle_key });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+
+        const uri = "mxc://fake.local/photo0";
+        const size: matrix.Client.ThumbnailOptions = .{ .width = 320, .height = 240 };
+        var thumbnail_buffer: [64 * 1024]u8 = undefined;
+        var start = try b.mark();
+        var thumbnail: Io.Writer = .fixed(&thumbnail_buffer);
+        const first = try client.downloadThumbnail(uri, size, &thumbnail);
+        if (first.is_cached) return error.CachedTooSoon;
+        try b.report("thumbnail_first", start, "bytes={d}", .{first.size});
+        start = try b.mark();
+        var bytes: u64 = 0;
+        for (0..100) |_| {
+            thumbnail = .fixed(&thumbnail_buffer);
+            const got = try client.downloadThumbnail(uri, size, &thumbnail);
+            if (!got.is_cached) return error.NotCached;
+            bytes += thumbnail.end;
+        }
+        try b.report("thumbnail_cached_100", start, "bytes={d}", .{bytes});
+        try b.out.print("media_requests count={d}\n", .{try b.fetchCount(url, "/_fake/media-requests")});
+
+        const plain_path = try std.mem.print(path_buffer[0..256], "{s}/attachment.bin", .{dir});
+        const out_path = try std.mem.print(path_buffer[256..], "{s}/attachment.out", .{dir});
+        try b.writeRandomFile(plain_path, attachment_size);
+        var file_buffer: [64 * 1024]u8 = undefined;
+        start = try b.mark();
+        const encrypted = blk: {
+            const file = try Io.Dir.cwd().openFile(b.io, plain_path, .{});
+            defer file.close(b.io);
+            var reader = file.reader(b.io, &file_buffer);
+            break :blk try client.uploadEncrypted(&reader.interface, attachment_size);
+        };
+        try b.report("upload_encrypted_10mib", start, "bytes={d}", .{attachment_size});
+        // The URL lives until the next request.
+        var url_buffer: [256]u8 = undefined;
+        var attachment = encrypted;
+        attachment.url = url_buffer[0..encrypted.url.len];
+        @memcpy(url_buffer[0..encrypted.url.len], encrypted.url);
+
+        start = try b.mark();
+        const got = blk: {
+            const file = try Io.Dir.cwd().createFile(b.io, out_path, .{});
+            defer file.close(b.io);
+            var writer = file.writer(b.io, &file_buffer);
+            const got = try client.downloadEncrypted(&attachment, &writer.interface);
+            try writer.interface.flush();
+            break :blk got;
+        };
+        try b.report("download_encrypted_10mib", start, "bytes={d}", .{got.size});
+        const sent = try b.hashFile(plain_path);
+        const fetched = try b.hashFile(out_path);
+        if (!std.mem.eql(u8, &sent, &fetched)) return error.AttachmentChanged;
+    }
+
+    /// Writes `size` bytes of a fixed pseudo-random sequence to `path`.
+    fn writeRandomFile(b: Bench, path: []const u8, size: usize) !void {
+        const file = try Io.Dir.cwd().createFile(b.io, path, .{});
+        defer file.close(b.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var writer = file.writer(b.io, &buffer);
+        var prng: std.Random.DefaultPrng = .init(size);
+        var left = size;
+        while (left > 0) {
+            const chunk = try writer.interface.writableSliceGreedy(1);
+            const n = @min(chunk.len, left);
+            prng.random().bytes(chunk[0..n]);
+            writer.interface.advance(n);
+            left -= n;
+        }
+        try writer.interface.flush();
+    }
+
+    fn hashFile(b: Bench, path: []const u8) ![Sha256.digest_length]u8 {
+        const file = try Io.Dir.cwd().openFile(b.io, path, .{});
+        defer file.close(b.io);
+        var buffer: [64 * 1024]u8 = undefined;
+        var reader = file.reader(b.io, &buffer);
+        // A reader's stream asks its writer for room, so the writer needs a
+        // buffer.
+        var hash_buffer: [4096]u8 = undefined;
+        var hashing: Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &hash_buffer);
+        _ = try reader.interface.streamRemaining(&hashing.writer);
+        try hashing.writer.flush();
+        return hashing.hasher.finalResult();
+    }
+
+    /// Prints the default push rules of `user_id` as the content of
+    /// `m.push_rules`, for the fake's account data.
+    fn writePushDefaults(b: Bench, user_id: []const u8) !void {
+        var arena_state: std.heap.ArenaAllocator = .init(b.gpa);
+        defer arena_state.deinit();
+        try b.out.writeAll(try matrix.push.Ruleset.writeDefaults(arena_state.allocator(), user_id));
+        try b.out.writeByte('\n');
+    }
+
+    /// Prints what the push rules decide for each event of the first sync
+    /// of every joined room, one line for each, as the rival's
+    /// `push-decisions` prints them: the room, the event, whether it
+    /// notifies and highlights, and its sound.
+    fn writePushDecisions(b: Bench, url: []const u8) !void {
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = ":memory:", .homeserver = url, .timeline_limit = 200 });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+        for (client.rooms.values()) |room| {
+            if (room.membership != .join) continue;
+            for (0..room.timeline.len()) |i| {
+                const actions = try client.pushActions(room, i);
+                try b.out.print("{s} {s} notify={} highlight={} sound={s}\n", .{
+                    room.id, room.timeline.get(i).id, actions.notify, actions.highlight, actions.sound orelse "-",
+                });
+            }
+        }
+    }
+
+    fn interopStore(dir: []const u8, buffer: []u8) ![:0]const u8 {
+        return std.mem.printSentinel(buffer, "{s}/alice.db", .{dir}, 0);
+    }
+
+    /// Logs alice in, which uploads her device's keys, so that bob's client
+    /// shares its room key with her device when it sends.
+    fn interopLogin(b: Bench, url: []const u8, dir: []const u8) !void {
+        var path_buffer: [512]u8 = undefined;
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = try interopStore(dir, &path_buffer), .homeserver = url, .pickle_key = pickle_key });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+        try b.out.print("alice logged in as device {s}\n", .{client.device_id.?});
+    }
+
+    /// Alice, from the store `interop-login` left: syncs, downloads the
+    /// newest picture bob sent to the vault and its thumbnail, decrypted,
+    /// into DIR/from-rust.png and DIR/from-rust-thumbnail.png, and then
+    /// sends DIR/zig.png with the thumbnail DIR/zig-thumbnail.png.
+    fn interopMedia(b: Bench, url: []const u8, dir: []const u8) !void {
+        var path_buffer: [512]u8 = undefined;
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = try interopStore(dir, &path_buffer), .homeserver = url, .pickle_key = pickle_key });
+        defer client.deinit();
+        _ = try client.sync(.{});
+        const vault = client.getRoom("!vault:fake.local") orelse return error.NoVault;
+        const index = for (0..vault.timeline.len()) |back| {
+            const i = vault.timeline.len() - 1 - back;
+            const entry = vault.timeline.get(i);
+            if (std.mem.eql(u8, entry.sender, "@bob:fake.local") and entry.encryption == .decrypted and
+                std.mem.find(u8, entry.content, "\"m.image\"") != null) break i;
+        } else return error.NoPicture;
+        const picture = try b.downloadInto(&client, vault, index, null, dir, "from-rust.png");
+        const thumbnail = try b.downloadInto(&client, vault, index, .{ .width = 96, .height = 96 }, dir, "from-rust-thumbnail.png");
+        try b.out.print("alice decrypted bob's picture, {d} bytes, {s}, and its thumbnail, {d} bytes\n", .{ picture.size, picture.content_type, thumbnail.size });
+
+        var name_buffer: [512]u8 = undefined;
+        const file = try Io.Dir.cwd().openFile(b.io, try std.mem.print(&name_buffer, "{s}/zig.png", .{dir}), .{});
+        defer file.close(b.io);
+        const thumbnail_file = try Io.Dir.cwd().openFile(b.io, try std.mem.print(&name_buffer, "{s}/zig-thumbnail.png", .{dir}), .{});
+        defer thumbnail_file.close(b.io);
+        var file_buffer: [4096]u8 = undefined;
+        var thumbnail_buffer: [4096]u8 = undefined;
+        var reader = file.reader(b.io, &file_buffer);
+        var thumbnail_reader = thumbnail_file.reader(b.io, &thumbnail_buffer);
+        const event_id = try client.sendMedia(vault, .{
+            .kind = .image,
+            .body = "zig.png",
+            .content_type = "image/png",
+            .reader = &reader.interface,
+            .size = try file.length(b.io),
+            .width = 64,
+            .height = 48,
+            .thumbnail = .{
+                .reader = &thumbnail_reader.interface,
+                .size = try thumbnail_file.length(b.io),
+                .content_type = "image/png",
+                .width = 32,
+                .height = 24,
+            },
+        }, .{});
+        try b.out.print("alice sent zig.png as {s}\n", .{event_id});
+    }
+
+    /// Downloads the file of the event at `index`, or its thumbnail, into
+    /// DIR/NAME.
+    fn downloadInto(b: Bench, client: *matrix.Client, room: *const matrix.Room, index: usize, thumbnail: ?matrix.Client.ThumbnailOptions, dir: []const u8, name: []const u8) !matrix.Client.Media {
+        var path_buffer: [512]u8 = undefined;
+        const file = try Io.Dir.cwd().createFile(b.io, try std.mem.print(&path_buffer, "{s}/{s}", .{ dir, name }), .{});
+        defer file.close(b.io);
+        var buffer: [4096]u8 = undefined;
+        var writer = file.writer(b.io, &buffer);
+        const got = try client.downloadEventMedia(room, index, thumbnail, &writer.interface);
+        try writer.interface.flush();
+        return got;
     }
 
     fn open(b: Bench, dir: []const u8) !void {

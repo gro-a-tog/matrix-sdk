@@ -50,6 +50,9 @@ const Machine = @import("crypto/Machine.zig");
 const Trust = @import("crypto/Trust.zig");
 const trust = @import("trust.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
+const push = @import("push/root.zig");
+const media = @import("media/root.zig");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const log = std.log.scoped(.matrix);
 
@@ -78,6 +81,21 @@ changes: Changes = .{},
 diagnostics: Diagnostics = .{},
 /// The device's keys and sessions, when `Options.pickle_key` was given.
 crypto: ?Machine = null,
+/// The user's push rules, read from `m.push_rules` the first time an event
+/// is evaluated, and again after it changes.
+push_rules: ?push.Ruleset = null,
+/// Whether the sync being processed has evaluated events, and whether its
+/// `m.push_rules` changed after it did, so that it evaluates them again.
+has_evaluated: bool = false,
+must_reevaluate: bool = false,
+/// The power levels of the room being evaluated, as the store keeps them.
+power_levels: std.ArrayList(u8) = .empty,
+/// The files downloaded, on disk.
+media_cache: media.Cache,
+/// Whether the server lacks the authenticated media API of v1.11, as a
+/// 404 with `M_UNRECOGNIZED` from one of its routes says, so that
+/// downloads take the old routes of `/_matrix/media/v3/`.
+has_legacy_media: bool = false,
 
 next_room_id: i64 = 1,
 transaction_counter: u64 = 0,
@@ -155,6 +173,12 @@ pub const Options = struct {
     /// off: encrypted events stay encrypted, and sending to an encrypted
     /// room fails with `error.EncryptionUnavailable`.
     pickle_key: ?[]const u8 = null,
+    /// The directory of the media cache, which the client does not copy.
+    /// Null puts it beside a store's file, at the store's path with
+    /// ".media" after it; a store in memory then keeps no media.
+    media_cache_path: ?[]const u8 = null,
+    /// How many bytes the media cache may take; 0 keeps nothing.
+    media_cache_max_bytes: u64 = 256 * 1024 * 1024,
 };
 
 /// What the server answered to a request that failed.
@@ -203,6 +227,9 @@ pub const ApiError = error{
     UnknownRoom,
     /// The room is encrypted and the client was made with no pickle key.
     EncryptionUnavailable,
+    /// An encrypted attachment's ciphertext is not the one its event
+    /// hashed: it was changed, and none of it was decrypted.
+    HashMismatch,
 };
 
 pub const InitError = Store.Error || json.Error || error{
@@ -234,6 +261,7 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
         .arena = .init(gpa),
         .filter = filter,
         .decompress_buffer = decompress_buffer,
+        .media_cache = .init(gpa, io, mediaCacheOptions(options)),
     };
     // The options keep no pointer to the caller's key.
     client.options.pickle_key = null;
@@ -303,8 +331,17 @@ fn deinitMemory(client: *Client) void {
     client.wedged.deinit(gpa);
     client.encrypted.deinit();
     if (client.crypto) |*m| m.deinit();
+    if (client.push_rules) |*rules| rules.deinit();
+    client.power_levels.deinit(gpa);
+    client.media_cache.deinit();
     gpa.free(client.filter);
     gpa.free(client.decompress_buffer);
+}
+
+fn mediaCacheOptions(options: Options) media.Cache.Options {
+    if (options.media_cache_path) |p| return .{ .path = p, .max_bytes = options.media_cache_max_bytes };
+    if (std.mem.eql(u8, options.store_path, ":memory:")) return .{};
+    return .{ .path = options.store_path, .path_suffix = ".media", .max_bytes = options.media_cache_max_bytes };
 }
 
 fn clearSession(client: *Client) void {
@@ -375,8 +412,8 @@ fn addStoredRoom(client: *Client, id: i64, row: Store.RoomRow) !void {
     _ = try Room.setString(gpa, &room.encryption, row.encryption);
     room.joined_member_count = @intCast(row.joined);
     room.invited_member_count = @intCast(row.invited);
-    room.notification_count = @intCast(row.notifications);
-    room.highlight_count = @intCast(row.highlights);
+    room.notification_count, room.push_notification_count = unpackCounts(row.notifications);
+    room.highlight_count, room.push_highlight_count = unpackCounts(row.highlights);
     room.latest_ts = row.latest_ts;
     room.chunk = row.chunk;
     room.next_index = row.next_index;
@@ -861,6 +898,8 @@ fn processSync(client: *Client) !*const Changes {
     client.changes.has_verifications = false;
     client.changes.is_initial = !client.has_next_batch;
     if (client.crypto) |*m| m.trust.sync_now_ms = null;
+    client.has_evaluated = false;
+    client.must_reevaluate = false;
 
     var r = client.readBody();
     defer client.json_stack = r.finish();
@@ -868,6 +907,7 @@ fn processSync(client: *Client) !*const Changes {
     errdefer client.rollback();
     const result = try client.parser.parse(gpa, &r, SyncSink{ .client = client });
     const next_batch = result.next_batch orelse return error.BadResponse;
+    if (client.must_reevaluate) try client.reevaluateSync();
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try client.store.putValue("next_batch", next_batch);
     try client.commit();
@@ -1171,6 +1211,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     m.beginBatch(r.id, client.batch_events.items);
     var count: u32 = 0;
     var still_waiting = false;
+    var has_decrypted_shown = false;
     for (client.batch_events.items, client.batch_rows.items, 0..) |e, row, i| {
         const event_id = e.id;
         const d = switch ((try m.decryptAt(&client.store, i)).?) {
@@ -1198,6 +1239,16 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
             .content = d.content,
             .sender_device = d.sender_device,
         }, if (relation.kind != .none) relation else null);
+        // The rules decide again on what it decrypted to, which may
+        // mention the user where the encrypted event could not.
+        try client.evaluateAt(r, null, index);
+        has_decrypted_shown = true;
+    }
+    if (has_decrypted_shown) {
+        if (try client.recountPush(r)) {
+            try client.noteChange(r, .{ .unread = true }, 0);
+            try client.writeRoom(r, null);
+        }
     }
     try client.saveUnchecked(r);
     if (!still_waiting) {
@@ -1217,6 +1268,7 @@ fn applyAccountData(client: *Client, events: []const Event) !void {
         if (try Room.putAccountData(client.gpa, &client.account_data, e.type, e.content)) {
             try client.store.putAccountData(0, e.type, e.content);
             client.changes.has_account_data = true;
+            if (std.mem.eql(u8, e.type, "m.push_rules")) try client.replacePushRules(e.content);
         }
     }
 }
@@ -1305,12 +1357,32 @@ fn writeRoom(client: *Client, r: *Room, latest_event: ?[]const u8) !void {
         .heroes = client.scratch.written(),
         .joined = r.joined_member_count,
         .invited = r.invited_member_count,
-        .notifications = r.notification_count,
-        .highlights = r.highlight_count,
+        .notifications = packCounts(r.notification_count, r.push_notification_count),
+        .highlights = packCounts(r.highlight_count, r.push_highlight_count),
         .latest_ts = r.latest_ts,
         .chunk = r.chunk,
         .next_index = r.next_index,
     }, latest_event);
+}
+
+/// The server's count and the client's in the one column the store has for
+/// both: the server's in the low 32 bits and the client's in the high, so
+/// that the counts by the push rules add no column.
+fn packCounts(server: u32, client: u32) i64 {
+    return @bitCast((@as(u64, client) << 32) | server);
+}
+
+fn unpackCounts(column: i64) struct { u32, u32 } {
+    const bits: u64 = @bitCast(column);
+    return .{ @truncate(bits), @truncate(bits >> 32) };
+}
+
+test packCounts {
+    const server, const own = unpackCounts(packCounts(7, 3));
+    try std.testing.expectEqual(@as(u32, 7), server);
+    try std.testing.expectEqual(@as(u32, 3), own);
+    // A store written before the client counted holds the server's alone.
+    try std.testing.expectEqual(@as(u32, 0), unpackCounts(12)[1]);
 }
 
 /// The fields of content that the client reads from state events.
@@ -1403,6 +1475,8 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
     // An event may already be here when a sync that failed is asked again.
     const may_repeat = r.timeline.len() != 0;
     var added: u32 = 0;
+    var context: ?PushContext = null;
+    const counts = .{ r.push_notification_count, r.push_highlight_count };
     client.beginBatch(r, update.timeline);
     for (update.timeline, 0..) |e, i| {
         if (e.id.len == 0) continue;
@@ -1421,11 +1495,14 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
         added += 1;
         if (e.state_key != null) try client.applyState(r, e, what);
+        const content = if (i < update.timeline_content.len) update.timeline_content[i] else push.Content{ .raw = e.content };
+        try client.evaluateNew(r, &context, e, content, d.clear);
         if (std.mem.eql(u8, e.type, "m.room.redaction")) try client.applyRedaction(r, e);
     }
     try client.saveWaiting(r);
     try client.saveUnchecked(r);
     if (added != 0) what.timeline = true;
+    if (counts[0] != r.push_notification_count or counts[1] != r.push_highlight_count) what.unread = true;
     return added;
 }
 
@@ -1711,6 +1788,10 @@ fn applyEphemeral(client: *Client, r: *Room, e: Event, what: *Changes.What) !voi
                     if (try r.setReceipt(gpa, user_id, event_id, ts, is_private)) {
                         try client.store.putReceipt(r.store_id, user_id, receipt_type, event_id, ts);
                         what.receipts = true;
+                        // The user read the room up to here.
+                        if (client.user_id) |me| if (std.mem.eql(u8, me, user_id)) {
+                            if (try client.recountPush(r)) what.unread = true;
+                        };
                     }
                 }
             }
@@ -2314,41 +2395,796 @@ fn readEvents(gpa: Allocator, reader: *json.Reader, list: *std.ArrayList(Event))
     }
 }
 
+// Push rules.
+
+/// The user's push rules: those of `m.push_rules` over the default rules,
+/// read the first time they are asked for after they changed. The pointer
+/// is valid until the next sync.
+pub fn pushRules(client: *Client) !*push.Ruleset {
+    if (client.push_rules) |*rules| return rules;
+    const user_id = client.user_id orelse return error.NotLoggedIn;
+    client.push_rules = try .parse(client.gpa, client.account_data.get("m.push_rules"), user_id);
+    return &client.push_rules.?;
+}
+
+fn dropPushRules(client: *Client) void {
+    if (client.push_rules) |*rules| rules.deinit();
+    client.push_rules = null;
+}
+
+/// Takes the rules of a new `m.push_rules`. Rooms that came before the
+/// rules in this sync were evaluated by the rules the client had, and are
+/// evaluated again only when the new ones decide differently. A first
+/// sync that puts its rooms before its account data, as a server that
+/// writes ruma's response does, evaluates by the default rules, and the
+/// rules that come are the defaults for a user who changed none, whether
+/// the server sends none of them or all.
+fn replacePushRules(client: *Client, content: []const u8) !void {
+    const old = if (client.push_rules) |*rules| rules else return;
+    const user_id = client.user_id orelse return client.dropPushRules();
+    var new: push.Ruleset = try .parse(client.gpa, content, user_id);
+    if (old.eql(&new)) {
+        // The old ones keep what they learnt of each event type.
+        new.deinit();
+        return;
+    }
+    old.deinit();
+    client.push_rules = new;
+    if (client.has_evaluated) client.must_reevaluate = true;
+}
+
+/// What the push rules ask of a room while its events are evaluated: the
+/// user's name in it and its member count, as matrix-rust-sdk takes them,
+/// and its power levels, which are read from the store only when a rule
+/// asks, as only a mention of the whole room does.
+const PushContext = struct {
+    client: *Client,
+    room: *const Room,
+    room_id: []const u8,
+    user_id: []const u8,
+    display_name: []const u8,
+    member_count: u64,
+    power_levels: ?[]const u8 = null,
+    has_read_power_levels: bool = false,
+
+    fn init(client: *Client, r: *const Room) ?PushContext {
+        const user_id = client.user_id orelse return null;
+        const member = r.members.get(user_id);
+        const name = if (member) |m| m.display_name orelse push.localpart(user_id) else push.localpart(user_id);
+        return .{
+            .client = client,
+            .room = r,
+            .room_id = r.id,
+            .user_id = user_id,
+            .display_name = name,
+            .member_count = @as(u64, r.joined_member_count) + r.invited_member_count,
+        };
+    }
+
+    pub fn allowsNotification(context: *PushContext, sender: []const u8, key: []const u8) bool {
+        if (!context.has_read_power_levels) {
+            context.has_read_power_levels = true;
+            context.power_levels = context.client.readPowerLevels(context.room);
+        }
+        const content = context.power_levels orelse return false;
+        const levels: push.PowerLevels = .{ .content = content };
+        return levels.allows(sender, key, context.client.arena.allocator());
+    }
+};
+
+/// The context the push rules evaluate the events of `r` in, with its
+/// power levels copied into `arena`, for a caller that evaluates events
+/// itself with `Ruleset.evaluate`.
+pub fn pushContext(client: *Client, r: *const Room, arena: Allocator) !?push.Context {
+    const context = PushContext.init(client, r) orelse return null;
+    const levels = if (client.readPowerLevels(r)) |content| try arena.dupe(u8, content) else null;
+    return .{
+        .room_id = context.room_id,
+        .user_id = context.user_id,
+        .display_name = context.display_name,
+        .member_count = context.member_count,
+        .power_levels = if (levels) |l| .{ .content = l } else null,
+        .arena = arena,
+    };
+}
+
+/// The content of the room's `m.room.power_levels`, as the store keeps it,
+/// valid until the next call. A store that fails gives none.
+fn readPowerLevels(client: *Client, r: *const Room) ?[]const u8 {
+    const found = client.store.getState(r.store_id, "m.room.power_levels", "", client.gpa, &client.power_levels) catch return null;
+    if (!found) return null;
+    var nesting: json.Nesting = .{};
+    var reader = nesting.reader(client.power_levels.items, client.arena.allocator());
+    const e = Event.read(&reader) catch return null;
+    return e.content;
+}
+
+/// Evaluates `e`, which the sync just appended to the timeline of `r`, with
+/// `content`, what the parser noted of its content, or what it decrypted
+/// to, and counts it.
+fn evaluateNew(client: *Client, r: *Room, context: *?PushContext, e: Event, content: push.Content, clear: Timeline.Clear) !void {
+    const me = client.user_id orelse return;
+    if (context.* == null) context.* = PushContext.init(client, r) orelse return;
+    client.has_evaluated = true;
+    const rules = try client.pushRules();
+    const view: push.Event = .{
+        .type = if (clear.encryption == .decrypted) clear.type else e.type,
+        .sender = e.sender,
+        .state_key = e.state_key,
+        .content = if (clear.encryption == .decrypted) .readFrom(clear.content, client.arena.allocator()) else content,
+        .raw = e.raw,
+    };
+    const actions = rules.evaluate(&view, &context.*.?);
+    try r.timeline.setPush(client.gpa, r.timeline.len() - 1, actions);
+    if (std.mem.eql(u8, e.sender, me)) {
+        // The user's own event marks what came before it as read.
+        r.push_notification_count = 0;
+        r.push_highlight_count = 0;
+        return;
+    }
+    if (actions.notify) r.push_notification_count += 1;
+    if (actions.highlight) r.push_highlight_count += 1;
+}
+
+/// Evaluates the event at `index` of the timeline of `r` from what the
+/// timeline holds of it, and records what the rules decided.
+fn evaluateAt(client: *Client, r: *Room, context: ?*PushContext, index: usize) !void {
+    var own: PushContext = undefined;
+    const ctx = context orelse blk: {
+        own = PushContext.init(client, r) orelse return;
+        break :blk &own;
+    };
+    const rules = try client.pushRules();
+    const entry = r.timeline.get(index);
+    const view: push.Event = .{
+        .type = entry.type,
+        .sender = entry.sender,
+        .state_key = entry.state_key,
+        .content = .readFrom(entry.content, client.arena.allocator()),
+        .raw = entry.raw,
+    };
+    try r.timeline.setPush(client.gpa, index, rules.evaluate(&view, ctx));
+}
+
+/// What the push rules decide for the event at `index` of the timeline of
+/// `r`. The sync decided for each event it brought; an event read back
+/// from the store or paged back is evaluated now, once. The sound is valid
+/// until the timeline next changes.
+pub fn pushActions(client: *Client, r: *Room, index: usize) !push.Actions {
+    if (r.timeline.get(index).push) |actions| return actions;
+    defer _ = client.arena.reset(.retain_capacity);
+    try client.evaluateAt(r, null, index);
+    return r.timeline.get(index).push orelse .{};
+}
+
+/// Counts again the events of `r` that notify and highlight after the
+/// newest one the user read: their latest read receipt's, or their own
+/// latest event. Returns whether the counts changed. When the timeline
+/// holds neither, the counts stay as they are.
+fn recountPush(client: *Client, r: *Room) !bool {
+    const me = client.user_id orelse return false;
+    const items = r.timeline.items.items;
+    const b = r.timeline.bytes.items;
+    const read_id = if (r.receipts.get(me)) |receipt| receipt.event_id else "";
+    var start = items.len;
+    while (start > 0) {
+        const item = items[start - 1];
+        if (std.mem.eql(u8, item.sender.slice(b), me)) break;
+        if (read_id.len != 0 and std.mem.eql(u8, item.id.slice(b), read_id)) break;
+        start -= 1;
+    } else return false;
+    var context = PushContext.init(client, r) orelse return false;
+    var notifications: u32 = 0;
+    var highlights: u32 = 0;
+    for (start..r.timeline.items.items.len) |i| {
+        if (!r.timeline.items.items[i].flags.is_evaluated) try client.evaluateAt(r, &context, i);
+        const flags = r.timeline.items.items[i].flags;
+        if (flags.notifies) notifications += 1;
+        if (flags.highlights) highlights += 1;
+    }
+    if (notifications == r.push_notification_count and highlights == r.push_highlight_count) return false;
+    r.push_notification_count = notifications;
+    r.push_highlight_count = highlights;
+    return true;
+}
+
+/// Evaluates again the events this sync brought, by rules that changed
+/// after the sync filed their rooms.
+fn reevaluateSync(client: *Client) !void {
+    for (client.changes.rooms.items) |change| {
+        const r = change.room;
+        var context = PushContext.init(client, r) orelse return;
+        const items = r.timeline.items.items;
+        var remaining = change.new_events;
+        var i = items.len;
+        while (i > 0 and remaining > 0) {
+            i -= 1;
+            if (items[i].send_state != .remote) continue;
+            try client.evaluateAt(r, &context, i);
+            remaining -= 1;
+        }
+        if (try client.recountPush(r)) try client.writeRoom(r, null);
+    }
+}
+
+/// Where `setPushRule` puts a new rule among the user's rules of its kind.
+pub const PushRulePlace = struct {
+    /// The id of the rule it goes before, or after, or null for the
+    /// place the server picks, which is first.
+    before: ?[]const u8 = null,
+    after: ?[]const u8 = null,
+};
+
+/// Adds or replaces the user's rule of `kind` with `rule_id`. `rule` is
+/// the rule's JSON without its id: `actions`, and `conditions` for an
+/// override or underride rule or `pattern` for a content rule. The next
+/// sync brings the rules as the server keeps them.
+pub fn setPushRule(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, rule: []const u8, place: PushRulePlace) !void {
+    const w = try client.beginPushRuleUrl(kind, rule_id, null);
+    if (place.before) |id| {
+        w.writeAll("?before=") catch return error.OutOfMemory;
+        writeQueryValue(w, id) catch return error.OutOfMemory;
+    } else if (place.after) |id| {
+        w.writeAll("?after=") catch return error.OutOfMemory;
+        writeQueryValue(w, id) catch return error.OutOfMemory;
+    }
+    try client.send(.PUT, rule, .token);
+}
+
+/// Removes the user's rule of `kind` with `rule_id`. A default rule
+/// cannot be removed, only turned off.
+pub fn deletePushRule(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8) !void {
+    _ = try client.beginPushRuleUrl(kind, rule_id, null);
+    try client.send(.DELETE, null, .token);
+}
+
+/// Turns the rule of `kind` with `rule_id` on or off.
+pub fn setPushRuleEnabled(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, is_enabled: bool) !void {
+    _ = try client.beginPushRuleUrl(kind, rule_id, "/enabled");
+    try client.send(.PUT, if (is_enabled) "{\"enabled\":true}" else "{\"enabled\":false}", .token);
+}
+
+/// Sets the actions of the rule of `kind` with `rule_id`, as a JSON array
+/// such as `["notify",{"set_tweak":"sound","value":"default"}]`.
+pub fn setPushRuleActions(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, actions: []const u8) !void {
+    _ = try client.beginPushRuleUrl(kind, rule_id, "/actions");
+    client.payload.clearRetainingCapacity();
+    client.payload.writer.print("{{\"actions\":{s}}}", .{actions}) catch return error.OutOfMemory;
+    try client.send(.PUT, client.payload.written(), .token);
+}
+
+fn beginPushRuleUrl(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, suffix: ?[]const u8) !*Io.Writer {
+    const w = try client.beginUrl("/_matrix/client/v3/pushrules/global/");
+    w.writeAll(@tagName(kind)) catch return error.OutOfMemory;
+    w.writeByte('/') catch return error.OutOfMemory;
+    writeSegment(w, rule_id) catch return error.OutOfMemory;
+    if (suffix) |s| w.writeAll(s) catch return error.OutOfMemory;
+    return w;
+}
+
 // Media.
 
-/// A file from the media repository.
+/// A file from the media repository, as a download delivered it.
 pub const Media = struct {
     /// The type the server gave the file, valid until the next request.
     content_type: []const u8,
-    size: usize,
+    size: u64,
+    /// Whether the cache on disk served it, with no request.
+    is_cached: bool = false,
 };
 
 pub const ThumbnailOptions = struct {
     width: u32,
     height: u32,
-    method: enum { scale, crop } = .scale,
+    method: Method = .scale,
+    /// Whether the server may send an animated thumbnail of a picture that
+    /// moves.
+    animated: bool = false,
+
+    pub const Method = enum { scale, crop };
+};
+
+/// What the media repository allows, from its `/config`.
+pub const MediaConfig = struct {
+    /// The largest upload, in bytes, or null when the server sets none.
+    upload_size: ?u64 = null,
 };
 
 /// Downloads the file at the `mxc://` URI `uri` into `w`, through the
-/// authenticated media API.
+/// cache: a file the cache holds comes from disk, and one it does not is
+/// kept there after it arrives. The bytes stream through, so a large file
+/// never sits whole in memory. `w` is not flushed.
 pub fn download(client: *Client, uri: []const u8, w: *Io.Writer) !Media {
-    const server, const media_id = try parseMxc(uri);
-    const url = try client.beginUrl("/_matrix/client/v1/media/download/");
-    writeSegment(url, server) catch return error.OutOfMemory;
-    url.writeByte('/') catch return error.OutOfMemory;
-    writeSegment(url, media_id) catch return error.OutOfMemory;
-    return client.fetchMedia(w);
+    return client.getMedia(uri, null, .{ .plain = w });
 }
 
-/// Downloads a thumbnail of the file at `uri` into `w`.
+/// Downloads a thumbnail of the file at `uri` into `w`, through the cache,
+/// which keeps each size and method apart.
 pub fn downloadThumbnail(client: *Client, uri: []const u8, options: ThumbnailOptions, w: *Io.Writer) !Media {
+    return client.getMedia(uri, options, .{ .plain = w });
+}
+
+/// Downloads the encrypted attachment `file` and writes what it decrypts
+/// to into `w`. The SHA-256 of the whole ciphertext is checked before a
+/// byte is decrypted: one that is not the hash `file` gives fails with
+/// `error.HashMismatch`, and nothing is written. The ciphertext waits on
+/// disk for the check, in the cache, and in the working directory when the
+/// client has no cache.
+pub fn downloadEncrypted(client: *Client, file: *const media.EncryptedFile, w: *Io.Writer) !Media {
+    return client.getMedia(file.url, null, .{ .encrypted = .{ .file = file, .w = w } });
+}
+
+/// What a message's file or its thumbnail is, as its content names it.
+const EventMedia = union(enum) {
+    url: []const u8,
+    file: media.EncryptedFile,
+};
+
+/// Downloads the file of the message at `index` of the timeline of `r`
+/// into `w`, decrypting an encrypted attachment. With `thumbnail`, it
+/// downloads the thumbnail the message names, or for a file in the clear
+/// that names none, one of that size that the server makes. A message with
+/// no file fails with `error.NotFound`. The type of an encrypted file is
+/// the one its message gives, since the server holds only ciphertext.
+pub fn downloadEventMedia(client: *Client, r: *const Room, index: usize, thumbnail: ?ThumbnailOptions, w: *Io.Writer) !Media {
+    if (index >= r.timeline.len()) return error.NotFound;
+    defer _ = client.arena.reset(.retain_capacity);
+    const content = r.timeline.get(index).content;
+    const found = readEventMedia(content, client.arena.allocator()) catch return error.BadResponse;
+    if (thumbnail != null) if (found.thumbnail) |t| switch (t) {
+        .url => |url| return client.download(url, w),
+        .file => |*file| return client.typed(try client.downloadEncrypted(file, w), found.thumbnail_type),
+    };
+    return switch (found.file orelse return error.NotFound) {
+        .url => |url| if (thumbnail) |t| client.downloadThumbnail(url, t, w) else client.download(url, w),
+        // The server cannot make a thumbnail of a file it cannot read.
+        .file => |*file| if (thumbnail != null) error.NotFound else client.typed(try client.downloadEncrypted(file, w), found.content_type),
+    };
+}
+
+/// `got` with the type `content_type`, when a message gives one.
+fn typed(client: *Client, got: Media, content_type: ?[]const u8) Media {
+    var m = got;
+    if (content_type) |t| m.content_type = client.keepContentType(t);
+    return m;
+}
+
+const FoundMedia = struct {
+    file: ?EventMedia = null,
+    thumbnail: ?EventMedia = null,
+    /// `info.mimetype` and `info.thumbnail_info.mimetype`.
+    content_type: ?[]const u8 = null,
+    thumbnail_type: ?[]const u8 = null,
+};
+
+fn readEventMedia(content: []const u8, arena: Allocator) !FoundMedia {
+    var found: FoundMedia = .{};
+    var nesting: json.Nesting = .{};
+    var r = nesting.reader(content, arena);
+    try r.beginObject();
+    while (try r.nextKey()) |key| {
+        if (std.mem.eql(u8, key, "url")) {
+            const url = try r.optionalString();
+            // An encrypted file outranks a URL beside it, which a server
+            // could have added.
+            if (url != null and (found.file == null or found.file.? != .file)) found.file = .{ .url = url.? };
+        } else if (std.mem.eql(u8, key, "file")) {
+            found.file = .{ .file = try media.EncryptedFile.read(&r) };
+        } else if (std.mem.eql(u8, key, "info") and try r.peek() == .object_begin) {
+            try r.beginObject();
+            while (try r.nextKey()) |info_key| {
+                if (std.mem.eql(u8, info_key, "thumbnail_url")) {
+                    const url = try r.optionalString();
+                    if (url != null and (found.thumbnail == null or found.thumbnail.? != .file)) found.thumbnail = .{ .url = url.? };
+                } else if (std.mem.eql(u8, info_key, "thumbnail_file")) {
+                    found.thumbnail = .{ .file = try media.EncryptedFile.read(&r) };
+                } else if (std.mem.eql(u8, info_key, "mimetype")) {
+                    found.content_type = try r.optionalString();
+                } else if (std.mem.eql(u8, info_key, "thumbnail_info") and try r.peek() == .object_begin) {
+                    try r.beginObject();
+                    while (try r.nextKey()) |thumbnail_key| {
+                        if (std.mem.eql(u8, thumbnail_key, "mimetype")) found.thumbnail_type = try r.optionalString() else try r.skip();
+                    }
+                } else try r.skip();
+            }
+        } else try r.skip();
+    }
+    return found;
+}
+
+/// Where a download goes: to the caller as it is, or decrypted after its
+/// hash is checked.
+const Sink = union(enum) {
+    plain: *Io.Writer,
+    encrypted: struct { file: *const media.EncryptedFile, w: *Io.Writer },
+};
+
+const media_buffer_len = 16 * 1024;
+
+fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink: Sink) !Media {
     const server, const media_id = try parseMxc(uri);
-    const url = try client.beginUrl("/_matrix/client/v1/media/thumbnail/");
-    writeSegment(url, server) catch return error.OutOfMemory;
-    url.writeByte('/') catch return error.OutOfMemory;
-    writeSegment(url, media_id) catch return error.OutOfMemory;
-    url.print("?width={d}&height={d}&method={t}", .{ options.width, options.height, options.method }) catch return error.OutOfMemory;
-    return client.fetchMedia(w);
+    const cache = &client.media_cache;
+    var key_buffer: [512]u8 = undefined;
+    const key: []const u8 = (if (thumbnail) |t|
+        std.mem.print(&key_buffer, "thumbnail {d}x{d} {t} {} {s}", .{ t.width, t.height, t.method, t.animated, uri })
+    else
+        std.mem.print(&key_buffer, "download {s}", .{uri})) catch "";
+    const name = media.Cache.nameOf(key);
+    // A key too long to write is never kept.
+    const may_keep = key.len != 0 and cache.isEnabled();
+    var file_buffer: [media_buffer_len]u8 = undefined;
+
+    if (may_keep) {
+        const opened = cache.open(&name, &file_buffer) catch |err| blk: {
+            log.warn("cannot read the media cache: {t}", .{err});
+            break :blk null;
+        };
+        if (opened) |found| {
+            var hit = found;
+            defer hit.close();
+            const content_type = client.keepContentType(hit.contentType());
+            try deliver(&hit.reader, hit.header_len, hit.size, sink, false);
+            return .{ .content_type = content_type, .size = hit.size, .is_cached = true };
+        }
+    }
+
+    var request: std.http.Client.Request = undefined;
+    var response = try client.openMedia(&request, server, media_id, thumbnail);
+    defer request.deinit();
+    const content_type = client.keepContentType(response.head.content_type orelse "application/octet-stream");
+    var transfer: [64]u8 = undefined;
+    const body = response.reader(&transfer);
+    const fits = if (response.head.content_length) |n| n + media.Cache.magic.len + 1 + content_type.len <= cache.max_bytes else true;
+    if (sink == .plain and !(may_keep and fits)) {
+        const size = body.streamRemaining(sink.plain) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            error.WriteFailed => return error.WriteFailed,
+        };
+        return .{ .content_type = content_type, .size = size };
+    }
+
+    // The file goes to disk first: to be kept, and for an encrypted one,
+    // to wait there while its hash is checked.
+    var pending: media.Cache.Pending = undefined;
+    var write_buffer: [media_buffer_len]u8 = undefined;
+    try cache.begin(&pending, name, content_type, &write_buffer);
+    var is_done = false;
+    defer if (!is_done) cache.abandon(&pending);
+    const file_writer = &pending.writer.interface;
+    switch (sink) {
+        .plain => _ = body.streamRemaining(file_writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            error.WriteFailed => return pending.writer.err.?,
+        },
+        .encrypted => |e| {
+            // The network's reader needs a writer with a buffer.
+            var hash_buffer: [4096]u8 = undefined;
+            var hashed: Io.Writer.Hashed(Sha256) = .initHasher(file_writer, .init(.{}), &hash_buffer);
+            _ = body.streamRemaining(&hashed.writer) catch |err| switch (err) {
+                error.ReadFailed => return response.bodyErr().?,
+                error.WriteFailed => return pending.writer.err.?,
+            };
+            try hashed.writer.flush();
+            if (!e.file.isHash(hashed.hasher.finalResult())) return error.HashMismatch;
+        },
+    }
+    try file_writer.flush();
+    const size = pending.size();
+    var reader = try pending.reader(client.io, &file_buffer);
+    try deliver(&reader, pending.header_len, size, sink, true);
+    if (may_keep) {
+        is_done = true;
+        _ = cache.commit(&pending) catch |err| log.warn("cannot keep {s} in the media cache: {t}", .{ uri, err });
+    }
+    return .{ .content_type = content_type, .size = size };
+}
+
+/// Writes the `size` bytes `r` holds after `start` to the sink: as they
+/// are, or for an encrypted file, decrypted, after a first pass that checks
+/// their hash unless `is_checked`. The size is known, so that a caller's
+/// buffer of exactly that size is enough.
+fn deliver(r: *Io.File.Reader, start: u64, size: u64, sink: Sink, is_checked: bool) !void {
+    switch (sink) {
+        .plain => |w| try streamFile(r, w, size),
+        .encrypted => |e| {
+            if (!is_checked) {
+                var hash_buffer: [4096]u8 = undefined;
+                var hashing: Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &hash_buffer);
+                try streamFile(r, &hashing.writer, size);
+                hashing.writer.flush() catch unreachable; // Hashing never fails.
+                if (!e.file.isHash(hashing.hasher.finalResult())) return error.HashMismatch;
+                try r.seekTo(start);
+            }
+            var cipher_buffer: [4096]u8 = undefined;
+            var cipher: media.attachment.Cipher = .init(e.w, e.file.key, &cipher_buffer);
+            try streamFile(r, &cipher.writer, size);
+            try cipher.writer.flush();
+        },
+    }
+}
+
+fn streamFile(r: *Io.File.Reader, w: *Io.Writer, size: u64) !void {
+    r.interface.streamExact64(w, size) catch |err| switch (err) {
+        error.ReadFailed => return r.err.?,
+        error.WriteFailed => return error.WriteFailed,
+        // The file is shorter than its size said: another process cut it.
+        error.EndOfStream => return error.EndOfStream,
+    };
+}
+
+/// Copies `content_type` into the client, cut to fit, where it stays until
+/// the next request.
+fn keepContentType(client: *Client, content_type: []const u8) []const u8 {
+    const n = @min(content_type.len, client.content_type.len);
+    @memcpy(client.content_type[0..n], content_type[0..n]);
+    return client.content_type[0..n];
+}
+
+/// Asks for a file or a thumbnail through the authenticated media API, or
+/// through the old one when the server lacks it, and returns the response
+/// of a success, whose request the caller ends. A server that answers the
+/// new route with 404 and `M_UNRECOGNIZED` lacks it, which the client
+/// remembers.
+fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const u8, media_id: []const u8, thumbnail: ?ThumbnailOptions) !std.http.Client.Response {
+    while (true) {
+        const is_legacy = client.has_legacy_media;
+        const w = try client.beginUrl(if (is_legacy) "/_matrix/media/v3/" else "/_matrix/client/v1/media/");
+        w.writeAll(if (thumbnail != null) "thumbnail/" else "download/") catch return error.OutOfMemory;
+        writeSegment(w, server) catch return error.OutOfMemory;
+        w.writeByte('/') catch return error.OutOfMemory;
+        writeSegment(w, media_id) catch return error.OutOfMemory;
+        if (thumbnail) |t| {
+            w.print("?width={d}&height={d}&method={t}", .{ t.width, t.height, t.method }) catch return error.OutOfMemory;
+            if (t.animated) w.writeAll("&animated=true") catch return error.OutOfMemory;
+        }
+        const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+        request.* = try client.http.request(.GET, uri, .{ .headers = .{
+            // The old routes take no access token.
+            .authorization = if (is_legacy) .omit else .{ .override = client.authorization orelse return error.NotLoggedIn },
+            // The bytes as the server keeps them, which the hash of an
+            // encrypted file is of.
+            .accept_encoding = .omit,
+        } });
+        errdefer request.deinit();
+        try request.sendBodiless();
+        var response = try request.receiveHead(&client.redirect_buffer);
+        if (response.head.status.class() == .success) return response;
+        const status = @backingInt(response.head.status);
+        client.body.clearRetainingCapacity();
+        var transfer: [64]u8 = undefined;
+        _ = response.reader(&transfer).streamRemaining(&client.body.writer) catch {};
+        const err = client.fail(status, client.body.written());
+        if (!is_legacy and status == 404 and std.mem.eql(u8, client.diagnostics.getErrcode(), "M_UNRECOGNIZED")) {
+            client.has_legacy_media = true;
+            request.deinit();
+            continue;
+        }
+        return err;
+    }
+}
+
+/// Reads what the media repository allows.
+pub fn mediaConfig(client: *Client) !MediaConfig {
+    _ = try client.beginUrl(if (client.has_legacy_media) "/_matrix/media/v3/config" else "/_matrix/client/v1/media/config");
+    client.send(.GET, null, .token) catch |err| switch (err) {
+        error.BadResponse, error.NotFound => if (!client.has_legacy_media and std.mem.eql(u8, client.diagnostics.getErrcode(), "M_UNRECOGNIZED")) {
+            client.has_legacy_media = true;
+            return client.mediaConfig();
+        } else return err,
+        else => |e| return e,
+    };
+    var r = client.readBody();
+    defer client.json_stack = r.finish();
+    var config: MediaConfig = .{};
+    try r.beginObject();
+    while (try r.nextKey()) |key| {
+        if (std.mem.eql(u8, key, "m.upload.size")) config.upload_size = try r.optionalInt(u64) else try r.skip();
+    }
+    return config;
+}
+
+pub const UploadOptions = struct {
+    content_type: []const u8 = "application/octet-stream",
+    /// The file's name, which the server keeps with it.
+    filename: ?[]const u8 = null,
+};
+
+/// Uploads `size` bytes from `reader` to the media repository as they come,
+/// and returns the file's `mxc://` URI, valid until the next request. A
+/// reader that ends early fails with `error.EndOfStream`.
+pub fn upload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions) ![]const u8 {
+    return client.postMedia(reader, size, options, null);
+}
+
+/// Encrypts `size` bytes from `reader` with a new key as it uploads them,
+/// and returns the `EncryptedFile` that an event carries, whose URL is
+/// valid until the next request. The server sees no name and no type.
+pub fn uploadEncrypted(client: *Client, reader: *Io.Reader, size: u64) !media.EncryptedFile {
+    const key: media.attachment.Key = .generate(client.io);
+    var hash: [Sha256.digest_length]u8 = undefined;
+    const url = try client.postMedia(reader, size, .{}, .{ .key = key, .hash = &hash });
+    return .{ .url = url, .key = key, .sha256 = hash };
+}
+
+const UploadEncryption = struct {
+    key: media.attachment.Key,
+    /// Where the hash of the ciphertext goes.
+    hash: *[Sha256.digest_length]u8,
+};
+
+fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
+    const w = try client.beginUrl("/_matrix/media/v3/upload");
+    if (options.filename) |f| {
+        w.writeAll("?filename=") catch return error.OutOfMemory;
+        writeQueryValue(w, f) catch return error.OutOfMemory;
+    }
+    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+    var request = try client.http.request(.POST, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = .{ .override = client.authorization orelse return error.NotLoggedIn },
+            .content_type = .{ .override = options.content_type },
+            .accept_encoding = .omit,
+        },
+    });
+    defer request.deinit();
+    sendAtOnce(request.connection.?);
+    request.transfer_encoding = .{ .content_length = size };
+    var send_buffer: [media_buffer_len]u8 = undefined;
+    var body = try request.sendBodyUnflushed(&send_buffer);
+    if (encryption) |e| {
+        var hashed: Io.Writer.Hashed(Sha256) = .initHasher(&body.writer, .init(.{}), &.{});
+        var cipher_buffer: [4096]u8 = undefined;
+        var cipher: media.attachment.Cipher = .init(&hashed.writer, e.key, &cipher_buffer);
+        try streamUpload(reader, &cipher.writer, size);
+        try cipher.writer.flush();
+        e.hash.* = hashed.hasher.finalResult();
+    } else try streamUpload(reader, &body.writer, size);
+    try body.end();
+    try request.connection.?.flush();
+    var response = try request.receiveHead(&.{});
+    client.body.clearRetainingCapacity();
+    var transfer: [64]u8 = undefined;
+    _ = response.reader(&transfer).streamRemaining(&client.body.writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr().?,
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    if (response.head.status.class() != .success) return client.fail(@backingInt(response.head.status), client.body.written());
+    return (try client.bodyString("content_uri")) orelse error.BadResponse;
+}
+
+/// Has the connection send each piece of an upload as soon as it is
+/// written, with `TCP_NODELAY`, set as `std.Io.Threaded` sets a socket's
+/// options. An upload writes a long body after its head, and its last
+/// piece is shorter than a segment, which the kernel otherwise holds until
+/// the server acknowledges the piece before; a server that delays its
+/// acknowledgement holds the upload 40 ms more. `std.Io` offers no such
+/// option, so this goes to the socket through `std.posix`. A system that
+/// refuses it leaves the upload as it was.
+fn sendAtOnce(connection: *std.http.Client.Connection) void {
+    if (@import("builtin").os.tag == .windows) return;
+    const one: u32 = 1;
+    std.posix.setsockopt(connection.stream_writer.stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch |err|
+        log.debug("the connection sends uploads in segments: {t}", .{err});
+}
+
+fn streamUpload(reader: *Io.Reader, w: *Io.Writer, size: u64) !void {
+    reader.streamExact64(w, size) catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.WriteFailed,
+        error.EndOfStream => return error.EndOfStream,
+    };
+}
+
+/// The kind of a file message, which names its `msgtype`.
+pub const MediaKind = enum {
+    image,
+    file,
+    video,
+    audio,
+
+    fn msgtype(kind: MediaKind) []const u8 {
+        return switch (kind) {
+            .image => "m.image",
+            .file => "m.file",
+            .video => "m.video",
+            .audio => "m.audio",
+        };
+    }
+};
+
+/// A file to send as a message, read from `reader` as it uploads.
+pub const Attachment = struct {
+    kind: MediaKind,
+    /// What a client that shows no file shows: its name, or a caption.
+    body: []const u8,
+    /// The file's name, when `body` is a caption.
+    filename: ?[]const u8 = null,
+    content_type: []const u8 = "application/octet-stream",
+    reader: *Io.Reader,
+    size: u64,
+    /// The size in pixels of a picture or a video.
+    width: ?u32 = null,
+    height: ?u32 = null,
+    /// How long a video or a recording lasts, in milliseconds.
+    duration_ms: ?u64 = null,
+    /// A picture of the file, which the caller made.
+    thumbnail: ?Thumbnail = null,
+
+    pub const Thumbnail = struct {
+        reader: *Io.Reader,
+        size: u64,
+        content_type: []const u8 = "image/jpeg",
+        width: ?u32 = null,
+        height: ?u32 = null,
+    };
+};
+
+/// Uploads `attachment`, and its thumbnail first, then sends the message
+/// that points at them, with their `info`. In an encrypted room both go up
+/// encrypted, each under a key of its own, and the message carries their
+/// keys as `file` and `thumbnail_file`, so the server never sees a byte of
+/// either. Returns the event's id, valid until the next request.
+pub fn sendMedia(client: *Client, r: *Room, attachment: Attachment, options: SendOptions) ![]const u8 {
+    const is_encrypted = r.isEncrypted();
+    if (is_encrypted and client.crypto == null) return error.EncryptionUnavailable;
+    var content: Io.Writer.Allocating = .init(client.gpa);
+    defer content.deinit();
+    const w = &content.writer;
+    writeMediaContent(client, w, attachment, is_encrypted) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
+    return client.sendEvent(r, "m.room.message", content.written(), options);
+}
+
+fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_encrypted: bool) !void {
+    // Each URI is valid until the next request, so each goes into the
+    // content as soon as its upload returns.
+    try w.writeAll("{\"info\":{");
+    if (attachment.thumbnail) |t| {
+        if (is_encrypted) {
+            const file = try client.uploadEncrypted(t.reader, t.size);
+            try w.writeAll("\"thumbnail_file\":");
+            try file.write(w);
+        } else {
+            const url = try client.upload(t.reader, t.size, .{ .content_type = t.content_type });
+            try w.writeAll("\"thumbnail_url\":");
+            try json.writeString(w, url);
+        }
+        try w.writeAll(",\"thumbnail_info\":{\"mimetype\":");
+        try json.writeString(w, t.content_type);
+        try w.print(",\"size\":{d}", .{t.size});
+        if (t.width) |n| try w.print(",\"w\":{d}", .{n});
+        if (t.height) |n| try w.print(",\"h\":{d}", .{n});
+        try w.writeAll("},");
+    }
+    try w.writeAll("\"mimetype\":");
+    try json.writeString(w, attachment.content_type);
+    try w.print(",\"size\":{d}", .{attachment.size});
+    if (attachment.width) |n| try w.print(",\"w\":{d}", .{n});
+    if (attachment.height) |n| try w.print(",\"h\":{d}", .{n});
+    if (attachment.duration_ms) |n| try w.print(",\"duration\":{d}", .{n});
+    try w.writeAll("},");
+    if (is_encrypted) {
+        const file = try client.uploadEncrypted(attachment.reader, attachment.size);
+        try w.writeAll("\"file\":");
+        try file.write(w);
+    } else {
+        const url = try client.upload(attachment.reader, attachment.size, .{
+            .content_type = attachment.content_type,
+            .filename = attachment.filename orelse attachment.body,
+        });
+        try w.writeAll("\"url\":");
+        try json.writeString(w, url);
+    }
+    try w.print(",\"msgtype\":\"{s}\",\"body\":", .{attachment.kind.msgtype()});
+    try json.writeString(w, attachment.body);
+    if (attachment.filename) |f| {
+        try w.writeAll(",\"filename\":");
+        try json.writeString(w, f);
+    }
+    try w.writeByte('}');
 }
 
 fn parseMxc(uri: []const u8) ApiError!struct { []const u8, []const u8 } {
@@ -2358,32 +3194,6 @@ fn parseMxc(uri: []const u8) ApiError!struct { []const u8, []const u8 } {
     const slash = std.mem.findScalar(u8, rest, '/') orelse return error.InvalidUrl;
     if (slash == 0 or slash + 1 == rest.len) return error.InvalidUrl;
     return .{ rest[0..slash], rest[slash + 1 ..] };
-}
-
-fn fetchMedia(client: *Client, w: *Io.Writer) !Media {
-    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
-    var request = try client.http.request(.GET, uri, .{
-        .headers = .{ .authorization = .{ .override = client.authorization orelse return error.NotLoggedIn } },
-    });
-    defer request.deinit();
-    try request.sendBodiless();
-    var response = try request.receiveHead(&client.redirect_buffer);
-    const status = @backingInt(response.head.status);
-    const content_type = response.head.content_type orelse "application/octet-stream";
-    const n = @min(content_type.len, client.content_type.len);
-    @memcpy(client.content_type[0..n], content_type[0..n]);
-    var transfer: [64]u8 = undefined;
-    const reader = response.reader(&transfer);
-    if (response.head.status.class() != .success) {
-        client.body.clearRetainingCapacity();
-        _ = reader.streamRemaining(&client.body.writer) catch {};
-        return client.fail(status, client.body.written());
-    }
-    const size = reader.streamRemaining(w) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
-        error.WriteFailed => return error.WriteFailed,
-    };
-    return .{ .content_type = client.content_type[0..n], .size = size };
 }
 
 test parseMxc {

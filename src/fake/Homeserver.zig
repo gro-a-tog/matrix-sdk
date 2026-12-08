@@ -42,6 +42,12 @@ request_log: ?*Io.Writer = null,
 /// The other users' devices of the encrypted benchmark world, which
 /// `POST /_fake/share-room-keys` sends room keys from.
 bots: ?*Bots = null,
+/// Whether the server lacks the authenticated media API of v1.11, as a
+/// server from before it does, and answers its routes with
+/// `M_UNRECOGNIZED`.
+is_legacy_media: bool = false,
+/// How many files and thumbnails it has served.
+media_requests: u32 = 0,
 
 const Connection = struct {
     stream: Io.net.Stream,
@@ -262,10 +268,20 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         log.flush() catch {};
     }
 
-    // The body, read before the head's strings expire.
+    var content_type_buffer: [128]u8 = undefined;
+    const content_type = blk: {
+        const value = request.head.content_type orelse "application/octet-stream";
+        const n = @min(value.len, content_type_buffer.len);
+        @memcpy(content_type_buffer[0..n], value[0..n]);
+        break :blk content_type_buffer[0..n];
+    };
+    const is_upload = std.mem.eql(u8, path, "/_matrix/media/v3/upload");
+
+    // The body, read before the head's strings expire. An upload may be
+    // as large as the media repository's limit.
     var body_buffer: [64]u8 = undefined;
     const body: []u8 = if (method == .POST or method == .PUT)
-        try (try request.readerExpectContinue(&body_buffer)).allocRemaining(hs.gpa, .limited(1 << 20))
+        try (try request.readerExpectContinue(&body_buffer)).allocRemaining(hs.gpa, .limited(if (is_upload) max_upload else 1 << 20))
     else
         &.{};
     defer hs.gpa.free(body);
@@ -286,7 +302,11 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         if (method == .GET) return respond(request, "{\"flows\":[{\"type\":\"m.login.password\"}]}", .ok);
         return hs.handleLogin(request, body, w);
     }
-    if (std.mem.startsWith(u8, path, "/_fake/")) return hs.handleFake(request, target, path);
+    if (std.mem.startsWith(u8, path, "/_fake/")) return hs.handleFake(request, target, path, body);
+    // The old media routes take no access token.
+    if (method == .GET) if (segments(path, "/_matrix/media/v3/", &seg_out, &seg_buffer)) |parts| {
+        return hs.handleMedia(request, parts, target);
+    };
 
     // Everything else needs a session.
     hs.mutex.lockUncancelable(io);
@@ -316,13 +336,28 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return hs.handleRoom(request, target, s, parts, body, response);
     }
     if (segments(path, "/_matrix/client/v1/media/", &seg_out, &seg_buffer)) |parts| {
+        if (hs.is_legacy_media) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
         return hs.handleMedia(request, parts, target);
+    }
+    if (is_upload and method == .POST) {
+        const world = hs.lock();
+        defer hs.unlock();
+        const id = try world.uploadMedia(content_type, body);
+        try w.print("{{\"content_uri\":\"mxc://{s}/{s}\"}}", .{ world.server_name, id });
+        return respond(request, response.written(), .ok);
+    }
+    if (segments(path, "/_matrix/client/v3/pushrules/global/", &seg_out, &seg_buffer)) |parts| {
+        if (method == .PUT or method == .DELETE) return hs.handlePushRule(request, target, s, parts, method, body);
     }
     if (segments(path, "/_matrix/client/v3/user/", &seg_out, &seg_buffer)) |parts| {
         if (parts.len == 2 and std.mem.eql(u8, parts[1], "filter") and method == .POST) return respond(request, "{\"filter_id\":\"1\"}", .ok);
         if (parts.len >= 3 and std.mem.eql(u8, parts[1], "account_data")) return respondError(request, .not_found, "M_NOT_FOUND", "No account data");
     }
-    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/pushrules")) return respond(request, "{\"global\":{}}", .ok);
+    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/pushrules")) {
+        hs.mutex.lockUncancelable(io);
+        defer hs.mutex.unlock(io);
+        return respond(request, hs.world.getAccountData(s.user_id, "m.push_rules") orelse "{\"global\":{}}", .ok);
+    }
     if (std.mem.startsWith(u8, path, "/_matrix/client/v3/profile/")) return respond(request, "{}", .ok);
     if (std.mem.eql(u8, path, "/_matrix/client/v3/capabilities")) return respond(request, "{\"capabilities\":{}}", .ok);
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
@@ -643,21 +678,78 @@ fn handleSendToDevice(hs: *Homeserver, request: *http.Server.Request, session: W
     return respond(request, "{}", .ok);
 }
 
+/// The largest upload, which `/config` reports.
+const max_upload = 100 * 1024 * 1024;
+
+/// Serves a file, a thumbnail or the limits of the media repository, on
+/// the routes of v1.11 and the old ones alike. A thumbnail is the file
+/// `<id>-thumbnail` when the world has one, and else the file itself, as
+/// the fake makes no pictures.
 fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []const u8, target: Target) HandleError!void {
-    if (parts.len != 3 or !std.mem.eql(u8, parts[1], hs.world.server_name)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
+    if (parts.len == 1 and std.mem.eql(u8, parts[0], "config")) {
+        var buffer: [64]u8 = undefined;
+        return respond(request, std.mem.print(&buffer, "{{\"m.upload.size\":{d}}}", .{max_upload}) catch unreachable, .ok);
+    }
+    if (parts.len != 3) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized media request");
     const is_thumbnail = std.mem.eql(u8, parts[0], "thumbnail");
     if (!is_thumbnail and !std.mem.eql(u8, parts[0], "download")) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized media request");
+    if (!std.mem.eql(u8, parts[1], hs.world.server_name)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
     var name_buffer: [256]u8 = undefined;
-    const name = if (is_thumbnail) blk: {
+    var thumbnail_name: ?[]const u8 = null;
+    if (is_thumbnail) {
         var buffer: [32]u8 = undefined;
-        if (target.param("width", &buffer) == null) return respondError(request, .bad_request, "M_MISSING_PARAM", "Thumbnails need a width");
-        break :blk std.mem.print(&name_buffer, "{s}-thumbnail", .{parts[2]}) catch return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
-    } else parts[2];
+        for ([_][]const u8{ "width", "height" }) |param| {
+            const value = target.param(param, &buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Thumbnails need a width and a height");
+            _ = std.fmt.parseInt(u32, value, 10) catch return respondError(request, .bad_request, "M_INVALID_PARAM", "A width and a height are numbers");
+        }
+        if (target.param("method", &buffer)) |m| if (!std.mem.eql(u8, m, "scale") and !std.mem.eql(u8, m, "crop")) {
+            return respondError(request, .bad_request, "M_INVALID_PARAM", "The method is scale or crop");
+        };
+        thumbnail_name = std.mem.print(&name_buffer, "{s}-thumbnail", .{parts[2]}) catch null;
+    }
     hs.mutex.lockUncancelable(hs.io);
-    const media = hs.world.findMedia(name);
+    const media = (if (thumbnail_name) |n| hs.world.findMedia(n) else null) orelse hs.world.findMedia(parts[2]);
+    if (media != null) hs.media_requests += 1;
     hs.mutex.unlock(hs.io);
     const m = media orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown media");
     request.respond(m.bytes, .{ .extra_headers = &.{.{ .name = "content-type", .value = m.content_type }} }) catch return error.ConnectionDropped;
+}
+
+/// Changes a push rule: `PUT` and `DELETE` of
+/// `/_matrix/client/v3/pushrules/global/{kind}/{ruleId}`, and `PUT` of its
+/// `/enabled` and `/actions`.
+fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target, session: World.Session, parts: []const []const u8, method: http.Method, body: []const u8) HandleError!void {
+    if (parts.len < 2 or parts.len > 3) return respondError(request, .bad_request, "M_UNRECOGNIZED", "Unrecognized push rule request");
+    const kind = parts[0];
+    const kinds = [_][]const u8{ "override", "content", "room", "sender", "underride" };
+    for (kinds) |k| {
+        if (std.mem.eql(u8, k, kind)) break;
+    } else return respondError(request, .bad_request, "M_INVALID_PARAM", "Unknown kind of push rule");
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var before_buffer: [256]u8 = undefined;
+    var after_buffer: [256]u8 = undefined;
+    const change: World.PushRuleChange = if (parts.len == 2) switch (method) {
+        .DELETE => .delete,
+        else => .{ .put = .{ .rule = body, .before = target.param("before", &before_buffer), .after = target.param("after", &after_buffer) } },
+    } else if (std.mem.eql(u8, parts[2], "enabled")) blk: {
+        const Enabled = struct { enabled: bool };
+        const parsed = std.json.parseFromSliceLeaky(Enabled, arena, body, .{ .ignore_unknown_fields = true }) catch return respondError(request, .bad_request, "M_BAD_JSON", "Give enabled");
+        break :blk .{ .enabled = parsed.enabled };
+    } else if (std.mem.eql(u8, parts[2], "actions")) blk: {
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return respondError(request, .bad_request, "M_BAD_JSON", "Give actions");
+        const actions = if (parsed == .object) parsed.object.get("actions") else null;
+        const a = actions orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give actions");
+        break :blk .{ .actions = try std.json.Stringify.valueAlloc(arena, a, .{}) };
+    } else return respondError(request, .bad_request, "M_UNRECOGNIZED", "Unrecognized push rule request");
+    const world = hs.lock();
+    defer hs.unlock();
+    return switch (try world.changePushRule(session.user_id, kind, parts[1], change)) {
+        .changed => respond(request, "{}", .ok),
+        .not_found => respondError(request, .not_found, "M_NOT_FOUND", "No such push rule"),
+        .bad_rule => respondError(request, .bad_request, "M_BAD_JSON", "The rule is not valid"),
+    };
 }
 
 /// The routes that drive the fake: `POST /_fake/inject?events=N&rooms=M`
@@ -667,6 +759,7 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 /// room keys of the encrypted benchmark world to each device of the user
 /// that has uploaded its keys, `GET /_fake/to-device-count?sender=ID`
 /// counts the to-device messages the user has sent,
+/// `GET /_fake/media-requests` counts the files and thumbnails it served,
 /// `POST /_fake/replay?room=ID` sends the room's newest message again
 /// under a new event id, as a hostile server may,
 /// `POST /_fake/hold-to-device?user=ID` keeps the user's to-device
@@ -677,9 +770,49 @@ fn handleMedia(hs: *Homeserver, request: *http.Server.Request, parts: []const []
 /// reports the change in the next syncs of those who share a room with
 /// the user, and
 /// `POST /_fake/rotation?room=ID&msgs=N` gives each Megolm session of the
-/// room N messages.
-fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
+/// room N messages,
+/// `POST /_fake/event?room=ID` adds the event of its body, an object of
+/// `type`, `sender`, `content` and an optional `state_key`, and
+/// `PUT /_fake/account-data?user=ID&type=TYPE` sets the user's global
+/// account data of the type to its body.
+fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8, body: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
+    if (std.mem.eql(u8, path, "/_fake/event")) {
+        var room_buffer: [256]u8 = undefined;
+        const room_id = target.param("room", &room_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the room");
+        var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return respondError(request, .bad_request, "M_BAD_JSON", "Give an event");
+        if (parsed != .object) return respondError(request, .bad_request, "M_BAD_JSON", "Give an event");
+        const fields = parsed.object;
+        const event_type = fields.get("type") orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give a type");
+        const sender = fields.get("sender") orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give a sender");
+        const content = fields.get("content") orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give a content");
+        if (event_type != .string or sender != .string) return respondError(request, .bad_request, "M_BAD_JSON", "A type and a sender are strings");
+        const state_key: ?[]const u8 = if (fields.get("state_key")) |k| (if (k == .string) k.string else null) else null;
+        const world = hs.lock();
+        defer hs.unlock();
+        const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+        const e = try world.addEvent(room, .{
+            .type = event_type.string,
+            .sender = sender.string,
+            .state_key = state_key,
+            .content = try std.json.Stringify.valueAlloc(arena, content, .{}),
+        });
+        var response: [128]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"event_id\":\"{s}\"}}", .{e.id}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/account-data")) {
+        var user_buffer: [256]u8 = undefined;
+        var type_buffer: [256]u8 = undefined;
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const event_type = target.param("type", &type_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the type");
+        const world = hs.lock();
+        defer hs.unlock();
+        try world.setAccountData(null, user_id, event_type, body);
+        return respond(request, "{}", .ok);
+    }
     if (std.mem.eql(u8, path, "/_fake/inject")) {
         const events = if (target.param("events", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch 20 else 20;
         const rooms = if (target.param("rooms", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch 10 else 10;
@@ -699,6 +832,15 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         defer hs.unlock();
         hs.corrupt_next_sync = true;
         return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/media-requests")) {
+        const count = blk: {
+            _ = hs.lock();
+            defer hs.unlock();
+            break :blk hs.media_requests;
+        };
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/to-device-count")) {
         var user_buffer: [256]u8 = undefined;

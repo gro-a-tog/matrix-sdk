@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const json = @import("json.zig");
+const push = @import("push/root.zig");
 
 /// An event, read from the client-server API.
 pub const Event = struct {
@@ -40,6 +41,13 @@ pub const Event = struct {
     /// when its type came first, as servers write it, and read once more
     /// at the end when it came after.
     pub fn read(r: *json.Reader) json.Error!Event {
+        return readNoting(r, null);
+    }
+
+    /// Reads an event as `read` does, and notes in `noted`, when it is
+    /// given, the fields of a clear event's content that the push rules
+    /// read, as the reader passes over them.
+    pub fn readNoting(r: *json.Reader, noted: ?*push.Content) json.Error!Event {
         _ = try r.peek();
         const start = r.scanner.cursor;
         var event: Event = .{ .raw = undefined };
@@ -58,6 +66,9 @@ pub const Event = struct {
                     event.encrypted = try Encrypted.read(r);
                     event.content = r.document()[content_start..r.scanner.cursor];
                     has_read_encrypted = true;
+                } else if (noted) |content| {
+                    content.* = try push.Content.read(r);
+                    event.content = content.raw;
                 } else {
                     event.content = try r.raw();
                 },
