@@ -25,6 +25,8 @@ pub const sync = @import("sync.zig");
 pub const Changes = sync.Changes;
 pub const Client = @import("Client.zig");
 pub const crypto = @import("crypto.zig");
+pub const push = @import("push/root.zig");
+pub const media = @import("media/root.zig");
 
 test {
     _ = json;
@@ -35,4 +37,6 @@ test {
     _ = sync;
     _ = Client;
     _ = crypto;
+    _ = push;
+    _ = media;
 }

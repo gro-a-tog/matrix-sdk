@@ -14,7 +14,8 @@
 //! columns in one allocation. The few devices a room's events come from go
 //! into the buffer once each, and an item names its device by its place in
 //! `devices`, as `std.zig.Ast` names a node by its index, so that a device
-//! learnt after the event decrypted costs the item no copy.
+//! learnt after the event decrypted costs the item no copy. The sounds the
+//! push rules name are kept the same way, in `sounds`.
 
 const Timeline = @This();
 
@@ -24,6 +25,7 @@ const event = @import("../event.zig");
 const Event = event.Event;
 const Relation = event.Relation;
 pub const Withheld = event.Withheld;
+const push = @import("../push/root.zig");
 
 items: std.ArrayList(Item),
 bytes: std.ArrayList(u8),
@@ -32,8 +34,11 @@ page: std.ArrayList(Item),
 /// The ids of the devices that the events came from, each once, as spans
 /// of `bytes`, in the order the timeline met them.
 devices: std.ArrayList(Span),
+/// The sounds the push rules named for the events, each once, as spans of
+/// `bytes`. An item names one by its place here plus one.
+sounds: std.ArrayList(Span),
 
-pub const empty: Timeline = .{ .items = .empty, .bytes = .empty, .page = .empty, .devices = .empty };
+pub const empty: Timeline = .{ .items = .empty, .bytes = .empty, .page = .empty, .devices = .empty, .sounds = .empty };
 
 /// A range of `bytes`.
 pub const Span = struct {
@@ -137,6 +142,18 @@ pub const Device = enum(u16) {
     }
 };
 
+/// What an item knows beside its fields, in one byte.
+pub const Flags = bitpack struct(u8) {
+    is_redacted: bool = false,
+    /// Whether the push rules decided for the event. An event read back
+    /// from the store, or paged back, waits until something asks.
+    is_evaluated: bool = false,
+    notifies: bool = false,
+    highlights: bool = false,
+    /// The sound's place in `sounds` plus one, or 0 for none.
+    sound: u4 = 0,
+};
+
 /// An event in the timeline, as spans of `bytes`. Every event the client
 /// holds takes one, so its fields are packed into 112 bytes.
 pub const Item = struct {
@@ -160,7 +177,7 @@ pub const Item = struct {
     encryption: Encryption,
     failure: Failure,
     withheld: Withheld,
-    is_redacted: bool,
+    flags: Flags,
 
     comptime {
         std.debug.assert(@sizeOf(Item) == 112);
@@ -193,6 +210,10 @@ pub const Entry = struct {
     failure: Failure,
     /// Why the sender withheld the session a waiting event waits for.
     withheld: Withheld,
+    /// What the push rules decided for the event, or null before they
+    /// were asked: `Client.pushActions` asks for an event read back from
+    /// the store or paged back.
+    push: ?push.Actions,
 
     /// Whether the event came encrypted, decrypted or not.
     pub fn isEncrypted(e: Entry) bool {
@@ -205,6 +226,7 @@ pub fn deinit(timeline: *Timeline, gpa: Allocator) void {
     timeline.bytes.deinit(gpa);
     timeline.page.deinit(gpa);
     timeline.devices.deinit(gpa);
+    timeline.sounds.deinit(gpa);
     timeline.* = undefined;
 }
 
@@ -242,12 +264,17 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
             .key = item.relation_key.slice(b),
         },
         .send_state = item.send_state,
-        .is_redacted = item.is_redacted,
+        .is_redacted = item.flags.is_redacted,
         .encryption = item.encryption,
         .plaintext = item.plaintext.slice(b),
         .sender_device = if (item.sender_device.unwrap()) |i| timeline.devices.items[i].slice(b) else null,
         .failure = item.failure,
         .withheld = item.withheld,
+        .push = if (item.flags.is_evaluated) .{
+            .notify = item.flags.notifies,
+            .highlight = item.flags.highlights,
+            .sound = if (item.flags.sound != 0) timeline.sounds.items[item.flags.sound - 1].slice(b) else null,
+        } else null,
     };
 }
 
@@ -256,6 +283,7 @@ pub fn clear(timeline: *Timeline) void {
     timeline.items.clearRetainingCapacity();
     timeline.bytes.clearRetainingCapacity();
     timeline.devices.clearRetainingCapacity();
+    timeline.sounds.clearRetainingCapacity();
 }
 
 /// Adds `e` as the newest event, with what it decrypted to when it came
@@ -301,6 +329,30 @@ pub fn setDecrypted(timeline: *Timeline, gpa: Allocator, index: usize, decryptio
         item.relation_key = try timeline.spanOf(gpa, base, decryption.plaintext, rel.key);
     }
     item.encryption = .decrypted;
+}
+
+/// Records what the push rules decided for the event at `index`. A sound
+/// past the fifteen a timeline names is kept as "default".
+pub fn setPush(timeline: *Timeline, gpa: Allocator, index: usize, actions: push.Actions) Allocator.Error!void {
+    const sound: u4 = if (actions.sound) |name| try timeline.internSound(gpa, name) else 0;
+    const flags = &timeline.items.items[index].flags;
+    flags.is_evaluated = true;
+    flags.notifies = actions.notify;
+    flags.highlights = actions.highlight;
+    flags.sound = sound;
+}
+
+/// The place in `sounds` plus one of `name`, which goes into `bytes` the
+/// first time, as `internDevice` keeps a device.
+fn internSound(timeline: *Timeline, gpa: Allocator, name: []const u8) Allocator.Error!u4 {
+    for (timeline.sounds.items, 1..) |span, i| {
+        if (std.mem.eql(u8, span.slice(timeline.bytes.items), name)) return @intCast(i);
+    }
+    if (timeline.sounds.items.len == std.math.maxInt(u4)) return timeline.internSound(gpa, "default");
+    try timeline.sounds.ensureUnusedCapacity(gpa, 1);
+    const span = try timeline.copy(gpa, name);
+    timeline.sounds.appendAssumeCapacity(span);
+    return @intCast(timeline.sounds.items.len);
 }
 
 /// Records why the sender withheld the session that the waiting event at
@@ -393,7 +445,7 @@ pub fn appendLocal(timeline: *Timeline, gpa: Allocator, transaction_id: []const 
         .encryption = .none,
         .failure = .none,
         .withheld = .none,
-        .is_redacted = false,
+        .flags = .{},
     });
 }
 
@@ -461,7 +513,7 @@ pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted_raw: [
     item.sender_device = .unknown;
     // What it decrypted to is gone with the rest of it.
     if (item.encryption != .none) item.encryption = .failed;
-    item.is_redacted = true;
+    item.flags.is_redacted = true;
 }
 
 /// Copies `e`, and what it decrypted to, into `bytes`, and returns its
@@ -489,7 +541,7 @@ fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, posi
         .encryption = decryption.encryption,
         .failure = decryption.failure,
         .withheld = decryption.withheld,
-        .is_redacted = e.is_redacted,
+        .flags = .{ .is_redacted = e.is_redacted },
     };
     if (decryption.encryption == .decrypted) {
         const clear_base = timeline.bytes.items.len;

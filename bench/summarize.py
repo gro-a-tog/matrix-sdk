@@ -17,7 +17,15 @@ MEASURES = [
     ("incremental_sync", "incremental sync, 20 events"),
     ("paginate_back", "paging back 1,000 events"),
     ("open_store", "opening from the store"),
+    ("push_evaluate", "push rules over the first sync's 50,000 events"),
+    ("thumbnail_first", "a thumbnail of 32 KiB from the server"),
+    ("thumbnail_cached_100", "the same thumbnail 100 times from the cache"),
+    ("upload_encrypted_10mib", "10 MiB encrypted as it uploads"),
+    ("download_encrypted_10mib", "10 MiB fetched, checked and decrypted"),
 ]
+
+# The measures of the sync process, whose peak memory the table ends with.
+SYNC_MEASURES = {"initial_sync", "incremental_sync", "paginate_back", "decrypt_back", "send_100"}
 
 MEASURES_E2EE = [
     ("initial_sync", "initial sync, 50 encrypted rooms, 5,000 events, 100 room keys"),
@@ -46,6 +54,9 @@ def read(path):
 
 def cell(xs, scale, unit, digits):
     median = statistics.median(xs) / scale
+    # A small number keeps three digits, so that it reads as more than zero.
+    if median < 1:
+        digits = 3
     return f"{median:.{digits}f} {unit} ({min(xs) / scale:.{digits}f}–{max(xs) / scale:.{digits}f})"
 
 
@@ -64,6 +75,8 @@ def main():
     for measure, title in measures:
         zig = values[("zig", measure)]
         rust = values[("rust", measure)]
+        if not zig["wall_ns"] or not rust["wall_ns"]:
+            continue
         for key, label, scale, unit, digits in (
             ("wall_ns", "time", 1e6, "ms", 1),
             ("instructions", "instructions", 1e6, "M", 1),
@@ -73,8 +86,8 @@ def main():
             print(f"| {title} | {label} | {cell(zig[key], scale, unit, digits)} | {cell(rust[key], scale, unit, digits)} | {ratio:.2f}× |")
         title = ""
     print()
-    zig_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "zig" and "hwm_kib" in v and m != "open_store")
-    rust_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "rust" and "hwm_kib" in v and m != "open_store")
+    zig_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "zig" and v["hwm_kib"] and m in SYNC_MEASURES)
+    rust_hwm = max(max(v["hwm_kib"]) for (s, m), v in values.items() if s == "rust" and v["hwm_kib"] and m in SYNC_MEASURES)
     print(f"Peak resident memory of the sync process: matrix-sdk {zig_hwm / 1024:.1f} MiB, matrix-rust-sdk {rust_hwm / 1024:.1f} MiB.")
     for (side, measure), v in sorted(values.items()):
         if "count" in v:
