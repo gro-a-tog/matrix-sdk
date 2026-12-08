@@ -21,6 +21,7 @@ const Io = std.Io;
 const Aes256 = std.crypto.core.aes.Aes256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const json = @import("../json.zig");
+const native_endian = @import("builtin").cpu.arch.endian();
 
 /// The key and the IV of one attachment.
 pub const Key = struct {
@@ -41,9 +42,9 @@ pub const Key = struct {
 
 /// AES-256 in counter mode, with the whole of the IV as a 128-bit
 /// big-endian counter, applied to a stream in pieces of any length. The
-/// whole blocks of a piece go through `std.crypto.core.modes.ctr`, which
-/// encrypts several counters at once; the keystream left from a block that
-/// a piece ended inside is kept for the next.
+/// whole blocks of a piece go through the cipher several counters at once,
+/// as `std.crypto.core.modes.ctr` sends them; the keystream left from a
+/// block that a piece ended inside is kept for the next.
 pub const Ctr = struct {
     aes: std.crypto.core.aes.AesEncryptCtx(Aes256),
     /// The counter of the next block of keystream.
@@ -67,8 +68,7 @@ pub const Ctr = struct {
         }
         const whole = (src.len - i) / 16 * 16;
         if (whole != 0) {
-            std.crypto.core.modes.ctr(@TypeOf(c.aes), c.aes, dst[i..][0..whole], src[i..][0..whole], c.counter, .big);
-            c.advance(whole / 16);
+            c.applyBlocks(dst[i..][0..whole], src[i..][0..whole]);
             i += whole;
         }
         if (i < src.len) {
@@ -85,6 +85,54 @@ pub const Ctr = struct {
     fn advance(c: *Ctr, blocks: usize) void {
         const n = std.mem.readInt(u128, &c.counter, .big);
         std.mem.writeInt(u128, &c.counter, n +% blocks, .big);
+    }
+
+    /// Applies the keystream to whole blocks, a group of counters at a time
+    /// through the cipher's `xorWide`, as `std.crypto.core.modes.ctrSlice`
+    /// does. It departs from `ctrSlice` in how it makes the counters:
+    /// `ctrSlice` writes each as a 128-bit integer with `std.mem.writeInt`,
+    /// which the compiler turns into byte shifts and moves that cost four
+    /// times what the cipher does, where here each is the counter's two
+    /// halves in the lanes of a vector, added to and byte-swapped there. A
+    /// group whose low half would carry goes a block at a time.
+    fn applyBlocks(c: *Ctr, dst: []u8, src: []const u8) void {
+        const count = @TypeOf(c.aes).block.parallel.optimal_parallel_blocks;
+        const wide = 16 * count;
+        const Lanes = @Vector(2, u64);
+        const Bytes = @Vector(16, u8);
+        // Each half big-endian, the high half first.
+        const order: @Vector(16, i32) = switch (native_endian) {
+            .little => .{ 7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8 },
+            .big => .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 },
+        };
+        var high = std.mem.readInt(u64, c.counter[0..8], .big);
+        var low = std.mem.readInt(u64, c.counter[8..16], .big);
+        var i: usize = 0;
+        while (i < src.len) {
+            if (i + wide <= src.len and low <= std.math.maxInt(u64) - count) {
+                const base: Lanes = .{ high, low };
+                var counters: [wide]u8 = undefined;
+                inline for (0..count) |j| {
+                    const lanes: Bytes = @bitCast(base + Lanes{ 0, j });
+                    // A store of each vector: a bit cast of the array of
+                    // vectors to bytes takes them apart byte by byte.
+                    counters[16 * j ..][0..16].* = @shuffle(u8, lanes, undefined, order);
+                }
+                c.aes.xorWide(count, dst[i..][0..wide], src[i..][0..wide], counters);
+                low += count;
+                i += wide;
+                continue;
+            }
+            var counter: [16]u8 = undefined;
+            std.mem.writeInt(u64, counter[0..8], high, .big);
+            std.mem.writeInt(u64, counter[8..16], low, .big);
+            c.aes.xor(dst[i..][0..16], src[i..][0..16], counter);
+            low +%= 1;
+            high +%= @intFromBool(low == 0);
+            i += 16;
+        }
+        std.mem.writeInt(u64, c.counter[0..8], high, .big);
+        std.mem.writeInt(u64, c.counter[8..16], low, .big);
     }
 };
 
@@ -279,6 +327,25 @@ test Ctr {
             ctr.apply(out[i..][0..n], plaintext[i..][0..n]);
         }
         try std.testing.expectEqualSlices(u8, &expected, &out);
+    }
+}
+
+test "whole blocks agree with std's counter mode, across a carry into the high half" {
+    var message: [4096 + 48]u8 = undefined;
+    for (&message, 0..) |*b, i| b.* = @truncate(i *% 13);
+    const lows = [_]u64{ 0, 5, std.math.maxInt(u64) - 3, std.math.maxInt(u64) };
+    for (lows) |low| {
+        var key: Key = .{ .key = @splat(9), .iv = undefined };
+        std.mem.writeInt(u64, key.iv[0..8], 0x0102030405060708, .big);
+        std.mem.writeInt(u64, key.iv[8..16], low, .big);
+        var expected: [message.len]u8 = undefined;
+        std.crypto.core.modes.ctr(std.crypto.core.aes.AesEncryptCtx(Aes256), Aes256.initEnc(key.key), &expected, &message, key.iv, .big);
+        var ctr: Ctr = .init(key);
+        var out: [message.len]u8 = undefined;
+        ctr.apply(&out, &message);
+        try std.testing.expectEqualSlices(u8, &expected, &out);
+        const next = std.mem.readInt(u128, &key.iv, .big) +% (message.len / 16);
+        try std.testing.expectEqual(next, std.mem.readInt(u128, &ctr.counter, .big));
     }
 }
 
