@@ -68,7 +68,12 @@ typedef enum matrix_status {
      * key. */
     MATRIX_ERROR_NO_ENCRYPTION = 13,
     /* The store's keys do not open with the pickle key given. */
-    MATRIX_ERROR_BAD_PICKLE_KEY = 14
+    MATRIX_ERROR_BAD_PICKLE_KEY = 14,
+    /* An encrypted attachment's ciphertext is not the one its event
+     * hashed: it was changed, and none of it was decrypted. */
+    MATRIX_ERROR_HASH_MISMATCH = 15,
+    /* The caller's buffer cannot hold the download. */
+    MATRIX_ERROR_BUFFER_TOO_SMALL = 16
 } matrix_status;
 
 typedef struct matrix_string {
@@ -201,9 +206,17 @@ typedef struct matrix_room_info {
     bool is_encrypted;
     uint32_t joined_member_count;
     uint32_t invited_member_count;
+    /* The server's counts of the events that notify, and of those that
+     * highlight, since the user last read the room. */
     uint32_t notification_count;
     uint32_t highlight_count;
     size_t timeline_len;
+    /* The same counts by the user's push rules, as this client evaluates
+     * them, also for the events that decrypted, which the server cannot
+     * read. They count the events after the user's latest receipt or
+     * their own latest event. */
+    uint32_t push_notification_count;
+    uint32_t push_highlight_count;
 } matrix_room_info;
 
 matrix_status matrix_room_get_info(const matrix_room *room, matrix_room_info *info);
@@ -339,10 +352,138 @@ matrix_status matrix_client_react(matrix_client *client, matrix_room *room, cons
 matrix_status matrix_client_redact(matrix_client *client, matrix_room *room, const char *event_id, const char *reason, matrix_string *redaction_id);
 matrix_status matrix_client_send_read_receipt(matrix_client *client, matrix_room *room, const char *event_id);
 
+/* Media. Downloads go through a cache on disk, which keeps each file and
+ * thumbnail under a size limit and drops the one used longest ago. A
+ * client with a store file keeps its cache beside it, in a directory
+ * named after the file with ".media" after it, of 256 MiB; a client with
+ * its store in memory keeps none until matrix_client_set_media_cache.
+ * Downloads stream from the server or the cache into their destination,
+ * so a large file never sits whole in memory, unless the destination is
+ * the client's own memory, as for matrix_client_download. */
+
 /* Downloads the media of an mxc:// URI. With width and height not zero, a
  * thumbnail of about that size. The bytes stay valid until the next
  * call. */
 matrix_status matrix_client_download(matrix_client *client, const char *uri, uint32_t width, uint32_t height, matrix_string *bytes, matrix_string *content_type);
+/* The same into the caller's buffer of capacity bytes, setting size to
+ * how many it wrote, or failing with MATRIX_ERROR_BUFFER_TOO_SMALL. */
+matrix_status matrix_client_download_to_buffer(matrix_client *client, const char *uri, uint32_t width, uint32_t height, uint8_t *buffer, size_t capacity, size_t *size, matrix_string *content_type);
+/* The same into the file at path, which it makes or empties, and removes
+ * when the download fails. */
+matrix_status matrix_client_download_to_file(matrix_client *client, const char *uri, uint32_t width, uint32_t height, const char *path, matrix_string *content_type);
+
+/* Downloads the file of the message at index of the room's timeline, such
+ * as an m.image. An encrypted attachment is decrypted only after the
+ * SHA-256 of its whole ciphertext matched its event's: a file that does
+ * not match fails with MATRIX_ERROR_HASH_MISMATCH, and no byte of it is
+ * written. With width and height not zero, it downloads the thumbnail the
+ * message names, or for a file in the clear that names none, one of about
+ * that size that the server makes. A message with no file fails with
+ * MATRIX_ERROR_NOT_FOUND. */
+matrix_status matrix_client_download_item(matrix_client *client, const matrix_room *room, size_t index, uint32_t width, uint32_t height, matrix_string *bytes, matrix_string *content_type);
+matrix_status matrix_client_download_item_to_file(matrix_client *client, const matrix_room *room, size_t index, uint32_t width, uint32_t height, const char *path, matrix_string *content_type);
+
+/* Puts the media cache in the directory at path, which the client copies
+ * and makes when first needed, under max_bytes. A NULL path or a
+ * max_bytes of 0 keeps nothing; an encrypted download then waits for its
+ * check in an unnamed file of the working directory. */
+matrix_status matrix_client_set_media_cache(matrix_client *client, const char *path, uint64_t max_bytes);
+
+/* The largest upload the server takes, in bytes, or 0 when it sets none. */
+matrix_status matrix_client_media_config(matrix_client *client, uint64_t *upload_size);
+
+/* Uploads len bytes of data, and gives the mxc:// URI of the file, valid
+ * until the next call. content_type and filename may be NULL. */
+matrix_status matrix_client_upload(matrix_client *client, const uint8_t *data, size_t len, const char *content_type, const char *filename, matrix_string *content_uri);
+/* The same from the file at path, read as it goes up. */
+matrix_status matrix_client_upload_file(matrix_client *client, const char *path, const char *content_type, const char *filename, matrix_string *content_uri);
+
+typedef enum matrix_media_kind {
+    MATRIX_MEDIA_IMAGE = 0,
+    MATRIX_MEDIA_FILE = 1,
+    MATRIX_MEDIA_VIDEO = 2,
+    MATRIX_MEDIA_AUDIO = 3
+} matrix_media_kind;
+
+/* A file to send as a message. It starts with its size, as the structs
+ * the library fills do, and a field past the size the caller set counts
+ * as zero. Zero, or NULL, for a field means none. */
+typedef struct matrix_attachment {
+    size_t size;
+    matrix_media_kind kind;
+    /* What a client that shows no file shows: its name or a caption. NULL
+     * takes filename. */
+    const char *body;
+    const char *filename;
+    /* NULL means application/octet-stream. */
+    const char *content_type;
+    /* The file: the one at path, or when path is NULL, data_len bytes of
+     * data. */
+    const char *path;
+    const uint8_t *data;
+    size_t data_len;
+    /* The size in pixels of a picture or a video. */
+    uint32_t width;
+    uint32_t height;
+    /* How long a video or a recording lasts. */
+    uint64_t duration_ms;
+    /* A picture of the file that the caller made, from thumbnail_path or
+     * thumbnail_data; none when both are NULL. */
+    const char *thumbnail_path;
+    const uint8_t *thumbnail_data;
+    size_t thumbnail_len;
+    /* NULL means image/jpeg. */
+    const char *thumbnail_content_type;
+    uint32_t thumbnail_width;
+    uint32_t thumbnail_height;
+} matrix_attachment;
+
+/* Uploads the attachment, and its thumbnail first, then sends the message
+ * that points at them, with their info. In an encrypted room both go up
+ * encrypted, each under a key of its own, and the server sees no byte,
+ * name or type of either. transaction_id works as for
+ * matrix_client_send_text. */
+matrix_status matrix_client_send_media(matrix_client *client, matrix_room *room, const matrix_attachment *attachment, const char *transaction_id, matrix_string *event_id);
+
+/* Push rules: the rules of the user's account data m.push_rules, over the
+ * server's default rules, as the specification orders them. */
+
+typedef struct matrix_push_actions {
+    size_t size;
+    /* Whether the event notifies the user. */
+    bool notify;
+    /* Whether it highlights, as a mention of the user does. */
+    bool highlight;
+    /* The sound it plays, such as "default" or "ring", when has_sound. */
+    matrix_string sound;
+    bool has_sound;
+} matrix_push_actions;
+
+/* What the push rules decide for the event at index of the room's
+ * timeline: for an encrypted event, what it decrypted to. The sync
+ * decides for each event it brings; an event read from the store or paged
+ * back is decided on the first call. */
+matrix_status matrix_client_push_actions(matrix_client *client, matrix_room *room, size_t index, matrix_push_actions *actions);
+
+typedef enum matrix_push_rule_kind {
+    MATRIX_PUSH_RULE_OVERRIDE = 0,
+    MATRIX_PUSH_RULE_CONTENT = 1,
+    MATRIX_PUSH_RULE_ROOM = 2,
+    MATRIX_PUSH_RULE_SENDER = 3,
+    MATRIX_PUSH_RULE_UNDERRIDE = 4
+} matrix_push_rule_kind;
+
+/* Adds or replaces the user's rule of kind with rule_id, through the
+ * server's push rules API. rule is its JSON without its id: "actions",
+ * and "conditions" for an override or underride rule or "pattern" for a
+ * content rule. before or after, either may be NULL, names the rule it
+ * goes beside. The next sync brings the rules as the server keeps them. */
+matrix_status matrix_client_set_push_rule(matrix_client *client, matrix_push_rule_kind kind, const char *rule_id, const char *rule, const char *before, const char *after);
+/* Removes a rule of the user's; a default rule can only be turned off. */
+matrix_status matrix_client_delete_push_rule(matrix_client *client, matrix_push_rule_kind kind, const char *rule_id);
+matrix_status matrix_client_set_push_rule_enabled(matrix_client *client, matrix_push_rule_kind kind, const char *rule_id, bool enabled);
+/* actions is a JSON array, such as ["notify",{"set_tweak":"sound","value":"default"}]. */
+matrix_status matrix_client_set_push_rule_actions(matrix_client *client, matrix_push_rule_kind kind, const char *rule_id, const char *actions);
 
 #ifdef __cplusplus
 }

@@ -1598,6 +1598,15 @@ test "an encrypted attachment that one client sends, another reads" {
     out.clearRetainingCapacity();
     _ = try b.downloadEncrypted(&thumbnail, &out.writer);
     try expectEqualStrings("a small picture", out.written());
+    // The same through the message, which names its files.
+    const vault = b.getRoom(vault_id).?;
+    out.clearRetainingCapacity();
+    _ = try b.downloadEventMedia(vault, vault.timeline.len() - 1, .{ .width = 32, .height = 32 }, &out.writer);
+    try expectEqualStrings("a small picture", out.written());
+    out.clearRetainingCapacity();
+    _ = try b.downloadEventMedia(vault, vault.timeline.len() - 1, null, &out.writer);
+    try std.testing.expectEqualSlices(u8, &picture, out.written());
+    try std.testing.expectError(error.NotFound, b.downloadEventMedia(vault, 0, null, &out.writer));
 
     // The server holds only ciphertext, and no name or type.
     const world = s.hs.lock();

@@ -2640,6 +2640,62 @@ pub fn downloadEncrypted(client: *Client, file: *const media.EncryptedFile, w: *
     return client.getMedia(file.url, null, .{ .encrypted = .{ .file = file, .w = w } });
 }
 
+/// What a message's file or its thumbnail is, as its content names it.
+const EventMedia = union(enum) {
+    url: []const u8,
+    file: media.EncryptedFile,
+};
+
+/// Downloads the file of the message at `index` of the timeline of `r`
+/// into `w`, decrypting an encrypted attachment. With `thumbnail`, it
+/// downloads the thumbnail the message names, or for a file in the clear
+/// that names none, one of that size that the server makes. A message with
+/// no file fails with `error.NotFound`.
+pub fn downloadEventMedia(client: *Client, r: *const Room, index: usize, thumbnail: ?ThumbnailOptions, w: *Io.Writer) !Media {
+    if (index >= r.timeline.len()) return error.NotFound;
+    defer _ = client.arena.reset(.retain_capacity);
+    const content = r.timeline.get(index).content;
+    const found = readEventMedia(content, thumbnail != null, client.arena.allocator()) catch return error.BadResponse;
+    if (thumbnail != null) if (found.thumbnail) |t| switch (t) {
+        .url => |url| return client.download(url, w),
+        .file => |*file| return client.downloadEncrypted(file, w),
+    };
+    return switch (found.file orelse return error.NotFound) {
+        .url => |url| if (thumbnail) |t| client.downloadThumbnail(url, t, w) else client.download(url, w),
+        // The server cannot make a thumbnail of a file it cannot read.
+        .file => |*file| if (thumbnail != null) error.NotFound else client.downloadEncrypted(file, w),
+    };
+}
+
+fn readEventMedia(content: []const u8, wants_thumbnail: bool, arena: Allocator) !struct { file: ?EventMedia, thumbnail: ?EventMedia } {
+    var file: ?EventMedia = null;
+    var thumbnail: ?EventMedia = null;
+    var nesting: json.Nesting = .{};
+    var r = nesting.reader(content, arena);
+    try r.beginObject();
+    while (try r.nextKey()) |key| {
+        if (std.mem.eql(u8, key, "url")) {
+            const url = try r.optionalString();
+            // An encrypted file outranks a URL beside it, which a server
+            // could have added.
+            if (url != null and (file == null or file.? != .file)) file = .{ .url = url.? };
+        } else if (std.mem.eql(u8, key, "file")) {
+            file = .{ .file = try media.EncryptedFile.read(&r) };
+        } else if (wants_thumbnail and std.mem.eql(u8, key, "info") and try r.peek() == .object_begin) {
+            try r.beginObject();
+            while (try r.nextKey()) |info_key| {
+                if (std.mem.eql(u8, info_key, "thumbnail_url")) {
+                    const url = try r.optionalString();
+                    if (url != null and (thumbnail == null or thumbnail.? != .file)) thumbnail = .{ .url = url.? };
+                } else if (std.mem.eql(u8, info_key, "thumbnail_file")) {
+                    thumbnail = .{ .file = try media.EncryptedFile.read(&r) };
+                } else try r.skip();
+            }
+        } else try r.skip();
+    }
+    return .{ .file = file, .thumbnail = thumbnail };
+}
+
 /// Where a download goes: to the caller as it is, or decrypted after its
 /// hash is checked.
 const Sink = union(enum) {

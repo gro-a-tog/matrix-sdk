@@ -32,6 +32,8 @@ const Handle = struct {
     text: Io.Writer.Allocating,
     /// The bytes of the last download.
     media: Io.Writer.Allocating,
+    /// The directory of the media cache, which the client borrows.
+    media_cache_path: ?[]u8 = null,
 
     /// Records `err` for `lastError` and returns its status.
     fn fail(h: *Handle, err: anyerror) Status {
@@ -64,6 +66,8 @@ pub const Status = enum(c_int) {
     other = 12,
     no_encryption = 13,
     bad_pickle_key = 14,
+    hash_mismatch = 15,
+    buffer_too_small = 16,
 };
 
 fn statusOf(err: anyerror) Status {
@@ -78,6 +82,8 @@ fn statusOf(err: anyerror) Status {
         error.ServerError, error.BadResponse, error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken => .server,
         error.InvalidUrl => .invalid_argument,
         error.EncryptionUnavailable => .no_encryption,
+        error.HashMismatch => .hash_mismatch,
+        error.BufferTooSmall => .buffer_too_small,
         error.BadPickleKey, error.AuthenticationFailed => .bad_pickle_key,
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
@@ -134,6 +140,15 @@ fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Sta
     const out = result orelse return .invalid_argument;
     const o: ClientOptions = if (options) |p| p.* else std.mem.zeroes(ClientOptions);
     const h = gpa.create(Handle) catch return .out_of_memory;
+    // The media cache sits beside a store's file, at a path the handle
+    // keeps, since the caller's string may not outlive the call.
+    const media_cache_path: ?[]u8 = if (o.store_path) |p|
+        std.mem.concat(gpa, u8, &.{ std.mem.span(p), ".media" }) catch {
+            gpa.destroy(h);
+            return .out_of_memory;
+        }
+    else
+        null;
     h.threaded = .init(gpa, .{});
     // The client is started in place, since the `Io` it keeps points at
     // `threaded`, and a client that has made a request must not move.
@@ -144,11 +159,14 @@ fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Sta
         .lazy_load_members = !o.load_all_members,
         .durability = if (o.relaxed_durability) .normal else .full,
         .pickle_key = if (o.pickle_key) |p| p[0..o.pickle_key_len] else null,
+        .media_cache_path = media_cache_path,
     }) catch |err| {
+        if (media_cache_path) |p| gpa.free(p);
         h.threaded.deinit();
         gpa.destroy(h);
         return statusOf(err);
     };
+    h.media_cache_path = media_cache_path;
     h.error_text = .init(gpa);
     h.text = .init(gpa);
     h.media = .init(gpa);
@@ -162,6 +180,7 @@ fn clientFree(handle: ?*Handle) callconv(.c) void {
     h.error_text.deinit();
     h.text.deinit();
     h.media.deinit();
+    if (h.media_cache_path) |p| gpa.free(p);
     h.threaded.deinit();
     gpa.destroy(h);
 }
@@ -287,6 +306,8 @@ pub const RoomInfo = extern struct {
     notification_count: u32,
     highlight_count: u32,
     timeline_len: usize,
+    push_notification_count: u32,
+    push_highlight_count: u32,
 };
 
 fn roomGetInfo(room: *const Room, result: ?*RoomInfo) callconv(.c) Status {
@@ -310,6 +331,8 @@ fn roomGetInfo(room: *const Room, result: ?*RoomInfo) callconv(.c) Status {
         .notification_count = room.notification_count,
         .highlight_count = room.highlight_count,
         .timeline_len = room.timeline.len(),
+        .push_notification_count = room.push_notification_count,
+        .push_highlight_count = room.push_highlight_count,
     });
 }
 
@@ -466,6 +489,272 @@ fn download(h: *Handle, uri: [*:0]const u8, width: u32, height: u32, bytes: ?*St
     return .ok;
 }
 
+/// Copies the caller's `value`, a struct that starts with its size, into
+/// a struct of this library's size: the fields an older caller does not
+/// know of stay zero, which means their defaults, and those a newer caller
+/// knows of and this library does not are left out.
+fn readSized(comptime T: type, value: *const T) ?T {
+    const size = value.size;
+    if (size < @sizeOf(usize)) return null;
+    var v = std.mem.zeroes(T);
+    const n = @min(size, @sizeOf(T));
+    @memcpy(std.mem.asBytes(&v)[0..n], std.mem.asBytes(value)[0..n]);
+    return v;
+}
+
+fn thumbnailOf(width: u32, height: u32) ?Client.ThumbnailOptions {
+    return if (width != 0 and height != 0) .{ .width = width, .height = height } else null;
+}
+
+fn downloadToBuffer(h: *Handle, uri: [*:0]const u8, width: u32, height: u32, buffer: ?[*]u8, capacity: usize, size: ?*usize, content_type: ?*String) callconv(.c) Status {
+    var w: Io.Writer = .fixed(if (buffer) |b| b[0..capacity] else &.{});
+    const media = (if (thumbnailOf(width, height)) |t|
+        h.client.downloadThumbnail(std.mem.span(uri), t, &w)
+    else
+        h.client.download(std.mem.span(uri), &w)) catch |err| return h.fail(if (err == error.WriteFailed) error.BufferTooSmall else err);
+    if (size) |p| p.* = w.end;
+    if (content_type) |p| p.* = .of(media.content_type);
+    return .ok;
+}
+
+/// Downloads into the file at `path`, which it makes or empties, and
+/// removes again when the download fails.
+fn downloadToFile(h: *Handle, uri: [*:0]const u8, width: u32, height: u32, path: [*:0]const u8, content_type: ?*String) callconv(.c) Status {
+    const Download = struct {
+        uri: []const u8,
+        thumbnail: ?Client.ThumbnailOptions,
+        fn run(d: @This(), client: *Client, w: *Io.Writer) !Client.Media {
+            return if (d.thumbnail) |t| client.downloadThumbnail(d.uri, t, w) else client.download(d.uri, w);
+        }
+    };
+    return intoFile(h, std.mem.span(path), content_type, Download{ .uri = std.mem.span(uri), .thumbnail = thumbnailOf(width, height) });
+}
+
+fn intoFile(h: *Handle, path: []const u8, content_type: ?*String, job: anytype) Status {
+    const io = h.threaded.io();
+    const cwd = Io.Dir.cwd();
+    const file = cwd.createFile(io, path, .{}) catch |err| return h.fail(err);
+    var buffer: [16 * 1024]u8 = undefined;
+    var fw = file.writer(io, &buffer);
+    const media = job.run(&h.client, &fw.interface) catch |err| {
+        file.close(io);
+        cwd.deleteFile(io, path) catch {};
+        return h.fail(if (err == error.WriteFailed) fw.err orelse err else err);
+    };
+    fw.interface.flush() catch {
+        file.close(io);
+        cwd.deleteFile(io, path) catch {};
+        return h.fail(fw.err orelse error.WriteFailed);
+    };
+    file.close(io);
+    if (content_type) |p| p.* = .of(media.content_type);
+    return .ok;
+}
+
+fn downloadItem(h: *Handle, room: *const Room, index: usize, width: u32, height: u32, bytes: ?*String, content_type: ?*String) callconv(.c) Status {
+    h.media.clearRetainingCapacity();
+    const media = h.client.downloadEventMedia(room, index, thumbnailOf(width, height), &h.media.writer) catch |err| return h.fail(err);
+    if (bytes) |p| p.* = .of(h.media.written());
+    if (content_type) |p| p.* = .of(media.content_type);
+    return .ok;
+}
+
+fn downloadItemToFile(h: *Handle, room: *const Room, index: usize, width: u32, height: u32, path: [*:0]const u8, content_type: ?*String) callconv(.c) Status {
+    const Download = struct {
+        room: *const Room,
+        index: usize,
+        thumbnail: ?Client.ThumbnailOptions,
+        fn run(d: @This(), client: *Client, w: *Io.Writer) !Client.Media {
+            return client.downloadEventMedia(d.room, d.index, d.thumbnail, w);
+        }
+    };
+    return intoFile(h, std.mem.span(path), content_type, Download{ .room = room, .index = index, .thumbnail = thumbnailOf(width, height) });
+}
+
+fn setMediaCache(h: *Handle, path: ?[*:0]const u8, max_bytes: u64) callconv(.c) Status {
+    const copy: ?[]u8 = if (path) |p| gpa.dupe(u8, std.mem.span(p)) catch return h.fail(error.OutOfMemory) else null;
+    h.client.media_cache.deinit();
+    if (h.media_cache_path) |old| gpa.free(old);
+    h.media_cache_path = copy;
+    h.client.media_cache = .init(gpa, h.threaded.io(), .{ .path = copy, .max_bytes = max_bytes });
+    return .ok;
+}
+
+fn mediaConfig(h: *Handle, upload_size: ?*u64) callconv(.c) Status {
+    const config = h.client.mediaConfig() catch |err| return h.fail(err);
+    if (upload_size) |p| p.* = config.upload_size orelse 0;
+    return .ok;
+}
+
+fn upload(h: *Handle, data: ?[*]const u8, len: usize, content_type: ?[*:0]const u8, filename: ?[*:0]const u8, content_uri: ?*String) callconv(.c) Status {
+    var reader: Io.Reader = .fixed(if (data) |d| d[0..len] else &.{});
+    const uri = h.client.upload(&reader, len, uploadOptions(content_type, filename)) catch |err| return h.fail(err);
+    if (content_uri) |p| p.* = .of(uri);
+    return .ok;
+}
+
+fn uploadOptions(content_type: ?[*:0]const u8, filename: ?[*:0]const u8) Client.UploadOptions {
+    return .{
+        .content_type = optionalSpan(content_type) orelse "application/octet-stream",
+        .filename = optionalSpan(filename),
+    };
+}
+
+/// A file being read for an upload: from the caller's bytes, or from a
+/// file it names.
+const Source = struct {
+    file: ?Io.File = null,
+    file_reader: Io.File.Reader = undefined,
+    fixed: Io.Reader = undefined,
+    size: u64 = 0,
+
+    fn open(source: *Source, io: Io, path: ?[*:0]const u8, data: ?[*]const u8, len: usize, buffer: []u8) !void {
+        if (path) |p| {
+            const file = try Io.Dir.cwd().openFile(io, std.mem.span(p), .{});
+            errdefer file.close(io);
+            source.size = (try file.stat(io)).size;
+            source.file_reader = file.reader(io, buffer);
+            source.file = file;
+        } else {
+            source.fixed = .fixed(if (data) |d| d[0..len] else &.{});
+            source.size = len;
+        }
+    }
+
+    fn reader(source: *Source) *Io.Reader {
+        return if (source.file != null) &source.file_reader.interface else &source.fixed;
+    }
+
+    fn close(source: *Source, io: Io) void {
+        if (source.file) |f| f.close(io);
+    }
+};
+
+fn uploadFile(h: *Handle, path: [*:0]const u8, content_type: ?[*:0]const u8, filename: ?[*:0]const u8, content_uri: ?*String) callconv(.c) Status {
+    const io = h.threaded.io();
+    var buffer: [16 * 1024]u8 = undefined;
+    var source: Source = .{};
+    source.open(io, path, null, 0, &buffer) catch |err| return h.fail(err);
+    defer source.close(io);
+    const uri = h.client.upload(source.reader(), source.size, uploadOptions(content_type, filename)) catch |err| return h.fail(err);
+    if (content_uri) |p| p.* = .of(uri);
+    return .ok;
+}
+
+pub const MediaKind = enum(c_int) { image = 0, file = 1, video = 2, audio = 3 };
+
+pub const Attachment = extern struct {
+    size: usize = @sizeOf(Attachment),
+    kind: MediaKind,
+    body: ?[*:0]const u8,
+    filename: ?[*:0]const u8,
+    content_type: ?[*:0]const u8,
+    path: ?[*:0]const u8,
+    data: ?[*]const u8,
+    data_len: usize,
+    width: u32,
+    height: u32,
+    duration_ms: u64,
+    thumbnail_path: ?[*:0]const u8,
+    thumbnail_data: ?[*]const u8,
+    thumbnail_len: usize,
+    thumbnail_content_type: ?[*:0]const u8,
+    thumbnail_width: u32,
+    thumbnail_height: u32,
+};
+
+fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transaction_id: ?[*:0]const u8, event_id: ?*String) callconv(.c) Status {
+    const a = readSized(Attachment, attachment orelse return .invalid_argument) orelse return .invalid_argument;
+    const io = h.threaded.io();
+    var buffer: [16 * 1024]u8 = undefined;
+    var source: Source = .{};
+    source.open(io, a.path, a.data, a.data_len, &buffer) catch |err| return h.fail(err);
+    defer source.close(io);
+    var thumbnail_buffer: [16 * 1024]u8 = undefined;
+    var thumbnail_source: Source = .{};
+    const has_thumbnail = a.thumbnail_path != null or a.thumbnail_data != null;
+    if (has_thumbnail) thumbnail_source.open(io, a.thumbnail_path, a.thumbnail_data, a.thumbnail_len, &thumbnail_buffer) catch |err| return h.fail(err);
+    defer thumbnail_source.close(io);
+    const name = optionalSpan(a.filename);
+    const id = h.client.sendMedia(room, .{
+        .kind = switch (a.kind) {
+            .image => .image,
+            .file => .file,
+            .video => .video,
+            .audio => .audio,
+        },
+        .body = optionalSpan(a.body) orelse name orelse "file",
+        .filename = name,
+        .content_type = optionalSpan(a.content_type) orelse "application/octet-stream",
+        .reader = source.reader(),
+        .size = source.size,
+        .width = if (a.width != 0) a.width else null,
+        .height = if (a.height != 0) a.height else null,
+        .duration_ms = if (a.duration_ms != 0) a.duration_ms else null,
+        .thumbnail = if (has_thumbnail) .{
+            .reader = thumbnail_source.reader(),
+            .size = thumbnail_source.size,
+            .content_type = optionalSpan(a.thumbnail_content_type) orelse "image/jpeg",
+            .width = if (a.thumbnail_width != 0) a.thumbnail_width else null,
+            .height = if (a.thumbnail_height != 0) a.thumbnail_height else null,
+        } else null,
+    }, .{ .transaction_id = optionalSpan(transaction_id) }) catch |err| return h.fail(err);
+    if (event_id) |p| p.* = .of(id);
+    return .ok;
+}
+
+pub const PushActions = extern struct {
+    size: usize = @sizeOf(PushActions),
+    notify: bool,
+    highlight: bool,
+    sound: String,
+    has_sound: bool,
+};
+
+fn pushActions(h: *Handle, room: *Room, index: usize, result: ?*PushActions) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    if (index >= room.timeline.len()) return .invalid_argument;
+    const actions = h.client.pushActions(room, index) catch |err| return h.fail(err);
+    return writeSized(PushActions, out, .{
+        .notify = actions.notify,
+        .highlight = actions.highlight,
+        .sound = .ofOptional(actions.sound),
+        .has_sound = actions.sound != null,
+    });
+}
+
+pub const PushRuleKind = enum(c_int) { override = 0, content = 1, room = 2, sender = 3, underride = 4 };
+
+fn kindOf(kind: PushRuleKind) matrix.push.Ruleset.Kind {
+    return switch (kind) {
+        .override => .override,
+        .content => .content,
+        .room => .room,
+        .sender => .sender,
+        .underride => .underride,
+    };
+}
+
+fn setPushRule(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, rule: [*:0]const u8, before: ?[*:0]const u8, after: ?[*:0]const u8) callconv(.c) Status {
+    h.client.setPushRule(kindOf(kind), std.mem.span(rule_id), std.mem.span(rule), .{ .before = optionalSpan(before), .after = optionalSpan(after) }) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn deletePushRule(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8) callconv(.c) Status {
+    h.client.deletePushRule(kindOf(kind), std.mem.span(rule_id)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn setPushRuleEnabled(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, is_enabled: bool) callconv(.c) Status {
+    h.client.setPushRuleEnabled(kindOf(kind), std.mem.span(rule_id), is_enabled) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn setPushRuleActions(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, actions: [*:0]const u8) callconv(.c) Status {
+    h.client.setPushRuleActions(kindOf(kind), std.mem.span(rule_id), std.mem.span(actions)) catch |err| return h.fail(err);
+    return .ok;
+}
+
 comptime {
     for (.{
         .{ &clientNew, "matrix_client_new" },
@@ -494,6 +783,20 @@ comptime {
         .{ &redact, "matrix_client_redact" },
         .{ &sendReadReceipt, "matrix_client_send_read_receipt" },
         .{ &download, "matrix_client_download" },
+        .{ &downloadToBuffer, "matrix_client_download_to_buffer" },
+        .{ &downloadToFile, "matrix_client_download_to_file" },
+        .{ &downloadItem, "matrix_client_download_item" },
+        .{ &downloadItemToFile, "matrix_client_download_item_to_file" },
+        .{ &setMediaCache, "matrix_client_set_media_cache" },
+        .{ &mediaConfig, "matrix_client_media_config" },
+        .{ &upload, "matrix_client_upload" },
+        .{ &uploadFile, "matrix_client_upload_file" },
+        .{ &sendMedia, "matrix_client_send_media" },
+        .{ &pushActions, "matrix_client_push_actions" },
+        .{ &setPushRule, "matrix_client_set_push_rule" },
+        .{ &deletePushRule, "matrix_client_delete_push_rule" },
+        .{ &setPushRuleEnabled, "matrix_client_set_push_rule_enabled" },
+        .{ &setPushRuleActions, "matrix_client_set_push_rule_actions" },
     }) |entry| @export(entry[0], .{ .name = entry[1] });
 }
 
