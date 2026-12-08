@@ -1,0 +1,490 @@
+//! Trust against the fake homeserver, with two or three clients:
+//! cross-signing, verification by emoji over to-device messages and in a
+//! room, secret storage, and key backup. Each test starts a fresh small
+//! world, whose events the clock dates, since a client takes a request
+//! in a room only while it is young.
+
+const std = @import("std");
+const matrix = @import("matrix");
+const fake = @import("fake");
+
+const gpa = std.testing.allocator;
+const io = std.testing.io;
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+const Client = matrix.Client;
+const Verification = matrix.crypto.Verification;
+const DeviceTrust = matrix.crypto.Trust.DeviceTrust;
+const UserTrust = matrix.crypto.Trust.UserTrust;
+
+const alice = "@alice:fake.local";
+const bob = "@bob:fake.local";
+const vault_id = "!vault:fake.local";
+
+const Server = struct {
+    world: fake.World,
+    hs: *fake.Homeserver,
+    url_buffer: [64]u8,
+
+    fn start() !*Server {
+        const s = try gpa.create(Server);
+        errdefer gpa.destroy(s);
+        s.world = try fake.World.initSmall(gpa);
+        errdefer s.world.deinit();
+        s.world.clock = io;
+        s.hs = try fake.Homeserver.start(gpa, io, &s.world, 0);
+        return s;
+    }
+
+    fn stop(s: *Server) void {
+        s.hs.stop();
+        s.world.deinit();
+        gpa.destroy(s);
+    }
+
+    /// Starts `c` in place as a new encrypting device of `user`, after its
+    /// first sync.
+    fn device(s: *Server, c: *Client, user: []const u8, password: []const u8) !void {
+        c.* = try Client.init(gpa, io, .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = user });
+        errdefer c.deinit();
+        try c.login(.{ .user = user, .password = password });
+        _ = try c.sync(.{});
+    }
+};
+
+/// The newest flow `c` knows.
+fn newest(c: *Client) *Verification {
+    const list = c.verifications();
+    return list[list.len - 1];
+}
+
+/// Walks a flow that `x` asked `y` for, from `y`'s ready to both sides'
+/// done, as the people behind both would, and checks that both show the
+/// same emoji.
+fn walk(x: *Client, vx: *Verification, y: *Client) !*Verification {
+    _ = try y.sync(.{});
+    const vy = newest(y);
+    try expectEqual(Verification.State.requested, vy.state);
+    try y.acceptVerification(vy);
+    _ = try x.sync(.{});
+    try expectEqual(Verification.State.ready, vx.state);
+    try x.startSas(vx);
+    // The start, which y accepts; the accept, for which x sends its key;
+    // that key, for which y sends its own; and y's key.
+    _ = try y.sync(.{});
+    _ = try x.sync(.{});
+    _ = try y.sync(.{});
+    _ = try x.sync(.{});
+    try expectEqual(Verification.State.keys_exchanged, vx.state);
+    try expectEqual(Verification.State.keys_exchanged, vy.state);
+    try expectEqual(vx.emojiIndices().?, vy.emojiIndices().?);
+    try expectEqual(vx.decimals().?, vy.decimals().?);
+    try x.confirmSas(vx);
+    _ = try y.sync(.{});
+    try y.confirmSas(vy);
+    _ = try x.sync(.{});
+    _ = try y.sync(.{});
+    return vy;
+}
+
+test "two devices of one user verify by emoji, and then trust each other" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    try expectEqual(UserTrust.verified, try a1.userTrust(alice));
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+
+    _ = try a1.queryKeys(&.{alice});
+    try expectEqual(DeviceTrust.unverified, try a1.deviceTrust(alice, a2.device_id.?));
+    const v2 = try a2.requestVerification(alice, .{});
+    const v1 = try walk(&a2, v2, &a1);
+    try expectEqual(Verification.State.done, v1.state);
+    try expectEqual(Verification.State.done, v2.state);
+    try expectEqual(DeviceTrust.verified, try a1.deviceTrust(alice, a2.device_id.?));
+    try expectEqual(DeviceTrust.verified, try a2.deviceTrust(alice, a1.device_id.?));
+
+    // a1 signed a2 with the self-signing key, and a2 asked a1 for the
+    // private keys, which a1, now trusting a2, sent: a2 now holds the
+    // master key and trusts the user's identity as its own.
+    _ = try a1.sync(.{});
+    _ = try a2.sync(.{});
+    try expectEqual(UserTrust.verified, try a2.userTrust(alice));
+
+    // Bob sees a2 as alice's identity signed it.
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.queryKeys(&.{alice});
+    try expectEqual(DeviceTrust.cross_signed, try b.deviceTrust(alice, a2.device_id.?));
+    try expectEqual(UserTrust.unverified, try b.userTrust(alice));
+}
+
+test "a secret that comes after the device that asked for it restarts still counts" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/a2.db", .{tmp.sub_path}, 0);
+    const options: Client.Options = .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "alice", .store_path = path };
+
+    // a2 verifies a1, asks it for the private keys, and stops before a1
+    // answers, as a program closed right after a verification would.
+    {
+        var a2 = try Client.init(gpa, io, options);
+        defer a2.deinit();
+        try a2.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try a2.sync(.{});
+        const v2 = try a2.requestVerification(alice, .{});
+        const v1 = try walk(&a2, v2, &a1);
+        try expectEqual(Verification.State.done, v1.state);
+        try expectEqual(Verification.State.done, v2.state);
+        const keys = try matrix.crypto.Trust.privateKeys(&a2.crypto.?, &a2.store);
+        try expect(!keys.has(.master));
+    }
+    _ = try a1.sync(.{});
+
+    var a2 = try Client.init(gpa, io, options);
+    defer a2.deinit();
+    _ = try a2.sync(.{});
+    const keys = try matrix.crypto.Trust.privateKeys(&a2.crypto.?, &a2.store);
+    try expect(keys.has(.master));
+    try expect(keys.has(.self_signing));
+    try expect(keys.has(.user_signing));
+}
+
+test "a verification of another user in a room marks every device that user cross-signed" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    try a.bootstrapCrossSigning(.{});
+    var b1: Client = undefined;
+    try s.device(&b1, "bob", "builder");
+    defer b1.deinit();
+    try b1.bootstrapCrossSigning(.{});
+    const recovery = try b1.enableSecretStorage(.{});
+    // Bob's second device takes the self-signing key from secret storage
+    // and signs itself.
+    var b2: Client = undefined;
+    try s.device(&b2, "bob", "builder");
+    defer b2.deinit();
+    try b2.openSecretStorage(.{ .recovery_key = recovery.text() });
+
+    _ = try a.queryKeys(&.{bob});
+    try expectEqual(UserTrust.unverified, try a.userTrust(bob));
+    try expectEqual(DeviceTrust.cross_signed, try a.deviceTrust(bob, b2.device_id.?));
+
+    const vault = a.getRoom(vault_id).?;
+    const va = try a.requestVerification(bob, .{ .room = vault });
+    try expect(va.room_id != null);
+    const vb = try walk(&a, va, &b1);
+    try expectEqual(Verification.State.done, va.state);
+    try expectEqual(Verification.State.done, vb.state);
+
+    try expectEqual(UserTrust.verified, try a.userTrust(bob));
+    try expectEqual(DeviceTrust.verified, try a.deviceTrust(bob, b1.device_id.?));
+    try expectEqual(DeviceTrust.verified, try a.deviceTrust(bob, b2.device_id.?));
+    try expectEqual(UserTrust.verified, try b1.userTrust(alice));
+
+    // An event carries its sender device's trust.
+    _ = try b2.sync(.{});
+    _ = try b2.sendText(b2.getRoom(vault_id).?, "from bob's second device", .{});
+    _ = try a.sync(.{});
+    const timeline = &vault.timeline;
+    try expectEqual(DeviceTrust.verified, (try a.eventTrust(vault, timeline.len() - 1)).?);
+}
+
+/// Changes one character of the last signature in `object`, as a server
+/// that forges a link of the chain would.
+fn breakLastSignature(world: *fake.World, object: *?[]const u8) !void {
+    const text = try world.arena.allocator().dupe(u8, object.*.?);
+    const end = std.mem.findLast(u8, text, "\"").?;
+    const middle = end - 20;
+    text[middle] = if (text[middle] == 'A') 'B' else 'A';
+    object.* = text;
+}
+
+test "a broken signature chain, and a changed master key, are reported and trust nothing" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    try b.bootstrapCrossSigning(.{});
+    try expectEqual(@as(usize, 0), (try a.queryKeys(&.{bob})).len);
+    try expectEqual(DeviceTrust.cross_signed, try a.deviceTrust(bob, b.device_id.?));
+
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const identity = fake.trust.findIdentity(world, bob).?;
+        try breakLastSignature(world, &identity.self_signing);
+    }
+    const broken = try a.queryKeys(&.{bob});
+    try expectEqual(@as(usize, 1), broken.len);
+    try expectEqualStrings(bob, broken[0].user_id);
+    try expectEqual(matrix.Changes.IdentityChange.Kind.broken_chain, broken[0].kind);
+    try expectEqual(DeviceTrust.unverified, try a.deviceTrust(bob, b.device_id.?));
+
+    // Bob makes new keys: a new master key, which alice did not pin.
+    try b.bootstrapCrossSigning(.{});
+    const changed = try a.queryKeys(&.{bob});
+    try expectEqual(@as(usize, 1), changed.len);
+    try expectEqual(matrix.Changes.IdentityChange.Kind.master_key_changed, changed[0].kind);
+    try expectEqual(UserTrust.changed, try a.userTrust(bob));
+    try expectEqual(DeviceTrust.unverified, try a.deviceTrust(bob, b.device_id.?));
+    try a.acceptIdentityChange(bob);
+    try expectEqual(UserTrust.unverified, try a.userTrust(bob));
+    try expectEqual(DeviceTrust.cross_signed, try a.deviceTrust(bob, b.device_id.?));
+}
+
+test "a cancelled verification ends with m.user" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    const v2 = try a2.requestVerification(alice, .{});
+    _ = try a1.sync(.{});
+    const v1 = newest(&a1);
+    try a1.cancelVerification(v1);
+    try expectEqual(@as(?Verification.CancelCode, .user), v1.cancel_code);
+    try expect(v1.is_cancelled_by_us);
+    const changes = try a2.sync(.{});
+    try expect(changes.has_verifications);
+    try expectEqual(Verification.State.cancelled, v2.state);
+    try expectEqual(@as(?Verification.CancelCode, .user), v2.cancel_code);
+    try expect(!v2.is_cancelled_by_us);
+}
+
+test "a verification that waits too long ends with m.timeout" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    const v2 = try a2.requestVerification(alice, .{});
+    _ = try a1.sync(.{});
+    const v1 = newest(&a1);
+    // Eleven minutes pass on a1 with no answer.
+    a1.crypto.?.trust.now_offset_ms = 11 * 60 * 1000;
+    _ = try a1.sync(.{});
+    try expectEqual(@as(?Verification.CancelCode, .timeout), v1.cancel_code);
+    _ = try a2.sync(.{});
+    try expectEqual(@as(?Verification.CancelCode, .timeout), v2.cancel_code);
+}
+
+/// Changes the MAC of the key ids in the newest `m.key.verification.mac`
+/// the server holds, as a device in the middle would.
+fn tamperMac(s: *Server) !void {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    var i = world.to_device.items.len;
+    while (i > 0) {
+        i -= 1;
+        const m = &world.to_device.items[i];
+        if (std.mem.find(u8, m.json, "\"m.key.verification.mac\"") == null) continue;
+        const text = try world.arena.allocator().dupe(u8, m.json);
+        const at = std.mem.find(u8, text, "\"keys\":\"").? + "\"keys\":\"".len;
+        text[at] = if (text[at] == 'A') 'B' else 'A';
+        m.json = text;
+        return;
+    }
+    return error.NoMac;
+}
+
+test "a verification whose MAC does not match ends with m.key_mismatch" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    const v2 = try a2.requestVerification(alice, .{});
+    _ = try a1.sync(.{});
+    const v1 = newest(&a1);
+    try a1.acceptVerification(v1);
+    _ = try a2.sync(.{});
+    try a2.startSas(v2);
+    _ = try a1.sync(.{});
+    _ = try a2.sync(.{});
+    _ = try a1.sync(.{});
+    _ = try a2.sync(.{});
+    try a2.confirmSas(v2);
+    try tamperMac(s);
+    _ = try a1.sync(.{});
+    try a1.confirmSas(v1);
+    try expectEqual(@as(?Verification.CancelCode, .key_mismatch), v1.cancel_code);
+    try expect(v1.verified_device == null);
+    _ = try a2.sync(.{});
+    try expectEqual(@as(?Verification.CancelCode, .key_mismatch), v2.cancel_code);
+    try expectEqual(DeviceTrust.unverified, try a1.deviceTrust(alice, a2.device_id.?));
+}
+
+test "a recovery key and a passphrase open secret storage, and a wrong one is refused" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    const recovery = try a1.enableSecretStorage(.{ .passphrase = "correct horse battery staple", .iterations = 1000 });
+
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    var wrong = recovery;
+    // A recovery key whose parity holds but whose key is another's.
+    var other = matrix.crypto.secret_storage.Key.generate(io);
+    wrong.len = other.encodeRecoveryKey(&wrong.buffer).len;
+    try expectError(error.WrongRecoveryKey, a2.openSecretStorage(.{ .recovery_key = wrong.text() }));
+    try expectError(error.WrongRecoveryKey, a2.openSecretStorage(.{ .passphrase = "incorrect horse" }));
+    try expectEqual(UserTrust.unverified, try a2.userTrust(alice));
+    try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+    try expectEqual(UserTrust.verified, try a2.userTrust(alice));
+
+    var a3: Client = undefined;
+    try s.device(&a3, "alice", "wonderland");
+    defer a3.deinit();
+    try a3.openSecretStorage(.{ .passphrase = "correct horse battery staple" });
+    try expectEqual(UserTrust.verified, try a3.userTrust(alice));
+    // Each device that opened it signed itself, which a1 sees.
+    _ = try a1.queryKeys(&.{alice});
+    try expectEqual(DeviceTrust.verified, try a1.deviceTrust(alice, a2.device_id.?));
+    try expectEqual(DeviceTrust.verified, try a1.deviceTrust(alice, a3.device_id.?));
+}
+
+test "a new device restores room keys from backup and reads earlier messages" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    _ = try a1.enableBackup();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "before the new device", .{});
+    _ = try a1.sync(.{});
+    const recovery = try a1.enableSecretStorage(.{});
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const backed_up = world.trust.backups.items[0].keys.items.len;
+        try expectEqual(@as(usize, 1), backed_up);
+    }
+
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    const vault = a2.getRoom(vault_id).?;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault.timeline.last().?.encryption);
+    try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+    const changes = try a2.restoreBackup();
+    const change = changes.get(vault).?;
+    try expect(change.what.decrypted);
+    try expectEqual(@as(u32, 1), change.decrypted_events);
+    const entry = vault.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
+    try expectEqualStrings("before the new device", (try matrix.json.findString(entry.content, &.{"body"}, arena.allocator())).?);
+}
+
+test "a backup that no trusted key signed is refused" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    _ = try a1.enableBackup();
+    const recovery = try a1.enableSecretStorage(.{});
+    {
+        // The server keeps the public key but drops every signature.
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        const b = &world.trust.backups.items[0];
+        const start = std.mem.find(u8, b.auth_data, "\"public_key\":\"").?;
+        const key = b.auth_data[start..][0 .. "\"public_key\":\"".len + 43 + 1];
+        var buffer: [128]u8 = undefined;
+        _ = try fake.trust.replaceBackupAuthData(world, alice, try std.mem.print(&buffer, "{{{s}}}", .{key}));
+    }
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+    try expectError(error.UntrustedBackup, a2.restoreBackup());
+    // Nor does a2 upload to it.
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "a key the backup must not get", .{});
+    _ = try a2.sync(.{});
+    try a2.uploadBackup();
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    try expectEqual(@as(usize, 0), world.trust.backups.items[0].keys.items.len);
+}
+
+test "the fake reads the backup version of an upload larger than its buffer" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    const version = try a.enableBackup();
+    // 60 keys of about 600 bytes each: more than the 16 KiB in which the
+    // fake reads a request's head, so that the body's reading reuses it.
+    var body: std.Io.Writer.Allocating = .init(gpa);
+    defer body.deinit();
+    try body.writer.writeAll("{\"rooms\":{\"!vault:fake.local\":{\"sessions\":{");
+    for (0..60) |i| {
+        if (i != 0) try body.writer.writeByte(',');
+        try body.writer.print("\"session{d}\":{{\"first_message_index\":0,\"forwarded_count\":0,\"is_verified\":false,\"session_data\":{{\"padding\":\"", .{i});
+        try body.writer.splatByteAll('x', 600);
+        try body.writer.writeAll("\"}}");
+    }
+    try body.writer.writeAll("}}}}");
+    var url_buffer: [256]u8 = undefined;
+    var base_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "{s}/_matrix/client/v3/room_keys/keys?version={s}", .{ s.hs.url(&base_buffer), version });
+    var authorization_buffer: [256]u8 = undefined;
+    var http: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer http.deinit();
+    const result = try http.fetch(.{
+        .location = .{ .url = url },
+        .method = .PUT,
+        .payload = body.written(),
+        .headers = .{ .authorization = .{ .override = try std.mem.print(&authorization_buffer, "Bearer {s}", .{a.access_token.?}) } },
+    });
+    try expectEqual(std.http.Status.ok, result.status);
+    try expectEqual(@as(usize, 60), fake.trust.backupKeyCount(s.hs.lock(), alice));
+    s.hs.unlock();
+}

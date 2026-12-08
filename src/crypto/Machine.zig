@@ -8,8 +8,8 @@
 //! Each session lives in the store as a libolm pickle, encrypted with the
 //! key the caller gives, and in memory once it is first needed: a store
 //! opens without reading a session, and a room's events decrypt with the
-//! sessions they name. Every device is unverified; cross-signing and
-//! verification come later.
+//! sessions they name. What the device trusts, from cross-signing and
+//! verification, is `trust`, which `Trust` keeps and decides.
 //!
 //! A Megolm session remembers, for each message index it decrypted, a
 //! fingerprint of the event that carried it, so that a server that sends
@@ -55,6 +55,7 @@ const Event = event.Event;
 const Store = @import("../Store.zig");
 const canonical_json = @import("canonical_json.zig");
 const EncodedKey = canonical_json.EncodedKey;
+const Trust = @import("Trust.zig");
 
 const log = std.log.scoped(.matrix_crypto);
 
@@ -126,6 +127,8 @@ batch: Batch = .{},
 /// messages from a device the machine did not know, and users whose
 /// device list changed while a room key from them waits for its check.
 queries: std.ArrayList([]u8) = .empty,
+/// The identities, verifications, private keys and backup of trust.
+trust: Trust = .{},
 
 /// The most one-time keys the client keeps on the server: half of what an
 /// account holds, as matrix-rust-sdk keeps.
@@ -399,6 +402,7 @@ pub fn deinit(m: *Machine) void {
     m.message.deinit(gpa);
     m.plaintext.deinit(gpa);
     m.pickle_buffer.deinit(gpa);
+    m.trust.deinit(gpa);
     m.scratch.deinit();
     m.arena.deinit();
     m.* = undefined;
@@ -509,6 +513,7 @@ fn forget(m: *Machine, store: *Store) !void {
     m.clearQueries();
     m.unwedged.clearRetainingCapacity();
     m.told_no_olm.clearRetainingCapacity();
+    m.trust.forget(m.gpa);
     if (m.account == null) return;
     const gpa = m.gpa;
     const user_id = try gpa.dupe(u8, m.user_id);
@@ -998,6 +1003,7 @@ fn receivePayload(m: *Machine, store: *Store, sender: []const u8, sender_key: [3
         if (!std.mem.eql(u8, sender, m.user_id)) return error.UntrustedForward;
         return m.receiveRoomKey(store, sender, sender_key, signing_key, content, true);
     }
+    try Trust.noteOlmEvent(m, sender, sender_key, event_type, content);
     return null;
 }
 
@@ -1053,6 +1059,41 @@ fn receiveRoomKey(m: *Machine, store: *Store, sender: []const u8, olm_sender_key
         .signing_key = signing_key,
         .is_imported = is_forwarded,
     }) orelse return null;
+    return .{ .room_id = g.room_id, .session_id = canonical_json.encodeKey(session_id) };
+}
+
+/// A room key from a backup or an export: the session exported at its
+/// first known index in base64, and the keys its sender had.
+pub const ImportedKey = struct {
+    room_id: []const u8,
+    session_id: []const u8,
+    sender_key: [32]u8,
+    signing_key: [32]u8,
+    session_key: []const u8,
+};
+
+/// Keeps a room key restored from a backup, as a session that came
+/// forwarded and unsigned, and returns its room and id, or null when the
+/// device had one as good or the key does not read.
+pub fn importRoomKey(m: *Machine, store: *Store, key: ImportedKey) !?RoomKey {
+    const session_id = canonical_json.decodeKey(key.session_id) catch return null;
+    var raw: [olm.megolm.InboundSession.session_key_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw);
+    const decoded = canonical_json.decodeBase64(&raw, key.session_key) catch return null;
+    if (decoded.len != olm.megolm.InboundSession.export_length) return null;
+    var session = olm.megolm.InboundSession.import(raw[0..olm.megolm.InboundSession.export_length]) catch return null;
+    errdefer session.deinit();
+    if (!std.mem.eql(u8, &session.id(), &session_id)) return null;
+    const g = try m.addGroupSession(store, session, .{
+        .room_id = key.room_id,
+        .sender_user = "",
+        .sender_key = key.sender_key,
+        .signing_key = key.signing_key,
+        .is_imported = true,
+    }) orelse {
+        session.deinit();
+        return null;
+    };
     return .{ .room_id = g.room_id, .session_id = canonical_json.encodeKey(session_id) };
 }
 
@@ -1128,6 +1169,7 @@ fn addGroupSession(m: *Machine, store: *Store, session: olm.megolm.InboundSessio
         g.is_dirty = true;
         m.dirty.appendAssumeCapacity(g);
     }
+    try Trust.noteNewSession(m, store, &id, old != null);
     return g;
 }
 
@@ -1791,10 +1833,15 @@ pub fn writeKeysQuery(m: *Machine, store: *Store, w: *Writer, user_ids: []const 
 pub fn receiveKeysQuery(m: *Machine, store: *Store, body: []const u8) !void {
     defer _ = m.arena.reset(.retain_capacity);
     const arena = m.arena.allocator();
+    m.trust.beginQuery();
     var nesting: json.Nesting = .{};
     var r = nesting.reader(body, arena);
     try r.beginObject();
     while (try r.nextKey()) |key| {
+        if (Trust.querySection(key)) |usage| {
+            try Trust.readQuerySection(m, usage, &r);
+            continue;
+        }
         if (!std.mem.eql(u8, key, "device_keys") or try r.peek() != .object_begin) {
             try r.skip();
             continue;
@@ -1808,6 +1855,7 @@ pub fn receiveKeysQuery(m: *Machine, store: *Store, body: []const u8) !void {
             try m.receiveUserDevices(store, user_id, &r);
         }
     }
+    try Trust.finishQuery(m, store, arena);
 }
 
 const DeviceKeys = struct {
@@ -1849,6 +1897,7 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
             if (!std.mem.eql(u8, &old.ed25519, &ed25519)) continue;
         }
         if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) continue;
+        try Trust.noteDevice(m, user_id, device_id, ed25519, object);
         try fresh.ensureUnusedCapacity(gpa, 1);
         fresh.appendAssumeCapacity(.{ .device_id = try gpa.dupe(u8, device_id), .curve25519 = curve25519, .ed25519 = ed25519 });
     }
@@ -2154,6 +2203,31 @@ pub fn writeDummyMessage(m: *Machine, store: *Store, w: *Writer, rc: Recipient) 
     defer m.plaintext = plain.toArrayList();
     try plain.writer.writeAll("{\"type\":\"m.dummy\",\"content\":{}");
     try m.writePayloadParties(&plain.writer, rc);
+    try m.writeOlmContent(store, w, rc, o, plain.written());
+    try w.writeAll("}}}");
+    return true;
+}
+
+/// Writes the body of `/sendToDevice` that carries an event of
+/// `event_type` with `content` to `rc`, encrypted over the newest Olm
+/// session with it, as `writeDummyMessage` carries its `m.dummy`, and
+/// returns whether it had a session to send it over.
+pub fn writeEncryptedMessage(m: *Machine, store: *Store, w: *Writer, rc: Recipient, event_type: []const u8, content: []const u8) !bool {
+    const gpa = m.gpa;
+    const sessions = try m.sessionsWith(store, rc.device.curve25519);
+    const o = newestSession(sessions) orelse return false;
+    var user: ?[]const u8 = null;
+    try w.writeAll("{\"messages\":{");
+    try writeRecipient(w, &user, rc);
+    m.plaintext.clearRetainingCapacity();
+    var plain: Writer.Allocating = .fromArrayList(gpa, &m.plaintext);
+    defer m.plaintext = plain.toArrayList();
+    try plain.writer.writeAll("{\"type\":");
+    try json.writeString(&plain.writer, event_type);
+    try plain.writer.writeAll(",\"content\":");
+    try plain.writer.writeAll(content);
+    try m.writePayloadParties(&plain.writer, rc);
+    defer std.crypto.secureZero(u8, plain.written());
     try m.writeOlmContent(store, w, rc, o, plain.written());
     try w.writeAll("}}}");
     return true;

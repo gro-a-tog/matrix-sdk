@@ -34,6 +34,9 @@ const Handle = struct {
     media: Io.Writer.Allocating,
     /// The directory of the media cache, which the client borrows.
     media_cache_path: ?[]u8 = null,
+    /// The recovery key `enableSecretStorage` made last, which `clientFree`
+    /// overwrites.
+    recovery_key: Client.RecoveryKey = .{ .buffer = @splat(0), .len = 0 },
 
     /// Records `err` for `lastError` and returns its status.
     fn fail(h: *Handle, err: anyerror) Status {
@@ -68,6 +71,9 @@ pub const Status = enum(c_int) {
     bad_pickle_key = 14,
     hash_mismatch = 15,
     buffer_too_small = 16,
+    wrong_key = 17,
+    untrusted = 18,
+    wrong_state = 19,
 };
 
 fn statusOf(err: anyerror) Status {
@@ -85,6 +91,10 @@ fn statusOf(err: anyerror) Status {
         error.HashMismatch => .hash_mismatch,
         error.BufferTooSmall => .buffer_too_small,
         error.BadPickleKey, error.AuthenticationFailed => .bad_pickle_key,
+        error.WrongRecoveryKey => .wrong_key,
+        error.UntrustedBackup, error.NoBackupKey => .untrusted,
+        error.WrongState => .wrong_state,
+        error.NoSecretStorage, error.UnknownDevice => .not_found,
         error.ConnectionRefused,
         error.ConnectionResetByPeer,
         error.ConnectionTimedOut,
@@ -181,6 +191,7 @@ fn clientFree(handle: ?*Handle) callconv(.c) void {
     h.text.deinit();
     h.media.deinit();
     if (h.media_cache_path) |p| gpa.free(p);
+    std.crypto.secureZero(u8, &h.recovery_key.buffer);
     h.threaded.deinit();
     gpa.destroy(h);
 }
@@ -753,6 +764,254 @@ fn setPushRuleEnabled(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, is
 fn setPushRuleActions(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, actions: [*:0]const u8) callconv(.c) Status {
     h.client.setPushRuleActions(kindOf(kind), std.mem.span(rule_id), std.mem.span(actions)) catch |err| return h.fail(err);
     return .ok;
+}
+
+// Trust: cross-signing, verification by emoji, secret storage and key
+// backup.
+
+const Verification = matrix.crypto.Verification;
+
+pub const Trust = enum(c_int) { unverified = 0, cross_signed = 1, verified = 2 };
+pub const UserTrust = enum(c_int) { unknown = 0, unverified = 1, verified = 2, changed = 3 };
+pub const IdentityChangeKind = enum(c_int) { master_key_changed = 0, broken_chain = 1 };
+pub const VerificationState = enum(c_int) {
+    requested = 0,
+    ready = 1,
+    started = 2,
+    accepted = 3,
+    keys_sent = 4,
+    keys_exchanged = 5,
+    confirmed = 6,
+    mac_verified = 7,
+    done = 8,
+    cancelled = 9,
+};
+
+fn trustOf(t: matrix.crypto.Trust.DeviceTrust) Trust {
+    return switch (t) {
+        inline else => |tag| @field(Trust, @tagName(tag)),
+    };
+}
+
+fn bootstrapCrossSigning(h: *Handle, password: ?[*:0]const u8) callconv(.c) Status {
+    h.client.bootstrapCrossSigning(.{ .password = optionalSpan(password) }) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn queryKeys(h: *Handle, user_id: [*:0]const u8) callconv(.c) Status {
+    _ = h.client.queryKeys(&.{std.mem.span(user_id)}) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn deviceTrust(h: *Handle, user_id: [*:0]const u8, device_id: [*:0]const u8, result: ?*Trust) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    out.* = trustOf(h.client.deviceTrust(std.mem.span(user_id), std.mem.span(device_id)) catch |err| return h.fail(err));
+    return .ok;
+}
+
+fn userTrust(h: *Handle, user_id: [*:0]const u8, result: ?*UserTrust) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const t = h.client.userTrust(std.mem.span(user_id)) catch |err| return h.fail(err);
+    out.* = switch (t) {
+        inline else => |tag| @field(UserTrust, @tagName(tag)),
+    };
+    return .ok;
+}
+
+fn eventTrust(h: *Handle, room: *const Room, index: usize, result: ?*Trust, has_trust: ?*bool) callconv(.c) Status {
+    if (index >= room.timeline.len()) return .invalid_argument;
+    const t = h.client.eventTrust(room, index) catch |err| return h.fail(err);
+    if (result) |p| p.* = if (t) |v| trustOf(v) else .unverified;
+    if (has_trust) |p| p.* = t != null;
+    return .ok;
+}
+
+fn acceptIdentityChange(h: *Handle, user_id: [*:0]const u8) callconv(.c) Status {
+    h.client.acceptIdentityChange(std.mem.span(user_id)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+pub const IdentityChange = extern struct {
+    size: usize = @sizeOf(IdentityChange),
+    user_id: String,
+    kind: IdentityChangeKind,
+};
+
+fn identityChangeCount(h: *const Handle) callconv(.c) usize {
+    return h.client.changes.identities.len;
+}
+
+fn identityChangeAt(h: *const Handle, index: usize, result: ?*IdentityChange) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const list = h.client.changes.identities;
+    if (index >= list.len) return .invalid_argument;
+    return writeSized(IdentityChange, out, .{
+        .user_id = .of(list[index].user_id),
+        .kind = switch (list[index].kind) {
+            inline else => |tag| @field(IdentityChangeKind, @tagName(tag)),
+        },
+    });
+}
+
+fn hasVerificationChanges(h: *const Handle) callconv(.c) bool {
+    return h.client.changes.has_verifications;
+}
+
+fn requestVerification(h: *Handle, user_id: [*:0]const u8, device_id: ?[*:0]const u8, room: ?*Room, result: ?**Verification) callconv(.c) Status {
+    const v = h.client.requestVerification(std.mem.span(user_id), .{ .device_id = optionalSpan(device_id), .room = room }) catch |err| return h.fail(err);
+    if (result) |p| p.* = v;
+    return .ok;
+}
+
+fn verificationCount(h: *Handle) callconv(.c) usize {
+    return h.client.verifications().len;
+}
+
+fn verificationAt(h: *Handle, index: usize) callconv(.c) ?*Verification {
+    const list = h.client.verifications();
+    return if (index < list.len) list[index] else null;
+}
+
+pub const VerificationInfo = extern struct {
+    size: usize = @sizeOf(VerificationInfo),
+    flow_id: String,
+    other_user: String,
+    /// Empty until the other device is known.
+    other_device: String,
+    /// Empty for a flow over to-device messages.
+    room_id: String,
+    state: VerificationState,
+    we_requested: bool,
+    /// Once the keys are exchanged: the seven emoji, their names, their
+    /// indices in the specification's table, and the decimal form.
+    has_sas: bool,
+    emoji: [7]String,
+    emoji_description: [7]String,
+    emoji_index: [7]u8,
+    decimals: [3]u16,
+    /// The code a cancelled flow ended with, and whether this side sent it.
+    cancel_code: String,
+    is_cancelled_by_us: bool,
+};
+
+fn verificationGetInfo(v: *const Verification, result: ?*VerificationInfo) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    var info: VerificationInfo = .{
+        .flow_id = .of(v.flow_id),
+        .other_user = .of(v.other_user),
+        .other_device = .ofOptional(v.other_device),
+        .room_id = .ofOptional(v.room_id),
+        .state = switch (v.state) {
+            inline else => |tag| @field(VerificationState, @tagName(tag)),
+        },
+        .we_requested = v.we_requested,
+        .has_sas = v.sas_bytes != null,
+        .emoji = @splat(.empty),
+        .emoji_description = @splat(.empty),
+        .emoji_index = @splat(0),
+        .decimals = v.decimals() orelse @splat(0),
+        .cancel_code = if (v.cancel_code) |c| .of(c.text()) else .empty,
+        .is_cancelled_by_us = v.is_cancelled_by_us,
+    };
+    if (v.emojiIndices()) |indices| for (indices, 0..) |i, n| {
+        info.emoji[n] = .of(Verification.emoji_table[i].symbol);
+        info.emoji_description[n] = .of(Verification.emoji_table[i].description);
+        info.emoji_index[n] = i;
+    };
+    return writeSized(VerificationInfo, out, info);
+}
+
+fn acceptVerification(h: *Handle, v: *Verification) callconv(.c) Status {
+    h.client.acceptVerification(v) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn startSas(h: *Handle, v: *Verification) callconv(.c) Status {
+    h.client.startSas(v) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn confirmSas(h: *Handle, v: *Verification) callconv(.c) Status {
+    h.client.confirmSas(v) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn mismatchSas(h: *Handle, v: *Verification) callconv(.c) Status {
+    h.client.mismatchSas(v) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn cancelVerification(h: *Handle, v: *Verification) callconv(.c) Status {
+    h.client.cancelVerification(v) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn dismissVerification(h: *Handle, v: *Verification) callconv(.c) void {
+    h.client.dismissVerification(v);
+}
+
+fn requestSecrets(h: *Handle) callconv(.c) Status {
+    h.client.requestSecrets() catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn enableSecretStorage(h: *Handle, passphrase: ?[*:0]const u8, recovery_key: ?*String) callconv(.c) Status {
+    std.crypto.secureZero(u8, &h.recovery_key.buffer);
+    h.recovery_key = h.client.enableSecretStorage(.{ .passphrase = optionalSpan(passphrase) }) catch |err| return h.fail(err);
+    if (recovery_key) |p| p.* = .of(h.recovery_key.text());
+    return .ok;
+}
+
+fn openSecretStorage(h: *Handle, recovery_key: ?[*:0]const u8, passphrase: ?[*:0]const u8) callconv(.c) Status {
+    const unlock: Client.Unlock = if (recovery_key) |k| .{ .recovery_key = std.mem.span(k) } else if (passphrase) |p| .{ .passphrase = std.mem.span(p) } else return .invalid_argument;
+    h.client.openSecretStorage(unlock) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn enableBackup(h: *Handle, version: ?*String) callconv(.c) Status {
+    const v = h.client.enableBackup() catch |err| return h.fail(err);
+    if (version) |p| p.* = .of(v);
+    return .ok;
+}
+
+fn uploadBackup(h: *Handle) callconv(.c) Status {
+    h.client.uploadBackup() catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn restoreBackup(h: *Handle) callconv(.c) Status {
+    _ = h.client.restoreBackup() catch |err| return h.fail(err);
+    return .ok;
+}
+
+comptime {
+    for (.{
+        .{ &bootstrapCrossSigning, "matrix_client_bootstrap_cross_signing" },
+        .{ &queryKeys, "matrix_client_query_keys" },
+        .{ &deviceTrust, "matrix_client_device_trust" },
+        .{ &userTrust, "matrix_client_user_trust" },
+        .{ &eventTrust, "matrix_client_event_trust" },
+        .{ &acceptIdentityChange, "matrix_client_accept_identity_change" },
+        .{ &identityChangeCount, "matrix_client_identity_change_count" },
+        .{ &identityChangeAt, "matrix_client_identity_change_at" },
+        .{ &hasVerificationChanges, "matrix_client_has_verification_changes" },
+        .{ &requestVerification, "matrix_client_request_verification" },
+        .{ &verificationCount, "matrix_client_verification_count" },
+        .{ &verificationAt, "matrix_client_verification_at" },
+        .{ &verificationGetInfo, "matrix_verification_get_info" },
+        .{ &acceptVerification, "matrix_client_accept_verification" },
+        .{ &startSas, "matrix_client_start_sas" },
+        .{ &confirmSas, "matrix_client_confirm_sas" },
+        .{ &mismatchSas, "matrix_client_mismatch_sas" },
+        .{ &cancelVerification, "matrix_client_cancel_verification" },
+        .{ &dismissVerification, "matrix_client_dismiss_verification" },
+        .{ &requestSecrets, "matrix_client_request_secrets" },
+        .{ &enableSecretStorage, "matrix_client_enable_secret_storage" },
+        .{ &openSecretStorage, "matrix_client_open_secret_storage" },
+        .{ &enableBackup, "matrix_client_enable_backup" },
+        .{ &uploadBackup, "matrix_client_upload_backup" },
+        .{ &restoreBackup, "matrix_client_restore_backup" },
+    }) |entry| @export(entry[0], .{ .name = entry[1] });
 }
 
 comptime {

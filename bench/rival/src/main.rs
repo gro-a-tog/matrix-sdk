@@ -6,6 +6,8 @@
 //!     rival open DIR       opening from the store left by `sync`
 //!     rival e2ee URL DIR   the same in encrypted rooms, and sending
 //!     rival e2ee-open DIR  opening from the store left by `e2ee`
+//!     rival trust URL DIR  a first sync among cross-signed users, a backup of 1,000
+//!                          room keys and its restore, and a verification by emoji
 //!     rival interop URL DIR
 //!                          bob in the small world's encrypted vault: sends a
 //!                          message, then waits for alice's and decrypts it
@@ -21,13 +23,18 @@
 //!                          the thumbnail DIR/rust-thumbnail.png
 //!     rival interop-media-read URL DIR
 //!                          bob downloads and decrypts the picture alice sent
+//!     rival interop-trust URL DIR USER PASSWORD
+//!                          a device of USER, a step for each line on stdin:
+//!                          cross-signing, verification by emoji, recovery
+//!                          and key backup
 //!
-//! `interop`, `interop-late`, `push-decisions` and the `interop-media`
-//! modes are no measure. They show that matrix-rust-sdk and ours speak the
-//! same encryption and decide the same notifications:
+//! `interop`, `interop-late`, `push-decisions`, the `interop-media` modes
+//! and `interop-trust` are no measure. They show that matrix-rust-sdk and
+//! ours speak the same encryption and decide the same notifications:
 //! `.audit/probes/sdk-e2ee/interop.sh`,
-//! `.audit/probes/sdk-harden/interop.sh` and
-//! `.audit/probes/sdk-media/interop.sh` run them beside our side as alice.
+//! `.audit/probes/sdk-harden/interop.sh`,
+//! `.audit/probes/sdk-media/interop.sh` and
+//! `.audit/probes/sdk-trust/interop.sh` run them beside our side.
 //!
 //! The client uses matrix-sdk's SQLite store in DIR/rust, with its default
 //! settings, and the event cache that sync fills. `sync` keeps the session
@@ -57,6 +64,14 @@ use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{room_id, UInt};
 use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::Client;
+use std::sync::{Arc, Mutex};
+use matrix_sdk::encryption::verification::{SasVerification, Verification, VerificationRequest};
+use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::room::MessagesOptions;
+use matrix_sdk::ruma::api::client::uiaa;
+use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
+use matrix_sdk::ruma::events::room::message::{MessageType, OriginalSyncRoomMessageEvent};
+use matrix_sdk::ruma::{OwnedUserId, RoomId, UserId};
 
 /// A counter of the process's user-space instructions, in every thread
 /// started after it: the attr that `bench/main.zig` passes.
@@ -576,6 +591,402 @@ async fn interop_media_read(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
     std::process::exit(1);
 }
 
+/// The verification requests that came, as their sender and flow id: a
+/// to-device request's transaction id, or the event id of one in a room.
+type Requests = Arc<Mutex<Vec<(OwnedUserId, String)>>>;
+
+/// Syncs once, waiting at most a second for something new.
+async fn sync_a_little(client: &Client) -> matrix_sdk::Result<()> {
+    client.sync_once(SyncSettings::default().timeout(Duration::from_secs(1))).await?;
+    Ok(())
+}
+
+/// Prints what the device knows of `user`'s cross-signing identity and
+/// devices, after asking the server.
+async fn print_trust(client: &Client, name: &str, user: &UserId) -> matrix_sdk::Result<()> {
+    let encryption = client.encryption();
+    match encryption.request_user_identity(user).await? {
+        Some(identity) => say(&format!(
+            "{name} sees {user} as {}, master key {}",
+            if identity.is_verified() { "verified" } else { "unverified" },
+            identity.master_key().get_first_key().map_or("?".to_string(), |k| k.to_base64())
+        )),
+        None => say(&format!("{name} knows no cross-signing identity of {user}")),
+    }
+    let devices = encryption.get_user_devices(user).await?;
+    let mut lines: Vec<String> = devices
+        .devices()
+        .map(|d| {
+            format!(
+                "  device {} is {}{}",
+                d.device_id(),
+                if d.is_verified() {
+                    "verified"
+                } else if d.is_cross_signed_by_owner() {
+                    "cross_signed"
+                } else {
+                    "unverified"
+                },
+                if client.device_id() == Some(d.device_id()) { "  (this device)" } else { "" }
+            )
+        })
+        .collect();
+    lines.sort();
+    for line in lines {
+        say(&line);
+    }
+    Ok(())
+}
+
+/// Prints the seven emoji and the decimal form as the command-line
+/// client's `verify` prints them, so that the script compares the lines.
+fn print_sas(sas: &SasVerification) {
+    let emoji: Vec<String> = sas.emoji().unwrap().iter().map(|e| format!("{} ({})", e.symbol, e.description)).collect();
+    let (a, b, c) = sas.decimals().unwrap();
+    say(&format!("emoji: {}", emoji.join(" ")));
+    say(&format!("decimals: {a} {b} {c}"));
+}
+
+/// Makes the user's cross-signing keys, proving who the user is with the
+/// password when the server asks, as matrix-sdk's documentation of
+/// `bootstrap_cross_signing` shows.
+async fn bootstrap(client: &Client, user: &str, password: &str) -> matrix_sdk::Result<()> {
+    if let Err(e) = client.encryption().bootstrap_cross_signing(None).await {
+        let Some(response) = e.as_uiaa_response() else { return Err(e) };
+        let mut auth = uiaa::Password::new(
+            uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user.to_owned())),
+            password.to_owned(),
+        );
+        auth.session = response.session.clone();
+        client.encryption().bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth))).await?;
+    }
+    Ok(())
+}
+
+/// What `bench/main.zig`'s `trust` measures, against the fake's
+/// bench-trust world: the first sync, among other users whose devices
+/// their cross-signing identities sign; after making the user's
+/// cross-signing keys, a backup of every room key with recovery turned on,
+/// which keeps the backup key and the private keys in secret storage; on
+/// a second device, after a sync that asks for nothing and so uploads its
+/// keys and asks for its user's, the restore, which opens secret storage
+/// with the recovery key and, with matrix-sdk's `OneShot` strategy,
+/// downloads and imports every room key at once, as ours does; and a
+/// verification by emoji between the two devices, from the second's
+/// request to both sides' done, each side syncing in turn and acting as
+/// soon as its flow allows.
+async fn trust(counter: &Counter, url: &str, dir: &Path) -> matrix_sdk::Result<()> {
+    let alice = UserId::parse("@alice:fake.local").unwrap();
+    let first = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    first.matrix_auth().login_username("alice", "wonderland").send().await?;
+    let nothing = SyncSettings::default().filter(Filter::FilterDefinition(FilterDefinition::ignore_all())).timeout(Duration::ZERO);
+    first.sync_once(nothing.clone()).await?;
+    let room_keys = fake_count(url, "POST", "/_fake/share-room-keys?user=%40alice%3Afake.local");
+    assert!(room_keys > 0);
+    let mut filter = FilterDefinition::with_lazy_loading();
+    filter.room.timeline.limit = Some(UInt::from(100u32));
+    let settings = SyncSettings::default()
+        .filter(Filter::FilterDefinition(filter))
+        .timeout(Duration::ZERO)
+        .token(SyncToken::NoToken);
+    let start = mark(counter);
+    let response = first.sync_once(settings).await?;
+    let events: usize = response.rooms.joined.values().map(|r| r.timeline.events.len()).sum();
+    let decrypted: usize = response
+        .rooms
+        .joined
+        .values()
+        .map(|r| r.timeline.events.iter().filter(|e| e.encryption_info().is_some()).count())
+        .sum();
+    report(
+        counter,
+        "initial_sync",
+        start,
+        format!("rooms={} events={events} decrypted={decrypted} room_keys={room_keys}", response.rooms.joined.len()),
+    );
+
+    bootstrap(&first, "alice", "wonderland").await?;
+    let start = mark(counter);
+    let recovery_key = first.encryption().recovery().enable().wait_for_backups_to_upload().await.unwrap_or_else(|e| {
+        eprintln!("could not turn on recovery: {e}");
+        std::process::exit(1);
+    });
+    let backed_up = fake_count(url, "GET", "/_fake/backup-count?user=%40alice%3Afake.local");
+    report(counter, "backup", start, format!("keys={backed_up}"));
+
+    let mut encryption = EncryptionSettings::default();
+    encryption.backup_download_strategy = BackupDownloadStrategy::OneShot;
+    let second = Client::builder()
+        .homeserver_url(url)
+        .sqlite_store(dir.join("rust2"), None)
+        .with_encryption_settings(encryption)
+        .build()
+        .await
+        .unwrap();
+    second.matrix_auth().login_username("alice", "wonderland").send().await?;
+    second.sync_once(nothing).await?;
+    let start = mark(counter);
+    second.encryption().recovery().recover(&recovery_key).await.unwrap_or_else(|e| {
+        eprintln!("could not recover: {e}");
+        std::process::exit(1);
+    });
+    report(counter, "restore", start, format!("keys={backed_up}"));
+
+    // Each device learns of the other before the verification starts.
+    let quick = SyncSettings::default().timeout(Duration::ZERO);
+    second.sync_once(quick.clone()).await?;
+    first.sync_once(quick.clone()).await?;
+    let start = mark(counter);
+    let first_device = second.encryption().get_device(&alice, first.device_id().unwrap()).await?.expect("the first device");
+    let r2 = first_device.request_verification().await?;
+    let flow = r2.flow_id().to_owned();
+    let mut r1: Option<VerificationRequest> = None;
+    let mut sas1: Option<SasVerification> = None;
+    let mut sas2: Option<SasVerification> = None;
+    let (mut confirmed1, mut confirmed2) = (false, false);
+    let mut syncs = 0;
+    loop {
+        if sas1.as_ref().is_some_and(|s| s.is_done()) && sas2.as_ref().is_some_and(|s| s.is_done()) {
+            break;
+        }
+        if syncs > 100 || r2.is_cancelled() {
+            eprintln!(
+                "the verification is stuck: request {:?}, first {:?} {:?}, second {:?}",
+                r2.state(),
+                r1.as_ref().map(|r| r.state()),
+                sas1.as_ref().map(|s| s.state()),
+                sas2.as_ref().map(|s| s.state())
+            );
+            std::process::exit(1);
+        }
+        syncs += 2;
+        first.sync_once(quick.clone()).await?;
+        if r1.is_none() {
+            if let Some(r) = first.encryption().get_verification_request(&alice, &flow).await {
+                r.accept().await?;
+                r1 = Some(r);
+            }
+        }
+        if sas1.is_none() {
+            if let Some(Verification::SasV1(s)) = first.encryption().get_verification(&alice, &flow).await {
+                s.accept().await?;
+                sas1 = Some(s);
+            }
+        }
+        if let Some(s) = &sas1 {
+            if s.can_be_presented() && !confirmed1 {
+                s.confirm().await?;
+                confirmed1 = true;
+            }
+        }
+        second.sync_once(quick.clone()).await?;
+        if sas2.is_none() && r2.is_ready() {
+            sas2 = r2.start_sas().await?;
+        }
+        if let Some(s) = &sas2 {
+            if s.can_be_presented() && !confirmed2 {
+                s.confirm().await?;
+                confirmed2 = true;
+            }
+        }
+    }
+    report(counter, "verification", start, format!("syncs={syncs}"));
+    Ok(())
+}
+
+/// A device of USER in the small world, doing a step for each line on
+/// stdin, beside `.audit/probes/sdk-trust/interop.sh`, which drives the
+/// command-line client and the fake:
+///
+/// - `bootstrap` makes the user's cross-signing keys, proving who the
+///   user is with the password when the server asks;
+/// - `trust USER` prints what the device knows of USER's identity and
+///   devices;
+/// - `sync N` syncs N times, which answers what came, such as a request
+///   for a secret, whose answer waits for a key claimed in one sync and
+///   goes out in a later one;
+/// - `send TEXT` sends TEXT to the vault;
+/// - `accept` waits for a verification request and accepts it;
+/// - `emoji` waits for the other side's start, accepts it, and prints the
+///   emoji once both keys are known;
+/// - `confirm` says they match, and waits for the verification to end;
+/// - `recovery` turns on recovery: a new backup, a new key of secret
+///   storage holding the private keys, and every room key uploaded;
+/// - `recover KEY` opens secret storage with the recovery key KEY;
+/// - `restore ROOM` downloads ROOM's room keys from the backup and counts
+///   the events of ROOM that decrypt;
+/// - `quit` ends.
+async fn interop_trust(url: &str, dir: &Path, user: &str, password: &str) -> matrix_sdk::Result<()> {
+    let client = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    client.matrix_auth().login_username(user, password).send().await?;
+    let name = format!("{user}'s {}", client.device_id().unwrap());
+    let requests: Requests = Arc::new(Mutex::new(Vec::new()));
+    {
+        let requests = requests.clone();
+        client.add_event_handler(move |ev: ToDeviceKeyVerificationRequestEvent| {
+            let requests = requests.clone();
+            async move { requests.lock().unwrap().push((ev.sender, ev.content.transaction_id.to_string())) }
+        });
+    }
+    {
+        let requests = requests.clone();
+        client.add_event_handler(move |ev: OriginalSyncRoomMessageEvent| {
+            let requests = requests.clone();
+            async move {
+                if let MessageType::VerificationRequest(_) = &ev.content.msgtype {
+                    requests.lock().unwrap().push((ev.sender, ev.event_id.to_string()));
+                }
+            }
+        });
+    }
+    client.sync_once(SyncSettings::default().timeout(Duration::ZERO)).await?;
+    say(&format!("{name} logged in"));
+
+    let mut request: Option<VerificationRequest> = None;
+    let mut sas: Option<SasVerification> = None;
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let (step, rest) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        let deadline = Instant::now() + Duration::from_secs(120);
+        match step {
+            "bootstrap" => {
+                bootstrap(&client, user, password).await?;
+                let own = client.user_id().unwrap().to_owned();
+                print_trust(&client, &name, &own).await?;
+                say(&format!("{name} made its cross-signing keys"));
+            }
+            "trust" => {
+                let other = UserId::parse(rest).unwrap();
+                sync_a_little(&client).await?;
+                print_trust(&client, &name, &other).await?;
+                say(&format!("{name} printed the trust of {other}"));
+            }
+            "sync" => {
+                let rounds: u32 = rest.parse().unwrap();
+                for _ in 0..rounds {
+                    sync_a_little(&client).await?;
+                }
+                say(&format!("{name} synced {rounds} times"));
+            }
+            "send" => {
+                let vault = client.get_room(room_id!("!vault:fake.local")).unwrap();
+                vault.send(RoomMessageEventContent::text_plain(rest)).await?;
+                say(&format!("{name} sent {rest}"));
+            }
+            "accept" => {
+                let (sender, flow_id) = loop {
+                    if let Some(found) = requests.lock().unwrap().pop() {
+                        break found;
+                    }
+                    if Instant::now() > deadline {
+                        say(&format!("{name} got no verification request"));
+                        std::process::exit(1);
+                    }
+                    sync_a_little(&client).await?;
+                };
+                let r = client.encryption().get_verification_request(&sender, &flow_id).await.expect("a request that came");
+                r.accept().await?;
+                say(&format!(
+                    "{name} accepted the request of {sender}{}",
+                    r.room_id().map_or(String::new(), |room| format!(" in {room}"))
+                ));
+                request = Some(r);
+            }
+            "emoji" => {
+                let r = request.as_ref().expect("accept comes before emoji");
+                let mut is_accepted = false;
+                loop {
+                    if let Some(Verification::SasV1(s)) =
+                        client.encryption().get_verification(r.other_user_id(), r.flow_id()).await
+                    {
+                        if !s.we_started() && !is_accepted {
+                            s.accept().await?;
+                            is_accepted = true;
+                        }
+                        if s.can_be_presented() {
+                            print_sas(&s);
+                            sas = Some(s);
+                            break;
+                        }
+                        if s.is_cancelled() {
+                            say(&format!("{name}'s verification was cancelled: {:?}", s.cancel_info()));
+                            std::process::exit(1);
+                        }
+                    }
+                    if Instant::now() > deadline {
+                        say(&format!("{name} saw no emoji"));
+                        std::process::exit(1);
+                    }
+                    sync_a_little(&client).await?;
+                }
+            }
+            "confirm" => {
+                let s = sas.as_ref().expect("emoji comes before confirm");
+                s.confirm().await?;
+                while !s.is_done() && !s.is_cancelled() && Instant::now() < deadline {
+                    sync_a_little(&client).await?;
+                }
+                if s.is_done() {
+                    say(&format!("{name} verified device {} of {}", s.other_device().device_id(), s.other_user_id()));
+                } else {
+                    say(&format!("{name}'s verification did not finish: {:?}", s.cancel_info()));
+                    std::process::exit(1);
+                }
+            }
+            "recovery" => {
+                let key = client.encryption().recovery().enable().wait_for_backups_to_upload().await.unwrap_or_else(|e| {
+                    say(&format!("{name} could not turn on recovery: {e}"));
+                    std::process::exit(1);
+                });
+                say(&format!("{name} turned on recovery"));
+                say(&format!("recovery key: {key}"));
+            }
+            "recover" => {
+                sync_a_little(&client).await?;
+                client.encryption().recovery().recover(rest).await.unwrap_or_else(|e| {
+                    say(&format!("{name} could not open secret storage: {e}"));
+                    std::process::exit(1);
+                });
+                let own = client.user_id().unwrap().to_owned();
+                print_trust(&client, &name, &own).await?;
+                say(&format!("{name} opened secret storage"));
+            }
+            "restore" => {
+                let room_id = RoomId::parse(rest).unwrap();
+                client.encryption().backups().download_room_keys_for_room(&room_id).await?;
+                let room = client.get_room(&room_id).unwrap();
+                let mut options = MessagesOptions::backward();
+                options.limit = UInt::from(100u32);
+                let messages = room.messages(options).await?;
+                let mut encrypted = 0;
+                let mut decrypted = 0;
+                for event in &messages.chunk {
+                    let kind: String = event.raw().get_field("type").unwrap().unwrap_or_default();
+                    if event.encryption_info().is_some() {
+                        decrypted += 1;
+                        encrypted += 1;
+                        let sender: String = event.raw().get_field("sender").unwrap().unwrap_or_default();
+                        let content: serde_json::Value = event.raw().get_field("content").unwrap().unwrap_or_default();
+                        say(&format!("  {sender}: {}", content["body"].as_str().unwrap_or("?")));
+                    } else if kind == "m.room.encrypted" {
+                        encrypted += 1;
+                        let sender: String = event.raw().get_field("sender").unwrap().unwrap_or_default();
+                        let content: serde_json::Value = event.raw().get_field("content").unwrap().unwrap_or_default();
+                        say(&format!("  {sender}: (does not decrypt, session {})", content["session_id"].as_str().unwrap_or("?")));
+                    }
+                }
+                say(&format!("{name} decrypts {decrypted} of {encrypted} encrypted events in {room_id}"));
+            }
+            "quit" => break,
+            other => {
+                eprintln!("unknown step {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn open(counter: &Counter, dir: &Path) -> matrix_sdk::Result<()> {
     let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("session.json")).unwrap()).unwrap();
     let session: MatrixSession = serde_json::from_value(saved["session"].clone()).unwrap();
@@ -613,6 +1024,7 @@ fn main() {
             Some("sync") if args.len() == 4 => sync(&counter, &args[2], Path::new(&args[3])).await,
             Some("open") | Some("e2ee-open") if args.len() == 3 => open(&counter, Path::new(&args[2])).await,
             Some("e2ee") if args.len() == 4 => e2ee(&counter, &args[2], Path::new(&args[3])).await,
+            Some("trust") if args.len() == 4 => trust(&counter, &args[2], Path::new(&args[3])).await,
             Some("interop") if args.len() == 4 => interop(&args[2], Path::new(&args[3])).await,
             Some("interop-late") if args.len() == 4 => interop_late(&args[2], Path::new(&args[3])).await,
             Some("push") if args.len() == 4 => push(&counter, &args[2], Path::new(&args[3])).await,
@@ -620,10 +1032,12 @@ fn main() {
             Some("push-decisions") if args.len() == 4 => push_decisions(&args[2], Path::new(&args[3])).await,
             Some("interop-media-send") if args.len() == 4 => interop_media_send(&args[2], Path::new(&args[3])).await,
             Some("interop-media-read") if args.len() == 4 => interop_media_read(&args[2], Path::new(&args[3])).await,
+            Some("interop-trust") if args.len() == 6 => interop_trust(&args[2], Path::new(&args[3]), &args[4], &args[5]).await,
             _ => {
                 eprintln!(
-                    "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | interop URL DIR | interop-late URL DIR \
-                     | push URL DIR | media URL DIR | push-decisions URL DIR | interop-media-send URL DIR | interop-media-read URL DIR",
+                    "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | trust URL DIR | interop URL DIR | interop-late URL DIR \
+                     | push URL DIR | media URL DIR | push-decisions URL DIR | interop-media-send URL DIR | interop-media-read URL DIR \
+                     | interop-trust URL DIR USER PASSWORD",
                     args[0]
                 );
                 std::process::exit(2);

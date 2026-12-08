@@ -1889,3 +1889,7 @@ test "an event that decrypts to a mention highlights" {
     try expectDecision(.{ .notify = true, .sound = "default" }, try a.pushActions(vault, n - 1));
     try expectEqual(before + 2, vault.push_highlight_count);
 }
+
+test {
+    _ = @import("trust_test.zig");
+}

@@ -7,6 +7,8 @@
 //!     matrix-bench e2ee-open STORE      opening from the store left by `e2ee`
 //!     matrix-bench push URL DIR         the push rules over the first sync's events
 //!     matrix-bench media URL DIR        a cached thumbnail, and 10 MiB encrypted up and down
+//!     matrix-bench trust URL DIR        a first sync among cross-signed users, a backup of
+//!                                       1,000 room keys and its restore, and a verification
 //!
 //! and, as no measure, the steps of `.audit/probes/sdk-media/interop.sh`:
 //!
@@ -29,6 +31,21 @@
 //! the initial sync of the encrypted rooms with their room keys, paging
 //! back 1,000 encrypted events in the first room, and sending 100 messages
 //! to the second, whose members have 50 devices, key sharing included.
+//!
+//! `trust` runs against the fake's bench-trust world, whose other users
+//! each have a cross-signing identity that signs their devices, and whose
+//! rooms have 20 writers each, so that the room keys come to 1,000. It
+//! measures the first sync as `e2ee` does, now that each device of the
+//! other users comes with a chain of signatures to check. After making
+//! the user's cross-signing keys it measures a backup: a new backup
+//! version, the upload of every room key, and secret storage made to keep
+//! the backup key and the private keys. A second device then logs in and
+//! asks for its own user's keys, and the restore is measured: secret
+//! storage opened with the recovery key, and every room key downloaded,
+//! decrypted and imported. Once each device has synced and so learnt of
+//! the other, the last measure is a verification by emoji between the two,
+//! from the second device's request to both sides' done, each side
+//! syncing in turn and acting as soon as its flow allows.
 //!
 //! It prints one line for each measure:
 //!
@@ -61,6 +78,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 4 and std.mem.eql(u8, args[1], "sync")) return bench.sync(args[2], args[3]);
     if (args.len == 3 and (std.mem.eql(u8, args[1], "open") or std.mem.eql(u8, args[1], "e2ee-open"))) return bench.open(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "e2ee")) return bench.e2ee(args[2], args[3]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "trust")) return bench.trust(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "push")) return bench.evaluatePush(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "media")) return bench.media(args[2], args[3]);
     if (args.len == 3 and std.mem.eql(u8, args[1], "push-defaults")) return bench.writePushDefaults(args[2]);
@@ -239,6 +257,69 @@ const Bench = struct {
         for (0..100) |i| _ = try client.sendText(crowd, try std.mem.print(&body_buffer, "message {d} to the crowd", .{i}), .{});
         try b.report("send_100", start, "sent=100", .{});
         try b.out.print("to_device count={d}\n", .{try b.fetchCount(url, "/_fake/to-device-count?sender=%40alice%3Afake.local")});
+    }
+
+    fn trust(b: Bench, url: []const u8, dir: []const u8) !void {
+        const alice = "@alice:fake.local";
+        var path_buffer: [512]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buffer, "{s}/zig.db", .{dir}, 0);
+        var first = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .timeline_limit = 100, .pickle_key = pickle_key });
+        defer first.deinit();
+        try first.login(.{ .user = "alice", .password = "wonderland" });
+        const shared = try b.shareRoomKeys(url);
+
+        var start = try b.mark();
+        const initial = try first.sync(.{});
+        var events: usize = 0;
+        var decrypted: usize = 0;
+        for (first.rooms.values()) |room| {
+            events += room.timeline.len();
+            decrypted += countDecrypted(room, 0, room.timeline.len());
+        }
+        try b.report("initial_sync", start, "rooms={d} events={d} decrypted={d} room_keys={d}", .{ initial.rooms.items.len, events, decrypted, shared });
+
+        try first.bootstrapCrossSigning(.{ .password = "wonderland" });
+        start = try b.mark();
+        _ = try first.enableBackup();
+        try first.uploadBackup();
+        const recovery_key = try first.enableSecretStorage(.{});
+        const backed_up = try b.fetchCount(url, "/_fake/backup-count?user=%40alice%3Afake.local");
+        try b.report("backup", start, "keys={d}", .{backed_up});
+
+        const second_path = try std.mem.printSentinel(&path_buffer, "{s}/zig2.db", .{dir}, 0);
+        var second = try matrix.Client.init(b.gpa, b.io, .{ .store_path = second_path, .homeserver = url, .timeline_limit = 100, .pickle_key = pickle_key });
+        defer second.deinit();
+        try second.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try second.queryKeys(&.{alice});
+        start = try b.mark();
+        try second.openSecretStorage(.{ .recovery_key = recovery_key.text() });
+        _ = try second.restoreBackup();
+        try b.report("restore", start, "keys={d}", .{backed_up});
+
+        // Each device learns of the other before the verification starts.
+        _ = try second.sync(.{});
+        _ = try first.sync(.{});
+        start = try b.mark();
+        const v2 = try second.requestVerification(alice, .{ .device_id = first.device_id.? });
+        var v1: ?*matrix.crypto.Verification = null;
+        var syncs: u32 = 0;
+        while (v2.state != .done or v1 == null or v1.?.state != .done) : (syncs += 2) {
+            if (syncs > 100 or v2.state == .cancelled) return error.VerificationStuck;
+            _ = try first.sync(.{});
+            if (v1 == null) {
+                for (first.verifications()) |v| {
+                    if (v.state == .requested and !v.we_requested) {
+                        try first.acceptVerification(v);
+                        v1 = v;
+                    }
+                }
+            }
+            if (v1) |v| if (v.state == .keys_exchanged) try first.confirmSas(v);
+            _ = try second.sync(.{});
+            if (v2.state == .ready) try second.startSas(v2);
+            if (v2.state == .keys_exchanged) try second.confirmSas(v2);
+        }
+        try b.report("verification", start, "syncs={d}", .{syncs});
     }
 
     /// Asks the fake homeserver to send alice's device the room keys of

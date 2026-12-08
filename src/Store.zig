@@ -227,6 +227,10 @@ pub const Query = enum {
     load_devices,
     put_tracked_user,
     get_tracked_user,
+    load_unbacked,
+    put_backed_up,
+    delete_backed_up,
+    delete_every_backed_up,
 };
 
 const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
@@ -396,6 +400,15 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     \\ON CONFLICT (user_id) DO UPDATE SET is_outdated = excluded.is_outdated
     ,
     .get_tracked_user = "SELECT is_outdated FROM tracked_user WHERE user_id = ?1",
+    // A room key that went to the key backup is the row of `value` whose
+    // key is 'backed_up:' and its session id, so that trust adds no table.
+    .load_unbacked =
+    \\SELECT session_id, room_id, sender_key, signing_key, is_imported, pickle FROM inbound_group_session
+    \\WHERE NOT EXISTS (SELECT 1 FROM value WHERE key = 'backed_up:' || session_id) ORDER BY room_id LIMIT ?1
+    ,
+    .put_backed_up = "INSERT OR REPLACE INTO value (key, value) VALUES ('backed_up:' || ?1, '1')",
+    .delete_backed_up = "DELETE FROM value WHERE key = 'backed_up:' || ?1",
+    .delete_every_backed_up = "DELETE FROM value WHERE key >= 'backed_up:' AND key < 'backed_up;'",
 });
 
 /// Opens the store in the file at `path`, or a new one, or a store in
@@ -930,6 +943,52 @@ pub fn loadOutboundShares(store: *Store, room_id: []const u8, visitor: anytype) 
     while (try s.step(&store.diagnostics)) {
         try visitor.share(try s.getColumn([]const u8, 0), try s.getColumn([]const u8, 1), try s.getColumn([]const u8, 2));
     }
+}
+
+/// A room key that has not gone to the key backup, as `loadUnbacked`
+/// reads it.
+pub const UnbackedRow = struct {
+    session_id: []const u8,
+    room_id: []const u8,
+    sender_key: []const u8,
+    signing_key: []const u8,
+    is_imported: bool,
+    pickle: []const u8,
+};
+
+/// Calls `visitor.session(row)` for each of at most `limit` room keys that
+/// have not gone to the key backup, by room. The row's slices are valid
+/// during the call only.
+pub fn loadUnbacked(store: *Store, limit: usize, visitor: anytype) !void {
+    const s = try store.statement(.load_unbacked);
+    defer s.reset();
+    try s.bindAll(.{@as(i64, @intCast(limit))});
+    while (try s.step(&store.diagnostics)) {
+        try visitor.session(UnbackedRow{
+            .session_id = try s.getColumn([]const u8, 0),
+            .room_id = try s.getColumn([]const u8, 1),
+            .sender_key = try s.getColumn([]const u8, 2),
+            .signing_key = try s.getColumn([]const u8, 3),
+            .is_imported = try s.getColumn(bool, 4),
+            .pickle = try s.getColumn([]const u8, 5),
+        });
+    }
+}
+
+/// Records that the room key `session_id` went to the key backup.
+pub fn putBackedUp(store: *Store, session_id: []const u8) Error!void {
+    return store.run(.put_backed_up, .{session_id});
+}
+
+/// Forgets that the room key `session_id` went to the key backup, as when
+/// a better copy of it came.
+pub fn deleteBackedUp(store: *Store, session_id: []const u8) Error!void {
+    return store.run(.delete_backed_up, .{session_id});
+}
+
+/// Forgets which room keys went to the key backup, as when it changes.
+pub fn deleteEveryBackedUp(store: *Store) Error!void {
+    return store.run(.delete_every_backed_up, .{});
 }
 
 pub fn putDevice(store: *Store, user_id: []const u8, device_id: []const u8, curve25519: []const u8, ed25519: []const u8) Error!void {

@@ -25,13 +25,21 @@ MEASURES = [
 ]
 
 # The measures of the sync process, whose peak memory the table ends with.
-SYNC_MEASURES = {"initial_sync", "incremental_sync", "paginate_back", "decrypt_back", "send_100"}
+SYNC_MEASURES = {"initial_sync", "incremental_sync", "paginate_back", "decrypt_back", "send_100", "backup", "restore", "verification"}
 
 MEASURES_E2EE = [
     ("initial_sync", "initial sync, 50 encrypted rooms, 5,000 events, 100 room keys"),
     ("decrypt_back", "paging back and decrypting 1,000 events"),
     ("send_100", "sending 100 messages to 50 devices, key sharing included"),
     ("open_store", "opening from the store"),
+]
+
+
+MEASURES_TRUST = [
+    ("initial_sync", "first sync, 50 encrypted rooms, 5,000 events, 1,000 room keys, 25 cross-signed users"),
+    ("backup", "backing up 1,000 room keys, secret storage included"),
+    ("restore", "restoring 1,000 room keys with the recovery key"),
+    ("verification", "a verification by emoji, from request to done"),
 ]
 
 
@@ -63,7 +71,12 @@ def cell(xs, scale, unit, digits):
 def main():
     out = Path(sys.argv[1])
     machine = (out / "machine.txt").read_text()
-    measures = MEASURES_E2EE if "world: bench-e2ee" in machine else MEASURES
+    if "world: bench-e2ee" in machine:
+        measures = MEASURES_E2EE
+    elif "world: bench-trust" in machine:
+        measures = MEASURES_TRUST
+    else:
+        measures = MEASURES
     values = read(out / "results.txt")
     rounds = len(values[("zig", "initial_sync")]["wall_ns"])
     print((out / "machine.txt").read_text().strip())
