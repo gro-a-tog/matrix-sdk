@@ -778,8 +778,9 @@ fn parseKey(arena: Allocator, key: []const u8, is_match: bool) Allocator.Error!K
 }
 
 /// The default rules of the client-server API v1.11 for `user_id`, as
-/// the content of `m.push_rules`.
-fn writeDefaults(arena: Allocator, user_id: []const u8) Allocator.Error![]const u8 {
+/// the content of `m.push_rules`, which a server that sends every rule,
+/// as Synapse does, sends for a user who changed none.
+pub fn writeDefaults(arena: Allocator, user_id: []const u8) Allocator.Error![]const u8 {
     var w: std.Io.Writer.Allocating = .init(arena);
     const out = &w.writer;
     var id: std.Io.Writer.Allocating = .init(arena);

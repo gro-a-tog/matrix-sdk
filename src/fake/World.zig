@@ -1260,6 +1260,13 @@ pub fn initBench(gpa: Allocator, options: BenchOptions) !World {
         if (room_index % 10 == 0) try world.setAccountData(room, alice, "m.tag", "{\"tags\":{\"m.favourite\":{\"order\":0.5}}}");
     }
     try world.setAccountData(null, alice, "m.push_rules", "{\"global\":{}}");
+    // The first picture, of a megabyte, and its thumbnail, of 32 KiB, for
+    // the benchmark of the media cache.
+    const picture = try gpa.alloc(u8, 1024 * 1024);
+    defer gpa.free(picture);
+    random.bytes(picture);
+    try world.addMedia("photo0", "image/jpeg", picture);
+    try world.addMedia("photo0-thumbnail", "image/jpeg", picture[0 .. 32 * 1024]);
     return world;
 }
 

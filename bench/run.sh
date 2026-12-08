@@ -16,6 +16,14 @@
 # and round in front; `uptime` goes before and after the rounds, and the
 # rival's version beside them. bench/summarize.py prints the table.
 #
+# In the bench world each side then measures, against the same fake, the
+# push rules over the events of a first sync of its own, after alice's
+# account data is set to the default rules in full, as Synapse sends them,
+# so that both evaluate the same rules; and the media: a thumbnail of a
+# picture from the server and 100 times from the cache, and 10 MiB from a
+# file encrypted as it uploads and fetched, checked and decrypted into
+# another file.
+#
 # Both sides run with end-to-end encryption on: the rival is built with
 # matrix-sdk's e2e-encryption, and matrix-bench gives its client a pickle
 # key.
@@ -37,6 +45,7 @@ mkdir -p "$out"
 # shellcheck disable=SC2086
 zig build bench ${ZIG_BUILD_FLAGS:-}
 rival=bench/rival/target/release/rival
+zig-out/bench/matrix-bench push-defaults @alice:fake.local > "$out/push-rules.json"
 results="$out/results.txt"
 : > "$results"
 {
@@ -59,17 +68,25 @@ run_side() {
     until grep -q listening "$dir/fake.out" 2>/dev/null; do sleep 0.1; done
     url=$(sed -n 's/^listening on //p' "$dir/fake.out")
     if [ "$side" = zig ]; then
-        zig-out/bench/matrix-bench "$sync" "$url" "$dir" > "$dir/sync.txt"
-        zig-out/bench/matrix-bench "$open" "$dir" > "$dir/open.txt"
+        program=zig-out/bench/matrix-bench
     else
-        "$rival" "$sync" "$url" "$dir" > "$dir/sync.txt"
-        "$rival" "$open" "$dir" > "$dir/open.txt"
+        program=$rival
+    fi
+    "$program" "$sync" "$url" "$dir" > "$dir/sync.txt"
+    "$program" "$open" "$dir" > "$dir/open.txt"
+    : > "$dir/push.txt"
+    : > "$dir/media.txt"
+    if [ "$world" = bench ]; then
+        curl -sf -X PUT --data-binary @"$out/push-rules.json" \
+            "$url/_fake/account-data?user=%40alice%3Afake.local&type=m.push_rules" > /dev/null
+        "$program" push "$url" "$dir" > "$dir/push.txt"
+        "$program" media "$url" "$dir" > "$dir/media.txt"
     fi
     kill "$fake"
     wait "$fake" 2>/dev/null || true
-    sed "s/^/side=$side round=$round /" "$dir/sync.txt" "$dir/open.txt" >> "$results"
-    # The stores are big, and only the numbers are evidence.
-    rm -rf "$dir/rust" "$dir"/zig.db*
+    sed "s/^/side=$side round=$round /" "$dir/sync.txt" "$dir/open.txt" "$dir/push.txt" "$dir/media.txt" >> "$results"
+    # The stores and files are big, and only the numbers are evidence.
+    rm -rf "$dir"/rust* "$dir"/zig.db* "$dir"/media.db* "$dir"/attachment.*
 }
 
 round=1

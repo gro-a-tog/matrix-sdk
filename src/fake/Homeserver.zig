@@ -301,7 +301,7 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         if (method == .GET) return respond(request, "{\"flows\":[{\"type\":\"m.login.password\"}]}", .ok);
         return hs.handleLogin(request, body, w);
     }
-    if (std.mem.startsWith(u8, path, "/_fake/")) return hs.handleFake(request, target, path);
+    if (std.mem.startsWith(u8, path, "/_fake/")) return hs.handleFake(request, target, path, body);
     // The old media routes take no access token.
     if (method == .GET) if (segments(path, "/_matrix/media/v3/", &seg_out, &seg_buffer)) |parts| {
         return hs.handleMedia(request, parts, target);
@@ -739,6 +739,7 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
 /// room keys of the encrypted benchmark world to each device of the user
 /// that has uploaded its keys, `GET /_fake/to-device-count?sender=ID`
 /// counts the to-device messages the user has sent,
+/// `GET /_fake/media-requests` counts the files and thumbnails it served,
 /// `POST /_fake/replay?room=ID` sends the room's newest message again
 /// under a new event id, as a hostile server may,
 /// `POST /_fake/hold-to-device?user=ID` keeps the user's to-device
@@ -749,9 +750,49 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
 /// reports the change in the next syncs of those who share a room with
 /// the user, and
 /// `POST /_fake/rotation?room=ID&msgs=N` gives each Megolm session of the
-/// room N messages.
-fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8) HandleError!void {
+/// room N messages,
+/// `POST /_fake/event?room=ID` adds the event of its body, an object of
+/// `type`, `sender`, `content` and an optional `state_key`, and
+/// `PUT /_fake/account-data?user=ID&type=TYPE` sets the user's global
+/// account data of the type to its body.
+fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8, body: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
+    if (std.mem.eql(u8, path, "/_fake/event")) {
+        var room_buffer: [256]u8 = undefined;
+        const room_id = target.param("room", &room_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the room");
+        var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return respondError(request, .bad_request, "M_BAD_JSON", "Give an event");
+        if (parsed != .object) return respondError(request, .bad_request, "M_BAD_JSON", "Give an event");
+        const fields = parsed.object;
+        const event_type = fields.get("type") orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give a type");
+        const sender = fields.get("sender") orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give a sender");
+        const content = fields.get("content") orelse return respondError(request, .bad_request, "M_BAD_JSON", "Give a content");
+        if (event_type != .string or sender != .string) return respondError(request, .bad_request, "M_BAD_JSON", "A type and a sender are strings");
+        const state_key: ?[]const u8 = if (fields.get("state_key")) |k| (if (k == .string) k.string else null) else null;
+        const world = hs.lock();
+        defer hs.unlock();
+        const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+        const e = try world.addEvent(room, .{
+            .type = event_type.string,
+            .sender = sender.string,
+            .state_key = state_key,
+            .content = try std.json.Stringify.valueAlloc(arena, content, .{}),
+        });
+        var response: [128]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"event_id\":\"{s}\"}}", .{e.id}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/account-data")) {
+        var user_buffer: [256]u8 = undefined;
+        var type_buffer: [256]u8 = undefined;
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const event_type = target.param("type", &type_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the type");
+        const world = hs.lock();
+        defer hs.unlock();
+        try world.setAccountData(null, user_id, event_type, body);
+        return respond(request, "{}", .ok);
+    }
     if (std.mem.eql(u8, path, "/_fake/inject")) {
         const events = if (target.param("events", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch 20 else 20;
         const rooms = if (target.param("rooms", &buffer)) |n| std.fmt.parseInt(u32, n, 10) catch 10 else 10;
@@ -771,6 +812,15 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         defer hs.unlock();
         hs.corrupt_next_sync = true;
         return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/media-requests")) {
+        const count = blk: {
+            _ = hs.lock();
+            defer hs.unlock();
+            break :blk hs.media_requests;
+        };
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/to-device-count")) {
         var user_buffer: [256]u8 = undefined;

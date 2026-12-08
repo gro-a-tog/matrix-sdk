@@ -2430,6 +2430,22 @@ const PushContext = struct {
     }
 };
 
+/// The context the push rules evaluate the events of `r` in, with its
+/// power levels copied into `arena`, for a caller that evaluates events
+/// itself with `Ruleset.evaluate`.
+pub fn pushContext(client: *Client, r: *const Room, arena: Allocator) !?push.Context {
+    const context = PushContext.init(client, r) orelse return null;
+    const levels = if (client.readPowerLevels(r)) |content| try arena.dupe(u8, content) else null;
+    return .{
+        .room_id = context.room_id,
+        .user_id = context.user_id,
+        .display_name = context.display_name,
+        .member_count = context.member_count,
+        .power_levels = if (levels) |l| .{ .content = l } else null,
+        .arena = arena,
+    };
+}
+
 /// The content of the room's `m.room.power_levels`, as the store keeps it,
 /// valid until the next call. A store that fails gives none.
 fn readPowerLevels(client: *Client, r: *const Room) ?[]const u8 {
