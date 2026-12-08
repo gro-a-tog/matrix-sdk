@@ -25,6 +25,8 @@ rooms: std.ArrayList(*Room) = .empty,
 /// The latest stream position.
 stream: u64 = 0,
 media: std.ArrayList(Media) = .empty,
+/// How many files were uploaded, which names the next.
+upload_count: u32 = 0,
 /// The global account data of each user.
 account_data: std.ArrayList(AccountData) = .empty,
 /// The time of position 0, in milliseconds since the epoch.
@@ -378,20 +380,130 @@ pub fn setUnread(world: *World, room: *Room, notifications: u32, highlights: u32
     room.unread_pos = world.stream;
 }
 
-/// Sets account data of `user_id`, global for a null room.
+/// Sets account data of `user_id`, global for a null room, in place of
+/// what it held of the type, as a server keeps one of each.
 pub fn setAccountData(world: *World, room: ?*Room, user_id: []const u8, event_type: []const u8, content: []const u8) Allocator.Error!void {
     world.stream += 1;
+    const list = if (room) |r| &r.account_data else &world.account_data;
+    for (list.items) |*a| {
+        if (!std.mem.eql(u8, a.user_id, user_id) or !std.mem.eql(u8, a.type, event_type)) continue;
+        a.pos = world.stream;
+        a.content = try world.dupe(content);
+        return;
+    }
     const data: AccountData = .{
         .pos = world.stream,
         .user_id = try world.dupe(user_id),
         .type = try world.dupe(event_type),
         .content = try world.dupe(content),
     };
-    try (if (room) |r| &r.account_data else &world.account_data).append(world.gpa, data);
+    try list.append(world.gpa, data);
+}
+
+/// The global account data of `user_id` of `event_type`, as JSON.
+pub fn getAccountData(world: *const World, user_id: []const u8, event_type: []const u8) ?[]const u8 {
+    for (world.account_data.items) |a| {
+        if (std.mem.eql(u8, a.user_id, user_id) and std.mem.eql(u8, a.type, event_type)) return a.content;
+    }
+    return null;
 }
 
 pub fn addMedia(world: *World, id: []const u8, content_type: []const u8, bytes: []const u8) Allocator.Error!void {
     try world.media.append(world.gpa, .{ .id = try world.dupe(id), .content_type = try world.dupe(content_type), .bytes = try world.dupe(bytes) });
+}
+
+/// Keeps an uploaded file under a new id, which it returns.
+pub fn uploadMedia(world: *World, content_type: []const u8, bytes: []const u8) Allocator.Error![]const u8 {
+    world.upload_count += 1;
+    var buffer: [32]u8 = undefined;
+    const id = std.mem.print(&buffer, "upload{d}", .{world.upload_count}) catch unreachable;
+    try world.addMedia(id, content_type, bytes);
+    return world.media.items[world.media.items.len - 1].id;
+}
+
+/// A change of a push rule, as the push rules API makes one.
+pub const PushRuleChange = union(enum) {
+    /// Adds the rule, or replaces it, with `rule` holding its actions and
+    /// its conditions or pattern, before or after the rule with the id
+    /// given, or first among the user's rules.
+    put: struct { rule: []const u8, before: ?[]const u8 = null, after: ?[]const u8 = null },
+    delete,
+    enabled: bool,
+    /// The rule's actions, as a JSON array.
+    actions: []const u8,
+};
+
+/// What `changePushRule` found.
+pub const PushRuleResult = enum { changed, not_found, bad_rule };
+
+/// Changes the push rule of `kind` with `rule_id` in the account data
+/// `m.push_rules` of `user_id`, which the next sync sends. The user's rules
+/// come before the server's of their kind, and `.m.rule.master` before
+/// them all.
+pub fn changePushRule(world: *World, user_id: []const u8, kind: []const u8, rule_id: []const u8, change: PushRuleChange) !PushRuleResult {
+    var arena_state: std.heap.ArenaAllocator = .init(world.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Value = std.json.Value;
+    var root = std.json.parseFromSliceLeaky(Value, arena, world.getAccountData(user_id, "m.push_rules") orelse "{}", .{}) catch return .bad_rule;
+    if (root != .object) root = .{ .object = .empty };
+    const global = blk: {
+        const entry = try root.object.getOrPut(arena, "global");
+        if (!entry.found_existing or entry.value_ptr.* != .object) entry.value_ptr.* = .{ .object = .empty };
+        break :blk &entry.value_ptr.object;
+    };
+    const rules = blk: {
+        const entry = try global.getOrPut(arena, kind);
+        if (!entry.found_existing or entry.value_ptr.* != .array) entry.value_ptr.* = .{ .array = .empty };
+        break :blk &entry.value_ptr.array;
+    };
+    const found: ?usize = for (rules.items, 0..) |rule, i| {
+        if (rule != .object) continue;
+        const id = rule.object.get("rule_id") orelse continue;
+        if (id == .string and std.mem.eql(u8, id.string, rule_id)) break i;
+    } else null;
+    switch (change) {
+        .put => |put| {
+            var rule = std.json.parseFromSliceLeaky(Value, arena, put.rule, .{}) catch return .bad_rule;
+            if (rule != .object) return .bad_rule;
+            try rule.object.put(arena, "rule_id", .{ .string = rule_id });
+            try rule.object.put(arena, "default", .{ .bool = false });
+            try rule.object.put(arena, "enabled", .{ .bool = true });
+            if (found) |i| _ = rules.orderedRemove(i);
+            const place = if (put.before orelse put.after) |anchor| blk: {
+                const at = for (rules.items, 0..) |r, i| {
+                    const id = r.object.get("rule_id") orelse continue;
+                    if (id == .string and std.mem.eql(u8, id.string, anchor)) break i;
+                } else return .not_found;
+                break :blk if (put.before != null) at else at + 1;
+            } else blk: {
+                var at: usize = 0;
+                while (at < rules.items.len) : (at += 1) {
+                    const id = rules.items[at].object.get("rule_id") orelse break;
+                    if (id != .string or !std.mem.eql(u8, id.string, ".m.rule.master")) break;
+                }
+                break :blk at;
+            };
+            try rules.insert(arena, place, rule);
+        },
+        .delete => {
+            const i = found orelse return .not_found;
+            _ = rules.orderedRemove(i);
+        },
+        .enabled => |is_enabled| {
+            const i = found orelse return .not_found;
+            try rules.items[i].object.put(arena, "enabled", .{ .bool = is_enabled });
+        },
+        .actions => |actions| {
+            const i = found orelse return .not_found;
+            const value = std.json.parseFromSliceLeaky(Value, arena, actions, .{}) catch return .bad_rule;
+            if (value != .array) return .bad_rule;
+            try rules.items[i].object.put(arena, "actions", value);
+        },
+    }
+    const content = try std.json.Stringify.valueAlloc(arena, root, .{});
+    try world.setAccountData(null, user_id, "m.push_rules", content);
+    return .changed;
 }
 
 pub fn findMedia(world: *const World, id: []const u8) ?Media {
@@ -813,8 +925,12 @@ fn writeJoinedRoom(world: *const World, w: *Writer, room: *const Room, request: 
     const window = events[window_start..];
 
     try w.writeAll("{");
-    if (is_initial) {
-        // The summary: who names the room, and how many are in it.
+    const has_new_members = for (events[new_start..]) |e| {
+        if (std.mem.eql(u8, e.type, "m.room.member")) break true;
+    } else false;
+    if (is_initial or has_new_members) {
+        // The summary: who names the room, and how many are in it, in the
+        // first sync and whenever the members change, as Synapse sends it.
         var joined: u32 = 0;
         var invited: u32 = 0;
         scratch.clearRetainingCapacity();

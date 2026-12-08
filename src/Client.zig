@@ -49,6 +49,8 @@ const Changes = sync_.Changes;
 const Machine = @import("crypto/Machine.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 const push = @import("push/root.zig");
+const media = @import("media/root.zig");
+const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const log = std.log.scoped(.matrix);
 
@@ -86,6 +88,12 @@ has_evaluated: bool = false,
 must_reevaluate: bool = false,
 /// The power levels of the room being evaluated, as the store keeps them.
 power_levels: std.ArrayList(u8) = .empty,
+/// The files downloaded, on disk.
+media_cache: media.Cache,
+/// Whether the server lacks the authenticated media API of v1.11, as a
+/// 404 with `M_UNRECOGNIZED` from one of its routes says, so that
+/// downloads take the old routes of `/_matrix/media/v3/`.
+has_legacy_media: bool = false,
 
 next_room_id: i64 = 1,
 transaction_counter: u64 = 0,
@@ -163,6 +171,12 @@ pub const Options = struct {
     /// off: encrypted events stay encrypted, and sending to an encrypted
     /// room fails with `error.EncryptionUnavailable`.
     pickle_key: ?[]const u8 = null,
+    /// The directory of the media cache, which the client does not copy.
+    /// Null puts it beside a store's file, at the store's path with
+    /// ".media" after it; a store in memory then keeps no media.
+    media_cache_path: ?[]const u8 = null,
+    /// How many bytes the media cache may take; 0 keeps nothing.
+    media_cache_max_bytes: u64 = 256 * 1024 * 1024,
 };
 
 /// What the server answered to a request that failed.
@@ -211,6 +225,9 @@ pub const ApiError = error{
     UnknownRoom,
     /// The room is encrypted and the client was made with no pickle key.
     EncryptionUnavailable,
+    /// An encrypted attachment's ciphertext is not the one its event
+    /// hashed: it was changed, and none of it was decrypted.
+    HashMismatch,
 };
 
 pub const InitError = Store.Error || json.Error || error{
@@ -242,6 +259,7 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
         .arena = .init(gpa),
         .filter = filter,
         .decompress_buffer = decompress_buffer,
+        .media_cache = .init(gpa, io, mediaCacheOptions(options)),
     };
     // The options keep no pointer to the caller's key.
     client.options.pickle_key = null;
@@ -313,8 +331,15 @@ fn deinitMemory(client: *Client) void {
     if (client.crypto) |*m| m.deinit();
     if (client.push_rules) |*rules| rules.deinit();
     client.power_levels.deinit(gpa);
+    client.media_cache.deinit();
     gpa.free(client.filter);
     gpa.free(client.decompress_buffer);
+}
+
+fn mediaCacheOptions(options: Options) media.Cache.Options {
+    if (options.media_cache_path) |p| return .{ .path = p, .max_bytes = options.media_cache_max_bytes };
+    if (std.mem.eql(u8, options.store_path, ":memory:")) return .{};
+    return .{ .path = options.store_path, .path_suffix = ".media", .max_bytes = options.media_cache_max_bytes };
 }
 
 fn clearSession(client: *Client) void {
@@ -2565,39 +2590,433 @@ fn beginPushRuleUrl(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u
 
 // Media.
 
-/// A file from the media repository.
+/// A file from the media repository, as a download delivered it.
 pub const Media = struct {
     /// The type the server gave the file, valid until the next request.
     content_type: []const u8,
-    size: usize,
+    size: u64,
+    /// Whether the cache on disk served it, with no request.
+    is_cached: bool = false,
 };
 
 pub const ThumbnailOptions = struct {
     width: u32,
     height: u32,
-    method: enum { scale, crop } = .scale,
+    method: Method = .scale,
+    /// Whether the server may send an animated thumbnail of a picture that
+    /// moves.
+    animated: bool = false,
+
+    pub const Method = enum { scale, crop };
+};
+
+/// What the media repository allows, from its `/config`.
+pub const MediaConfig = struct {
+    /// The largest upload, in bytes, or null when the server sets none.
+    upload_size: ?u64 = null,
 };
 
 /// Downloads the file at the `mxc://` URI `uri` into `w`, through the
-/// authenticated media API.
+/// cache: a file the cache holds comes from disk, and one it does not is
+/// kept there after it arrives. The bytes stream through, so a large file
+/// never sits whole in memory. `w` is not flushed.
 pub fn download(client: *Client, uri: []const u8, w: *Io.Writer) !Media {
-    const server, const media_id = try parseMxc(uri);
-    const url = try client.beginUrl("/_matrix/client/v1/media/download/");
-    writeSegment(url, server) catch return error.OutOfMemory;
-    url.writeByte('/') catch return error.OutOfMemory;
-    writeSegment(url, media_id) catch return error.OutOfMemory;
-    return client.fetchMedia(w);
+    return client.getMedia(uri, null, .{ .plain = w });
 }
 
-/// Downloads a thumbnail of the file at `uri` into `w`.
+/// Downloads a thumbnail of the file at `uri` into `w`, through the cache,
+/// which keeps each size and method apart.
 pub fn downloadThumbnail(client: *Client, uri: []const u8, options: ThumbnailOptions, w: *Io.Writer) !Media {
+    return client.getMedia(uri, options, .{ .plain = w });
+}
+
+/// Downloads the encrypted attachment `file` and writes what it decrypts
+/// to into `w`. The SHA-256 of the whole ciphertext is checked before a
+/// byte is decrypted: one that is not the hash `file` gives fails with
+/// `error.HashMismatch`, and nothing is written. The ciphertext waits on
+/// disk for the check, in the cache, and in the working directory when the
+/// client has no cache.
+pub fn downloadEncrypted(client: *Client, file: *const media.EncryptedFile, w: *Io.Writer) !Media {
+    return client.getMedia(file.url, null, .{ .encrypted = .{ .file = file, .w = w } });
+}
+
+/// Where a download goes: to the caller as it is, or decrypted after its
+/// hash is checked.
+const Sink = union(enum) {
+    plain: *Io.Writer,
+    encrypted: struct { file: *const media.EncryptedFile, w: *Io.Writer },
+};
+
+const media_buffer_len = 16 * 1024;
+
+fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink: Sink) !Media {
     const server, const media_id = try parseMxc(uri);
-    const url = try client.beginUrl("/_matrix/client/v1/media/thumbnail/");
-    writeSegment(url, server) catch return error.OutOfMemory;
-    url.writeByte('/') catch return error.OutOfMemory;
-    writeSegment(url, media_id) catch return error.OutOfMemory;
-    url.print("?width={d}&height={d}&method={t}", .{ options.width, options.height, options.method }) catch return error.OutOfMemory;
-    return client.fetchMedia(w);
+    const cache = &client.media_cache;
+    var key_buffer: [512]u8 = undefined;
+    const key: []const u8 = (if (thumbnail) |t|
+        std.mem.print(&key_buffer, "thumbnail {d}x{d} {t} {} {s}", .{ t.width, t.height, t.method, t.animated, uri })
+    else
+        std.mem.print(&key_buffer, "download {s}", .{uri})) catch "";
+    const name = media.Cache.nameOf(key);
+    // A key too long to write is never kept.
+    const may_keep = key.len != 0 and cache.isEnabled();
+    var file_buffer: [media_buffer_len]u8 = undefined;
+
+    if (may_keep) {
+        const opened = cache.open(&name, &file_buffer) catch |err| blk: {
+            log.warn("cannot read the media cache: {t}", .{err});
+            break :blk null;
+        };
+        if (opened) |found| {
+            var hit = found;
+            defer hit.close();
+            const content_type = client.keepContentType(hit.contentType());
+            try deliver(&hit.reader, hit.header_len, hit.size, sink, false);
+            return .{ .content_type = content_type, .size = hit.size, .is_cached = true };
+        }
+    }
+
+    var request: std.http.Client.Request = undefined;
+    var response = try client.openMedia(&request, server, media_id, thumbnail);
+    defer request.deinit();
+    const content_type = client.keepContentType(response.head.content_type orelse "application/octet-stream");
+    var transfer: [64]u8 = undefined;
+    const body = response.reader(&transfer);
+    const fits = if (response.head.content_length) |n| n + media.Cache.magic.len + 1 + content_type.len <= cache.max_bytes else true;
+    if (sink == .plain and !(may_keep and fits)) {
+        const size = body.streamRemaining(sink.plain) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            error.WriteFailed => return error.WriteFailed,
+        };
+        return .{ .content_type = content_type, .size = size };
+    }
+
+    // The file goes to disk first: to be kept, and for an encrypted one,
+    // to wait there while its hash is checked.
+    var pending: media.Cache.Pending = undefined;
+    var write_buffer: [media_buffer_len]u8 = undefined;
+    try cache.begin(&pending, name, content_type, &write_buffer);
+    var is_done = false;
+    defer if (!is_done) cache.abandon(&pending);
+    const file_writer = &pending.writer.interface;
+    switch (sink) {
+        .plain => _ = body.streamRemaining(file_writer) catch |err| switch (err) {
+            error.ReadFailed => return response.bodyErr().?,
+            error.WriteFailed => return pending.writer.err.?,
+        },
+        .encrypted => |e| {
+            // The network's reader needs a writer with a buffer.
+            var hash_buffer: [4096]u8 = undefined;
+            var hashed: Io.Writer.Hashed(Sha256) = .initHasher(file_writer, .init(.{}), &hash_buffer);
+            _ = body.streamRemaining(&hashed.writer) catch |err| switch (err) {
+                error.ReadFailed => return response.bodyErr().?,
+                error.WriteFailed => return pending.writer.err.?,
+            };
+            try hashed.writer.flush();
+            if (!e.file.isHash(hashed.hasher.finalResult())) return error.HashMismatch;
+        },
+    }
+    try file_writer.flush();
+    const size = pending.size();
+    var reader = try pending.reader(client.io, &file_buffer);
+    try deliver(&reader, pending.header_len, size, sink, true);
+    if (may_keep) {
+        is_done = true;
+        _ = cache.commit(&pending) catch |err| log.warn("cannot keep {s} in the media cache: {t}", .{ uri, err });
+    }
+    return .{ .content_type = content_type, .size = size };
+}
+
+/// Writes the `size` bytes `r` holds after `start` to the sink: as they
+/// are, or for an encrypted file, decrypted, after a first pass that checks
+/// their hash unless `is_checked`. The size is known, so that a caller's
+/// buffer of exactly that size is enough.
+fn deliver(r: *Io.File.Reader, start: u64, size: u64, sink: Sink, is_checked: bool) !void {
+    switch (sink) {
+        .plain => |w| try streamFile(r, w, size),
+        .encrypted => |e| {
+            if (!is_checked) {
+                var hash_buffer: [4096]u8 = undefined;
+                var hashing: Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &hash_buffer);
+                try streamFile(r, &hashing.writer, size);
+                hashing.writer.flush() catch unreachable; // Hashing never fails.
+                if (!e.file.isHash(hashing.hasher.finalResult())) return error.HashMismatch;
+                try r.seekTo(start);
+            }
+            var cipher_buffer: [4096]u8 = undefined;
+            var cipher: media.attachment.Cipher = .init(e.w, e.file.key, &cipher_buffer);
+            try streamFile(r, &cipher.writer, size);
+            try cipher.writer.flush();
+        },
+    }
+}
+
+fn streamFile(r: *Io.File.Reader, w: *Io.Writer, size: u64) !void {
+    r.interface.streamExact64(w, size) catch |err| switch (err) {
+        error.ReadFailed => return r.err.?,
+        error.WriteFailed => return error.WriteFailed,
+        // The file is shorter than its size said: another process cut it.
+        error.EndOfStream => return error.EndOfStream,
+    };
+}
+
+/// Copies `content_type` into the client, cut to fit, where it stays until
+/// the next request.
+fn keepContentType(client: *Client, content_type: []const u8) []const u8 {
+    const n = @min(content_type.len, client.content_type.len);
+    @memcpy(client.content_type[0..n], content_type[0..n]);
+    return client.content_type[0..n];
+}
+
+/// Asks for a file or a thumbnail through the authenticated media API, or
+/// through the old one when the server lacks it, and returns the response
+/// of a success, whose request the caller ends. A server that answers the
+/// new route with 404 and `M_UNRECOGNIZED` lacks it, which the client
+/// remembers.
+fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const u8, media_id: []const u8, thumbnail: ?ThumbnailOptions) !std.http.Client.Response {
+    while (true) {
+        const is_legacy = client.has_legacy_media;
+        const w = try client.beginUrl(if (is_legacy) "/_matrix/media/v3/" else "/_matrix/client/v1/media/");
+        w.writeAll(if (thumbnail != null) "thumbnail/" else "download/") catch return error.OutOfMemory;
+        writeSegment(w, server) catch return error.OutOfMemory;
+        w.writeByte('/') catch return error.OutOfMemory;
+        writeSegment(w, media_id) catch return error.OutOfMemory;
+        if (thumbnail) |t| {
+            w.print("?width={d}&height={d}&method={t}", .{ t.width, t.height, t.method }) catch return error.OutOfMemory;
+            if (t.animated) w.writeAll("&animated=true") catch return error.OutOfMemory;
+        }
+        const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+        request.* = try client.http.request(.GET, uri, .{ .headers = .{
+            // The old routes take no access token.
+            .authorization = if (is_legacy) .omit else .{ .override = client.authorization orelse return error.NotLoggedIn },
+            // The bytes as the server keeps them, which the hash of an
+            // encrypted file is of.
+            .accept_encoding = .omit,
+        } });
+        errdefer request.deinit();
+        try request.sendBodiless();
+        var response = try request.receiveHead(&client.redirect_buffer);
+        if (response.head.status.class() == .success) return response;
+        const status = @backingInt(response.head.status);
+        client.body.clearRetainingCapacity();
+        var transfer: [64]u8 = undefined;
+        _ = response.reader(&transfer).streamRemaining(&client.body.writer) catch {};
+        const err = client.fail(status, client.body.written());
+        if (!is_legacy and status == 404 and std.mem.eql(u8, client.diagnostics.getErrcode(), "M_UNRECOGNIZED")) {
+            client.has_legacy_media = true;
+            request.deinit();
+            continue;
+        }
+        return err;
+    }
+}
+
+/// Reads what the media repository allows.
+pub fn mediaConfig(client: *Client) !MediaConfig {
+    _ = try client.beginUrl(if (client.has_legacy_media) "/_matrix/media/v3/config" else "/_matrix/client/v1/media/config");
+    client.send(.GET, null, .token) catch |err| switch (err) {
+        error.BadResponse, error.NotFound => if (!client.has_legacy_media and std.mem.eql(u8, client.diagnostics.getErrcode(), "M_UNRECOGNIZED")) {
+            client.has_legacy_media = true;
+            return client.mediaConfig();
+        } else return err,
+        else => |e| return e,
+    };
+    var r = client.readBody();
+    defer client.json_stack = r.finish();
+    var config: MediaConfig = .{};
+    try r.beginObject();
+    while (try r.nextKey()) |key| {
+        if (std.mem.eql(u8, key, "m.upload.size")) config.upload_size = try r.optionalInt(u64) else try r.skip();
+    }
+    return config;
+}
+
+pub const UploadOptions = struct {
+    content_type: []const u8 = "application/octet-stream",
+    /// The file's name, which the server keeps with it.
+    filename: ?[]const u8 = null,
+};
+
+/// Uploads `size` bytes from `reader` to the media repository as they come,
+/// and returns the file's `mxc://` URI, valid until the next request. A
+/// reader that ends early fails with `error.EndOfStream`.
+pub fn upload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions) ![]const u8 {
+    return client.postMedia(reader, size, options, null);
+}
+
+/// Encrypts `size` bytes from `reader` with a new key as it uploads them,
+/// and returns the `EncryptedFile` that an event carries, whose URL is
+/// valid until the next request. The server sees no name and no type.
+pub fn uploadEncrypted(client: *Client, reader: *Io.Reader, size: u64) !media.EncryptedFile {
+    const key: media.attachment.Key = .generate(client.io);
+    var hash: [Sha256.digest_length]u8 = undefined;
+    const url = try client.postMedia(reader, size, .{}, .{ .key = key, .hash = &hash });
+    return .{ .url = url, .key = key, .sha256 = hash };
+}
+
+const UploadEncryption = struct {
+    key: media.attachment.Key,
+    /// Where the hash of the ciphertext goes.
+    hash: *[Sha256.digest_length]u8,
+};
+
+fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
+    const w = try client.beginUrl("/_matrix/media/v3/upload");
+    if (options.filename) |f| {
+        w.writeAll("?filename=") catch return error.OutOfMemory;
+        writeQueryValue(w, f) catch return error.OutOfMemory;
+    }
+    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+    var request = try client.http.request(.POST, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = .{ .override = client.authorization orelse return error.NotLoggedIn },
+            .content_type = .{ .override = options.content_type },
+            .accept_encoding = .omit,
+        },
+    });
+    defer request.deinit();
+    request.transfer_encoding = .{ .content_length = size };
+    var send_buffer: [media_buffer_len]u8 = undefined;
+    var body = try request.sendBodyUnflushed(&send_buffer);
+    if (encryption) |e| {
+        var hashed: Io.Writer.Hashed(Sha256) = .initHasher(&body.writer, .init(.{}), &.{});
+        var cipher_buffer: [4096]u8 = undefined;
+        var cipher: media.attachment.Cipher = .init(&hashed.writer, e.key, &cipher_buffer);
+        try streamUpload(reader, &cipher.writer, size);
+        try cipher.writer.flush();
+        e.hash.* = hashed.hasher.finalResult();
+    } else try streamUpload(reader, &body.writer, size);
+    try body.end();
+    try request.connection.?.flush();
+    var response = try request.receiveHead(&.{});
+    client.body.clearRetainingCapacity();
+    var transfer: [64]u8 = undefined;
+    _ = response.reader(&transfer).streamRemaining(&client.body.writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr().?,
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    if (response.head.status.class() != .success) return client.fail(@backingInt(response.head.status), client.body.written());
+    return (try client.bodyString("content_uri")) orelse error.BadResponse;
+}
+
+fn streamUpload(reader: *Io.Reader, w: *Io.Writer, size: u64) !void {
+    reader.streamExact64(w, size) catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.WriteFailed => return error.WriteFailed,
+        error.EndOfStream => return error.EndOfStream,
+    };
+}
+
+/// The kind of a file message, which names its `msgtype`.
+pub const MediaKind = enum {
+    image,
+    file,
+    video,
+    audio,
+
+    fn msgtype(kind: MediaKind) []const u8 {
+        return switch (kind) {
+            .image => "m.image",
+            .file => "m.file",
+            .video => "m.video",
+            .audio => "m.audio",
+        };
+    }
+};
+
+/// A file to send as a message, read from `reader` as it uploads.
+pub const Attachment = struct {
+    kind: MediaKind,
+    /// What a client that shows no file shows: its name, or a caption.
+    body: []const u8,
+    /// The file's name, when `body` is a caption.
+    filename: ?[]const u8 = null,
+    content_type: []const u8 = "application/octet-stream",
+    reader: *Io.Reader,
+    size: u64,
+    /// The size in pixels of a picture or a video.
+    width: ?u32 = null,
+    height: ?u32 = null,
+    /// How long a video or a recording lasts, in milliseconds.
+    duration_ms: ?u64 = null,
+    /// A picture of the file, which the caller made.
+    thumbnail: ?Thumbnail = null,
+
+    pub const Thumbnail = struct {
+        reader: *Io.Reader,
+        size: u64,
+        content_type: []const u8 = "image/jpeg",
+        width: ?u32 = null,
+        height: ?u32 = null,
+    };
+};
+
+/// Uploads `attachment`, and its thumbnail first, then sends the message
+/// that points at them, with their `info`. In an encrypted room both go up
+/// encrypted, each under a key of its own, and the message carries their
+/// keys as `file` and `thumbnail_file`, so the server never sees a byte of
+/// either. Returns the event's id, valid until the next request.
+pub fn sendMedia(client: *Client, r: *Room, attachment: Attachment, options: SendOptions) ![]const u8 {
+    const is_encrypted = r.isEncrypted();
+    if (is_encrypted and client.crypto == null) return error.EncryptionUnavailable;
+    var content: Io.Writer.Allocating = .init(client.gpa);
+    defer content.deinit();
+    const w = &content.writer;
+    writeMediaContent(client, w, attachment, is_encrypted) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    };
+    return client.sendEvent(r, "m.room.message", content.written(), options);
+}
+
+fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_encrypted: bool) !void {
+    // Each URI is valid until the next request, so each goes into the
+    // content as soon as its upload returns.
+    try w.writeAll("{\"info\":{");
+    if (attachment.thumbnail) |t| {
+        if (is_encrypted) {
+            const file = try client.uploadEncrypted(t.reader, t.size);
+            try w.writeAll("\"thumbnail_file\":");
+            try file.write(w);
+        } else {
+            const url = try client.upload(t.reader, t.size, .{ .content_type = t.content_type });
+            try w.writeAll("\"thumbnail_url\":");
+            try json.writeString(w, url);
+        }
+        try w.writeAll(",\"thumbnail_info\":{\"mimetype\":");
+        try json.writeString(w, t.content_type);
+        try w.print(",\"size\":{d}", .{t.size});
+        if (t.width) |n| try w.print(",\"w\":{d}", .{n});
+        if (t.height) |n| try w.print(",\"h\":{d}", .{n});
+        try w.writeAll("},");
+    }
+    try w.writeAll("\"mimetype\":");
+    try json.writeString(w, attachment.content_type);
+    try w.print(",\"size\":{d}", .{attachment.size});
+    if (attachment.width) |n| try w.print(",\"w\":{d}", .{n});
+    if (attachment.height) |n| try w.print(",\"h\":{d}", .{n});
+    if (attachment.duration_ms) |n| try w.print(",\"duration\":{d}", .{n});
+    try w.writeAll("},");
+    if (is_encrypted) {
+        const file = try client.uploadEncrypted(attachment.reader, attachment.size);
+        try w.writeAll("\"file\":");
+        try file.write(w);
+    } else {
+        const url = try client.upload(attachment.reader, attachment.size, .{
+            .content_type = attachment.content_type,
+            .filename = attachment.filename orelse attachment.body,
+        });
+        try w.writeAll("\"url\":");
+        try json.writeString(w, url);
+    }
+    try w.print(",\"msgtype\":\"{s}\",\"body\":", .{attachment.kind.msgtype()});
+    try json.writeString(w, attachment.body);
+    if (attachment.filename) |f| {
+        try w.writeAll(",\"filename\":");
+        try json.writeString(w, f);
+    }
+    try w.writeByte('}');
 }
 
 fn parseMxc(uri: []const u8) ApiError!struct { []const u8, []const u8 } {
@@ -2607,32 +3026,6 @@ fn parseMxc(uri: []const u8) ApiError!struct { []const u8, []const u8 } {
     const slash = std.mem.findScalar(u8, rest, '/') orelse return error.InvalidUrl;
     if (slash == 0 or slash + 1 == rest.len) return error.InvalidUrl;
     return .{ rest[0..slash], rest[slash + 1 ..] };
-}
-
-fn fetchMedia(client: *Client, w: *Io.Writer) !Media {
-    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
-    var request = try client.http.request(.GET, uri, .{
-        .headers = .{ .authorization = .{ .override = client.authorization orelse return error.NotLoggedIn } },
-    });
-    defer request.deinit();
-    try request.sendBodiless();
-    var response = try request.receiveHead(&client.redirect_buffer);
-    const status = @backingInt(response.head.status);
-    const content_type = response.head.content_type orelse "application/octet-stream";
-    const n = @min(content_type.len, client.content_type.len);
-    @memcpy(client.content_type[0..n], content_type[0..n]);
-    var transfer: [64]u8 = undefined;
-    const reader = response.reader(&transfer);
-    if (response.head.status.class() != .success) {
-        client.body.clearRetainingCapacity();
-        _ = reader.streamRemaining(&client.body.writer) catch {};
-        return client.fail(status, client.body.written());
-    }
-    const size = reader.streamRemaining(w) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
-        error.WriteFailed => return error.WriteFailed,
-    };
-    return .{ .content_type = client.content_type[0..n], .size = size };
 }
 
 test parseMxc {
