@@ -897,7 +897,7 @@ fn processSync(client: *Client) !*const Changes {
     client.changes.has_account_data = false;
     client.changes.has_verifications = false;
     client.changes.is_initial = !client.has_next_batch;
-    if (client.crypto) |*m| m.trust.sync_now_ms = null;
+    if (client.crypto) |*m| m.trust.sync_now_ms = Trust.nowMs(m);
     client.has_evaluated = false;
     client.must_reevaluate = false;
 
@@ -1491,7 +1491,7 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         if (d.is_unchecked) try client.noteUnchecked(e, row);
         r.next_index += 1;
         try r.timeline.append(gpa, e, try client.relationOf(e, d.clear), position, d.clear);
-        if (client.crypto) |*m| try Trust.noteTimelineEvent(m, r.id, e, d.clear);
+        if (client.crypto) |*m| if (m.trust.isRecent(e.origin_server_ts)) try Trust.noteTimelineEvent(m, r.id, e, d.clear);
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
         added += 1;
         if (e.state_key != null) try client.applyState(r, e, what);

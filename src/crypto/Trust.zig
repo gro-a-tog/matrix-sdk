@@ -68,6 +68,9 @@ inbox: std.ArrayList(Incoming) = .empty,
 inbox_bytes: std.ArrayList(u8) = .empty,
 /// The cross-signing keys of the `/keys/query` answer being read.
 pending: std.ArrayList(Pending) = .empty,
+/// The devices of the `/keys/query` answer being read, which its user's
+/// self-signing key may have signed.
+query_devices: std.ArrayList(QueryDevice) = .empty,
 /// The changes of identities since the latest sync reported them, and
 /// those it reported, with their user ids.
 notices: std.ArrayList(Changes.IdentityChange) = .empty,
@@ -80,9 +83,9 @@ has_new_sessions: bool = false,
 /// Added to the clock that the flows' timeouts read, so that a test can
 /// let a flow run out.
 now_offset_ms: i64 = 0,
-/// The clock as the sync being filed first read it, for the age of a
-/// request in a room; the client clears it at each sync.
-sync_now_ms: ?i64 = null,
+/// The clock as the sync being filed began, which tells the age of the
+/// events of its rooms; the client sets it at each sync.
+sync_now_ms: i64 = 0,
 
 const Cached = struct { generation: u64, is_verified: bool };
 
@@ -147,6 +150,18 @@ const Pending = struct {
     has_broken_chain: bool = false,
 };
 
+/// A device of a `/keys/query` answer, kept until the answer's
+/// cross-signing keys are read too, as `std.crypto.sign.Ed25519`'s
+/// `BatchElement` keeps a signed message until `verifyBatch` checks it.
+const QueryDevice = struct {
+    user_id: []const u8,
+    device_id: []const u8,
+    ed25519: [32]u8,
+    /// The device's keys as the answer carries them, with their
+    /// signatures.
+    object: []const u8,
+};
+
 /// What reading what trust keeps in the store can fail with.
 pub const ReadError = Store.Error || Identity.ParseError || error{BadStore};
 
@@ -180,6 +195,7 @@ pub fn deinit(t: *Trust, gpa: Allocator) void {
     t.inbox.deinit(gpa);
     t.inbox_bytes.deinit(gpa);
     t.pending.deinit(gpa);
+    t.query_devices.deinit(gpa);
     t.notices.deinit(gpa);
     t.notice_bytes.deinit(gpa);
     t.reported.deinit(gpa);
@@ -216,6 +232,7 @@ pub fn forget(t: *Trust, gpa: Allocator) void {
     t.inbox.clearRetainingCapacity();
     t.inbox_bytes.clearRetainingCapacity();
     t.pending.clearRetainingCapacity();
+    t.query_devices.clearRetainingCapacity();
     t.notices.clearRetainingCapacity();
     t.notice_bytes.clearRetainingCapacity();
     t.key_backup.clear(gpa);
@@ -364,51 +381,39 @@ pub fn reportNotices(t: *Trust, changes: *Changes) void {
 
 // `/keys/query`.
 
-/// Reads the cross-signing keys of a `/keys/query` answer before its
-/// devices, and checks the chain from each master key to its self-signing
-/// and user-signing keys. The answer must outlive `finishQuery`; `arena`
-/// holds what is read until then.
-pub fn beginQuery(m: *Machine, body: []const u8, arena: Allocator) !void {
-    const t = &m.trust;
+/// Starts reading a `/keys/query` answer in the machine's one pass over
+/// it: `readQuerySection` takes its cross-signing keys and `noteDevice`
+/// its devices, in whichever order the server wrote them, and
+/// `finishQuery` then checks every chain. What they keep points into the
+/// answer and the machine's arena, which outlive `finishQuery`.
+pub fn beginQuery(t: *Trust) void {
     t.pending.clearRetainingCapacity();
-    // Most answers carry no cross-signing keys, and cost only this search.
-    if (std.mem.find(u8, body, "\"master_keys\"") == null) return;
-    var nesting: json.Nesting = .{};
-    var r = nesting.reader(body, arena);
-    try r.beginObject();
-    while (try r.nextKey()) |key| {
-        const usage: Usage = inline for (comptime std.enums.values(Usage)) |u| {
-            if (std.mem.eql(u8, key, comptime u.section(.query))) break u;
-        } else {
-            try r.skip();
-            continue;
-        };
-        if (try r.peek() != .object_begin) {
-            try r.skip();
-            continue;
-        }
-        try r.beginObject();
-        while (try r.nextKey()) |user_id| {
-            const object = try r.raw();
-            const p = try t.pendingFor(m.gpa, user_id);
-            switch (usage) {
-                .master => p.master_object = object,
-                .self_signing => p.self_signing_object = object,
-                .user_signing => p.user_signing_object = object,
-            }
-        }
+    t.query_devices.clearRetainingCapacity();
+}
+
+/// The usage of the cross-signing keys that the section `key` of a
+/// `/keys/query` answer holds, or null for another section.
+pub fn querySection(key: []const u8) ?Usage {
+    inline for (comptime std.enums.values(Usage)) |u| {
+        if (std.mem.eql(u8, key, comptime u.section(.query))) return u;
     }
-    for (t.pending.items) |*p| {
-        const master_object = p.master_object orelse continue;
-        p.master = cross_signing.readKey(master_object, p.user_id, .master, arena) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                log.warn("the master key of {s} does not read: {t}", .{ p.user_id, err });
-                continue;
-            },
-        };
-        p.self_signing = try checkSubkey(m, p, p.self_signing_object, .self_signing, arena);
-        p.user_signing = try checkSubkey(m, p, p.user_signing_object, .user_signing, arena);
+    return null;
+}
+
+/// Reads the section of a `/keys/query` answer, at `r`, that holds the
+/// cross-signing keys of `usage`, each user's object as it came.
+pub fn readQuerySection(m: *Machine, usage: Usage, r: *json.Reader) !void {
+    const t = &m.trust;
+    if (try r.peek() != .object_begin) return r.skip();
+    try r.beginObject();
+    while (try r.nextKey()) |user_id| {
+        const object = try r.raw();
+        const p = try t.pendingFor(m.gpa, user_id);
+        switch (usage) {
+            .master => p.master_object = object,
+            .self_signing => p.self_signing_object = object,
+            .user_signing => p.user_signing_object = object,
+        }
     }
 }
 
@@ -439,33 +444,62 @@ fn checkSubkey(m: *Machine, p: *Pending, object: ?[]const u8, usage: Usage, aren
     return key;
 }
 
-/// Checks whether the self-signing key of `user_id` signed the device
-/// `device_id`, whose keys `object` carries and checked with their own
-/// signature. A signature of that key that fails breaks the chain.
-pub fn noteDevice(m: *Machine, user_id: []const u8, device_id: []const u8, ed25519: [32]u8, object: []const u8, arena: Allocator) !void {
-    const t = &m.trust;
-    if (t.pending.items.len == 0) return;
-    const p = for (t.pending.items) |*p| {
-        if (std.mem.eql(u8, p.user_id, user_id)) break p;
+/// Keeps the device `device_id` of `user_id`, whose keys `object`
+/// carries and checked with their own signature, for `finishQuery` to
+/// check against its user's self-signing key.
+pub fn noteDevice(m: *Machine, user_id: []const u8, device_id: []const u8, ed25519: [32]u8, object: []const u8) Allocator.Error!void {
+    try m.trust.query_devices.append(m.gpa, .{ .user_id = user_id, .device_id = device_id, .ed25519 = ed25519, .object = object });
+}
+
+/// Checks the chain from each master key that the answer carried to its
+/// self-signing and user-signing keys.
+fn checkKeys(m: *Machine, arena: Allocator) !void {
+    for (m.trust.pending.items) |*p| {
+        const master_object = p.master_object orelse continue;
+        p.master = cross_signing.readKey(master_object, p.user_id, .master, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                log.warn("the master key of {s} does not read: {t}", .{ p.user_id, err });
+                continue;
+            },
+        };
+        p.self_signing = try checkSubkey(m, p, p.self_signing_object, .self_signing, arena);
+        p.user_signing = try checkSubkey(m, p, p.user_signing_object, .user_signing, arena);
+    }
+}
+
+/// Checks whether the self-signing key of `d`'s user signed it. A
+/// signature of that key that fails breaks the chain.
+fn checkDevice(m: *Machine, d: QueryDevice, arena: Allocator) !void {
+    const p = for (m.trust.pending.items) |*p| {
+        if (std.mem.eql(u8, p.user_id, d.user_id)) break p;
     } else return;
     const ssk = p.self_signing orelse return;
     var name_buffer: [8 + 43]u8 = undefined;
     const key_name = cross_signing.keyName(&name_buffer, ssk);
-    if ((try json.findString(object, &.{ "signatures", user_id, key_name }, arena)) == null) return;
-    if (!try cross_signing.isSignedBy(object, user_id, ssk, arena, &m.scratch)) {
-        log.warn("device {s} of {s} carries a bad signature of the self-signing key", .{ device_id, user_id });
+    if ((try json.findString(d.object, &.{ "signatures", d.user_id, key_name }, arena)) == null) return;
+    if (!try cross_signing.isSignedBy(d.object, d.user_id, ssk, arena, &m.scratch)) {
+        log.warn("device {s} of {s} carries a bad signature of the self-signing key", .{ d.device_id, d.user_id });
         p.has_broken_chain = true;
         return;
     }
-    try p.devices.append(arena, .{ .device_id = try arena.dupe(u8, device_id), .ed25519 = ed25519 });
+    try p.devices.append(arena, .{ .device_id = try arena.dupe(u8, d.device_id), .ed25519 = d.ed25519 });
 }
 
-/// Keeps the identities that `beginQuery` and `noteDevice` read, and notes
-/// each change of a master key and each broken chain.
-pub fn finishQuery(m: *Machine, store: *Store) !void {
+/// Checks the chains of the keys and devices that `readQuerySection` and
+/// `noteDevice` kept, keeps the identities, and notes each change of a
+/// master key and each broken chain. Of an answer without cross-signing
+/// keys, only the list of its devices is cleared here.
+pub fn finishQuery(m: *Machine, store: *Store, arena: Allocator) !void {
     const gpa = m.gpa;
     const t = &m.trust;
-    defer t.pending.clearRetainingCapacity();
+    defer {
+        t.pending.clearRetainingCapacity();
+        t.query_devices.clearRetainingCapacity();
+    }
+    if (t.pending.items.len == 0) return;
+    try checkKeys(m, arena);
+    for (t.query_devices.items) |d| try checkDevice(m, d, arena);
     for (t.pending.items) |*p| {
         const master = p.master orelse continue;
         const old = try getIdentity(m, store, p.user_id);
@@ -672,11 +706,19 @@ pub fn noteOlmEvent(m: *Machine, sender: []const u8, sender_key: [32]u8, event_t
     });
 }
 
-/// Keeps an event of a room's timeline for after the sync when it may be
-/// a step of a verification: one of its types, as it decrypted, or a
-/// message that names a request and is young enough to be taken, which
-/// the search for the name is done for alone, so that a sync of old
-/// messages costs a comparison each.
+/// Whether an event of a room dated `ts` is young enough to move a
+/// verification. A flow lives ten minutes at most from its request
+/// (`Verification.checkTimeout`), so an older event moves none. Most
+/// events of a first sync are older, and the client tests each with this
+/// before it calls `noteTimelineEvent`, so that they cost a comparison
+/// each.
+pub fn isRecent(t: *const Trust, ts: i64) bool {
+    return t.sync_now_ms - ts <= Verification.request_timeout_ms;
+}
+
+/// Keeps a recent event of a room's timeline for after the sync when it
+/// may be a step of a verification: one of its types, as it decrypted, or
+/// a message that names a request and is fresh enough to be taken.
 pub fn noteTimelineEvent(m: *Machine, room_id: []const u8, e: Event, clear: @import("../room/Timeline.zig").Clear) !void {
     const is_decrypted = clear.encryption == .decrypted;
     const event_type = if (is_decrypted) clear.type else e.type;
@@ -684,12 +726,7 @@ pub fn noteTimelineEvent(m: *Machine, room_id: []const u8, e: Event, clear: @imp
     const content = if (is_decrypted) clear.content else e.content;
     if (!std.mem.startsWith(u8, event_type, Verification.Type.prefix)) {
         if (!std.mem.eql(u8, event_type, "m.room.message")) return;
-        const now = m.trust.sync_now_ms orelse blk: {
-            const now = nowMs(m);
-            m.trust.sync_now_ms = now;
-            break :blk now;
-        };
-        if (!isFreshRequest(e.origin_server_ts, now)) return;
+        if (!isFreshRequest(e.origin_server_ts, m.trust.sync_now_ms)) return;
         if (std.mem.find(u8, content, "m.key.verification.request") == null) return;
     }
     try noteRoomEvent(m, room_id, e, event_type, content);

@@ -1833,11 +1833,15 @@ pub fn writeKeysQuery(m: *Machine, store: *Store, w: *Writer, user_ids: []const 
 pub fn receiveKeysQuery(m: *Machine, store: *Store, body: []const u8) !void {
     defer _ = m.arena.reset(.retain_capacity);
     const arena = m.arena.allocator();
-    try Trust.beginQuery(m, body, arena);
+    m.trust.beginQuery();
     var nesting: json.Nesting = .{};
     var r = nesting.reader(body, arena);
     try r.beginObject();
     while (try r.nextKey()) |key| {
+        if (Trust.querySection(key)) |usage| {
+            try Trust.readQuerySection(m, usage, &r);
+            continue;
+        }
         if (!std.mem.eql(u8, key, "device_keys") or try r.peek() != .object_begin) {
             try r.skip();
             continue;
@@ -1851,7 +1855,7 @@ pub fn receiveKeysQuery(m: *Machine, store: *Store, body: []const u8) !void {
             try m.receiveUserDevices(store, user_id, &r);
         }
     }
-    try Trust.finishQuery(m, store);
+    try Trust.finishQuery(m, store, arena);
 }
 
 const DeviceKeys = struct {
@@ -1893,7 +1897,7 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
             if (!std.mem.eql(u8, &old.ed25519, &ed25519)) continue;
         }
         if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) continue;
-        try Trust.noteDevice(m, user_id, device_id, ed25519, object, arena);
+        try Trust.noteDevice(m, user_id, device_id, ed25519, object);
         try fresh.ensureUnusedCapacity(gpa, 1);
         fresh.appendAssumeCapacity(.{ .device_id = try gpa.dupe(u8, device_id), .curve25519 = curve25519, .ed25519 = ed25519 });
     }
