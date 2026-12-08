@@ -2986,6 +2986,7 @@ fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOpti
         },
     });
     defer request.deinit();
+    sendAtOnce(request.connection.?);
     request.transfer_encoding = .{ .content_length = size };
     var send_buffer: [media_buffer_len]u8 = undefined;
     var body = try request.sendBodyUnflushed(&send_buffer);
@@ -3008,6 +3009,21 @@ fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOpti
     };
     if (response.head.status.class() != .success) return client.fail(@backingInt(response.head.status), client.body.written());
     return (try client.bodyString("content_uri")) orelse error.BadResponse;
+}
+
+/// Has the connection send each piece of an upload as soon as it is
+/// written, with `TCP_NODELAY`, set as `std.Io.Threaded` sets a socket's
+/// options. An upload writes a long body after its head, and its last
+/// piece is shorter than a segment, which the kernel otherwise holds until
+/// the server acknowledges the piece before; a server that delays its
+/// acknowledgement holds the upload 40 ms more. `std.Io` offers no such
+/// option, so this goes to the socket through `std.posix`. A system that
+/// refuses it leaves the upload as it was.
+fn sendAtOnce(connection: *std.http.Client.Connection) void {
+    if (@import("builtin").os.tag == .windows) return;
+    const one: u32 = 1;
+    std.posix.setsockopt(connection.stream_writer.stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one)) catch |err|
+        log.debug("the connection sends uploads in segments: {t}", .{err});
 }
 
 fn streamUpload(reader: *Io.Reader, w: *Io.Writer, size: u64) !void {
