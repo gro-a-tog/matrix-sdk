@@ -9,8 +9,9 @@
  * Given a pickle key, a client is also a device of end-to-end encryption:
  * it decrypts the events of encrypted rooms as they come, and encrypts
  * what it sends there. It keeps its keys and sessions in the store,
- * encrypted with the pickle key. Every other device counts as
- * unverified.
+ * encrypted with the pickle key. It trusts a device that it verified by
+ * emoji, or that the cross-signing keys of a user it verified signed;
+ * see "Trust" below.
  *
  * Strings that the library returns are borrowed: a matrix_string points
  * into memory the client owns, is not terminated by a zero byte, and stays
@@ -68,7 +69,14 @@ typedef enum matrix_status {
      * key. */
     MATRIX_ERROR_NO_ENCRYPTION = 13,
     /* The store's keys do not open with the pickle key given. */
-    MATRIX_ERROR_BAD_PICKLE_KEY = 14
+    MATRIX_ERROR_BAD_PICKLE_KEY = 14,
+    /* The recovery key or passphrase does not open secret storage. */
+    MATRIX_ERROR_WRONG_KEY = 15,
+    /* The server's key backup is not one the user's keys vouch for, or
+     * the client lacks its key. */
+    MATRIX_ERROR_UNTRUSTED = 16,
+    /* The step does not fit the verification's state. */
+    MATRIX_ERROR_WRONG_STATE = 17
 } matrix_status;
 
 typedef struct matrix_string {
@@ -343,6 +351,178 @@ matrix_status matrix_client_send_read_receipt(matrix_client *client, matrix_room
  * thumbnail of about that size. The bytes stay valid until the next
  * call. */
 matrix_status matrix_client_download(matrix_client *client, const char *uri, uint32_t width, uint32_t height, matrix_string *bytes, matrix_string *content_type);
+
+/*
+ * Trust.
+ *
+ * Each user has cross-signing keys: a master key, which stands for the
+ * user, and a self-signing key and a user-signing key, which the master
+ * key signs. The self-signing key signs the user's own devices, and the
+ * user-signing key signs the master keys of the other users the user
+ * verified. A device is MATRIX_TRUST_VERIFIED when this device verified
+ * it by emoji, or when its user's self-signing key signed it and this
+ * device verified that user; MATRIX_TRUST_CROSS_SIGNED when its user's
+ * self-signing key signed it but the user is not verified; and
+ * MATRIX_TRUST_UNVERIFIED otherwise. A master key unlike the one the
+ * client first saw is a change, which trusts nothing until the program
+ * accepts it.
+ */
+typedef enum matrix_trust {
+    MATRIX_TRUST_UNVERIFIED = 0,
+    MATRIX_TRUST_CROSS_SIGNED = 1,
+    MATRIX_TRUST_VERIFIED = 2
+} matrix_trust;
+
+typedef enum matrix_user_trust {
+    /* The user has no cross-signing keys the client knows. */
+    MATRIX_USER_TRUST_UNKNOWN = 0,
+    MATRIX_USER_TRUST_UNVERIFIED = 1,
+    MATRIX_USER_TRUST_VERIFIED = 2,
+    /* The user's master key changed since the client first saw it. */
+    MATRIX_USER_TRUST_CHANGED = 3
+} matrix_user_trust;
+
+/* Makes the user's cross-signing keys, uploads them, and keeps their
+ * private halves in the store; this device signs them and they sign it.
+ * New keys replace the user's old ones. password, which may be NULL, is
+ * for a server that asks the user to prove who they are first. */
+matrix_status matrix_client_bootstrap_cross_signing(matrix_client *client, const char *password);
+/* Asks the server for the devices and cross-signing keys of user_id and
+ * checks every signature; the client follows the user's changes from
+ * now on. */
+matrix_status matrix_client_query_keys(matrix_client *client, const char *user_id);
+matrix_status matrix_client_device_trust(matrix_client *client, const char *user_id, const char *device_id, matrix_trust *trust);
+matrix_status matrix_client_user_trust(matrix_client *client, const char *user_id, matrix_user_trust *trust);
+/* The trust of the device that sent an event of a room's timeline. For an
+ * event that did not come decrypted, has_trust is false. */
+matrix_status matrix_client_event_trust(matrix_client *client, const matrix_room *room, size_t index, matrix_trust *trust, bool *has_trust);
+/* Takes the master key user_id has now as theirs, after a change. */
+matrix_status matrix_client_accept_identity_change(matrix_client *client, const char *user_id);
+
+typedef enum matrix_identity_change_kind {
+    /* The user's master key is not the one the client first saw. */
+    MATRIX_IDENTITY_MASTER_KEY_CHANGED = 0,
+    /* A signature between the user's master key and one of its keys or
+     * devices does not hold. */
+    MATRIX_IDENTITY_BROKEN_CHAIN = 1
+} matrix_identity_change_kind;
+
+typedef struct matrix_identity_change {
+    size_t size;
+    matrix_string user_id;
+    matrix_identity_change_kind kind;
+} matrix_identity_change;
+
+/* The identity changes the last sync or matrix_client_query_keys found,
+ * readable until the next of either. */
+size_t matrix_client_identity_change_count(const matrix_client *client);
+matrix_status matrix_client_identity_change_at(const matrix_client *client, size_t index, matrix_identity_change *change);
+
+/*
+ * Verification by emoji: m.sas.v1, over to-device messages between two
+ * devices, or in a room between two users. One side requests; the other
+ * accepts; once both are ready, either starts; after the keys are
+ * exchanged, both show the same seven emoji, and each person confirms
+ * that they match, or says they do not. Each sync carries the other
+ * side's steps; a sync that moved a flow says so in
+ * matrix_client_has_verification_changes. A flow that ends well marks
+ * the other device, and the other user when verified in a room, as
+ * verified, and signs it with the matching cross-signing key. A flow
+ * lives until matrix_client_dismiss_verification, or ten minutes after
+ * it ended.
+ */
+typedef struct matrix_verification matrix_verification;
+
+typedef enum matrix_verification_state {
+    MATRIX_VERIFICATION_REQUESTED = 0,
+    MATRIX_VERIFICATION_READY = 1,
+    MATRIX_VERIFICATION_STARTED = 2,
+    MATRIX_VERIFICATION_ACCEPTED = 3,
+    MATRIX_VERIFICATION_KEYS_SENT = 4,
+    /* The emoji are ready to show. */
+    MATRIX_VERIFICATION_KEYS_EXCHANGED = 5,
+    MATRIX_VERIFICATION_CONFIRMED = 6,
+    MATRIX_VERIFICATION_MAC_VERIFIED = 7,
+    MATRIX_VERIFICATION_DONE = 8,
+    MATRIX_VERIFICATION_CANCELLED = 9
+} matrix_verification_state;
+
+typedef struct matrix_verification_info {
+    size_t size;
+    matrix_string flow_id;
+    matrix_string other_user;
+    /* Empty until the other device is known. */
+    matrix_string other_device;
+    /* Empty for a flow over to-device messages. */
+    matrix_string room_id;
+    matrix_verification_state state;
+    bool we_requested;
+    /* Once the keys are exchanged: the seven emoji, their English names,
+     * their numbers in the specification's table, and the decimal form. */
+    bool has_sas;
+    matrix_string emoji[7];
+    matrix_string emoji_description[7];
+    uint8_t emoji_index[7];
+    uint16_t decimals[3];
+    /* The code a cancelled flow ended with, such as m.user or m.timeout,
+     * and whether this side sent it. */
+    matrix_string cancel_code;
+    bool is_cancelled_by_us;
+} matrix_verification_info;
+
+/* Asks user_id to verify: the device device_id, or every device of the
+ * user when it is NULL, over to-device messages; or in room, which is
+ * NULL for to-device messages, for another user. */
+matrix_status matrix_client_request_verification(matrix_client *client, const char *user_id, const char *device_id, matrix_room *room, matrix_verification **verification);
+bool matrix_client_has_verification_changes(const matrix_client *client);
+size_t matrix_client_verification_count(matrix_client *client);
+/* NULL when index is past the last flow. Flows are oldest first. */
+matrix_verification *matrix_client_verification_at(matrix_client *client, size_t index);
+matrix_status matrix_verification_get_info(const matrix_verification *verification, matrix_verification_info *info);
+matrix_status matrix_client_accept_verification(matrix_client *client, matrix_verification *verification);
+matrix_status matrix_client_start_sas(matrix_client *client, matrix_verification *verification);
+/* The person saw the same emoji on both devices. */
+matrix_status matrix_client_confirm_sas(matrix_client *client, matrix_verification *verification);
+/* The person saw different emoji: the flow ends with m.mismatched_sas. */
+matrix_status matrix_client_mismatch_sas(matrix_client *client, matrix_verification *verification);
+matrix_status matrix_client_cancel_verification(matrix_client *client, matrix_verification *verification);
+/* Forgets the flow, which must not be used after. */
+void matrix_client_dismiss_verification(matrix_client *client, matrix_verification *verification);
+
+/*
+ * Secret storage keeps the private cross-signing keys and the backup key
+ * on the server, encrypted with a key that a recovery key, or a
+ * passphrase, opens. A verified device of the user also hands them to
+ * another on request, as matrix_client_request_secrets asks, which the
+ * client does by itself once it verified another device of its user.
+ */
+/* Makes a new key for secret storage and keeps every secret the client
+ * holds under it. recovery_key, in base58 in groups of four, is readable
+ * until the next call; show it to the person once. passphrase may be
+ * NULL. */
+matrix_status matrix_client_enable_secret_storage(matrix_client *client, const char *passphrase, matrix_string *recovery_key);
+/* Opens secret storage with a recovery key, or with a passphrase when
+ * recovery_key is NULL, and takes the secrets that fit the user's keys.
+ * A wrong key fails with MATRIX_ERROR_WRONG_KEY. */
+matrix_status matrix_client_open_secret_storage(matrix_client *client, const char *recovery_key, const char *passphrase);
+matrix_status matrix_client_request_secrets(matrix_client *client);
+
+/*
+ * Key backup keeps the room keys on the server, encrypted to a key that
+ * secret storage keeps. The client uploads new room keys after each sync,
+ * to a backup that the user's master key or a verified device of the
+ * user signed, and to no other.
+ */
+/* Makes a new backup and uses it from now on. version is readable until
+ * the next call. Keep its key with matrix_client_enable_secret_storage
+ * after. */
+matrix_status matrix_client_enable_backup(matrix_client *client, matrix_string *version);
+matrix_status matrix_client_upload_backup(matrix_client *client);
+/* Restores the room keys of the server's backup. Events that waited for
+ * them decrypt, and the rooms they are in are the changes that
+ * matrix_client_change_count and matrix_client_change_at read. A backup
+ * the user's keys do not vouch for fails with MATRIX_ERROR_UNTRUSTED. */
+matrix_status matrix_client_restore_backup(matrix_client *client);
 
 #ifdef __cplusplus
 }
