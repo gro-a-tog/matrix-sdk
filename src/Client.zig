@@ -1227,12 +1227,7 @@ fn applyAccountData(client: *Client, events: []const Event) !void {
         if (try Room.putAccountData(client.gpa, &client.account_data, e.type, e.content)) {
             try client.store.putAccountData(0, e.type, e.content);
             client.changes.has_account_data = true;
-            if (std.mem.eql(u8, e.type, "m.push_rules")) {
-                client.dropPushRules();
-                // Rooms that came before the rules in this sync were
-                // evaluated by the old ones.
-                if (client.has_evaluated) client.must_reevaluate = true;
-            }
+            if (std.mem.eql(u8, e.type, "m.push_rules")) try client.replacePushRules(e.content);
         }
     }
 }
@@ -2373,6 +2368,27 @@ pub fn pushRules(client: *Client) !*push.Ruleset {
 fn dropPushRules(client: *Client) void {
     if (client.push_rules) |*rules| rules.deinit();
     client.push_rules = null;
+}
+
+/// Takes the rules of a new `m.push_rules`. Rooms that came before the
+/// rules in this sync were evaluated by the rules the client had, and are
+/// evaluated again only when the new ones decide differently. A first
+/// sync that puts its rooms before its account data, as a server that
+/// writes ruma's response does, evaluates by the default rules, and the
+/// rules that come are the defaults for a user who changed none, whether
+/// the server sends none of them or all.
+fn replacePushRules(client: *Client, content: []const u8) !void {
+    const old = if (client.push_rules) |*rules| rules else return;
+    const user_id = client.user_id orelse return client.dropPushRules();
+    var new: push.Ruleset = try .parse(client.gpa, content, user_id);
+    if (old.eql(&new)) {
+        // The old ones keep what they learnt of each event type.
+        new.deinit();
+        return;
+    }
+    old.deinit();
+    client.push_rules = new;
+    if (client.has_evaluated) client.must_reevaluate = true;
 }
 
 /// What the push rules ask of a room while its events are evaluated: the

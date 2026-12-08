@@ -168,6 +168,53 @@ pub fn deinit(rules: *Ruleset) void {
     rules.* = undefined;
 }
 
+/// Whether `a` and `b` decide every event alike: the same rules of each
+/// kind in the same order, with the same conditions and actions.
+pub fn eql(a: *const Ruleset, b: *const Ruleset) bool {
+    inline for (@typeInfo(Kind).@"enum".field_names) |name| {
+        if (!deepEql(@field(a, name), @field(b, name))) return false;
+    }
+    return true;
+}
+
+/// `std.meta.eql`, except that a slice is compared by its elements, as a
+/// rule's strings and lists must be, where `std.meta.eql` compares where
+/// it lies.
+fn deepEql(a: anytype, b: @TypeOf(a)) bool {
+    const T = @TypeOf(a);
+    switch (@typeInfo(T)) {
+        .@"struct" => |info| {
+            inline for (info.field_names) |field_name| {
+                if (!deepEql(@field(a, field_name), @field(b, field_name))) return false;
+            }
+            return true;
+        },
+        .@"union" => |info| {
+            const Tag = info.tag_type orelse @compileError("cannot compare untagged union type " ++ @typeName(T));
+            if (@as(Tag, a) != @as(Tag, b)) return false;
+            return switch (a) {
+                inline else => |value, tag| deepEql(value, @field(b, @tagName(tag))),
+            };
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => {
+                if (info.child == u8) return std.mem.eql(u8, a, b);
+                if (a.len != b.len) return false;
+                for (a, b) |x, y| if (!deepEql(x, y)) return false;
+                return true;
+            },
+            .one, .many, .c => return a == b,
+        },
+        .optional => {
+            const some_a = a orelse return b == null;
+            const some_b = b orelse return false;
+            return deepEql(some_a, some_b);
+        },
+        .void => return true,
+        else => return a == b,
+    }
+}
+
 /// The rule of `kind` with `id`, or null.
 pub fn find(rules: *const Ruleset, kind: Kind, id: []const u8) ?*const Rule {
     const list = rules.listOf(kind);
@@ -886,6 +933,36 @@ test "the user's rules come between the master rule and the defaults" {
     try expectRule(&rules, "@carol:example.org", testEvent(a, "m.room.message", "@carol:example.org", null, "{\"body\":\"x\"}"), &other);
     try expectRule(&rules, "custom", testEvent(a, "m.custom", "@bob:example.org", null, "{\"custom.flag\":7}"), &other);
     try expectRule(&rules, null, testEvent(a, "m.custom", "@bob:example.org", null, "{\"custom.flag\":\"7\"}"), &other);
+}
+
+test eql {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // No rules, none of the kinds, and every default rule written out, as
+    // Synapse sends them, all decide as the defaults do.
+    var none = try parse(testing.allocator, null, me);
+    defer none.deinit();
+    var empty = try parse(testing.allocator, "{\"global\":{}}", me);
+    defer empty.deinit();
+    var all = try parse(testing.allocator, try writeDefaults(arena.allocator(), me), me);
+    defer all.deinit();
+    try testing.expect(none.eql(&empty));
+    try testing.expect(none.eql(&all));
+    // A rule of the user's, a default turned off, and other actions do not.
+    const changes = [_][]const u8{
+        "{\"global\":{\"content\":[{\"rule_id\":\"cats\",\"enabled\":true,\"pattern\":\"cat*\",\"actions\":[\"notify\"]}]}}",
+        "{\"global\":{\"override\":[{\"rule_id\":\".m.rule.suppress_notices\",\"default\":true,\"enabled\":false,\"conditions\":[{\"kind\":\"event_match\",\"key\":\"content.msgtype\",\"pattern\":\"m.notice\"}],\"actions\":[]}]}}",
+        "{\"global\":{\"underride\":[{\"rule_id\":\".m.rule.message\",\"default\":true,\"enabled\":true,\"conditions\":[{\"kind\":\"event_match\",\"key\":\"type\",\"pattern\":\"m.room.message\"}],\"actions\":[\"notify\",{\"set_tweak\":\"sound\",\"value\":\"ding\"}]}]}}",
+    };
+    for (changes) |content| {
+        var changed = try parse(testing.allocator, content, me);
+        defer changed.deinit();
+        try testing.expect(!none.eql(&changed));
+    }
+    // Another user's defaults name another user.
+    var bob = try parse(testing.allocator, null, "@bob:example.org");
+    defer bob.deinit();
+    try testing.expect(!none.eql(&bob));
 }
 
 test "a member count compares by its prefix" {
