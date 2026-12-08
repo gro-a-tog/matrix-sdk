@@ -26,6 +26,29 @@ content: []const Rule = &.{},
 room: []const Rule = &.{},
 sender: []const Rule = &.{},
 underride: []const Rule = &.{},
+/// For each event type met, the override and underride rules that may
+/// apply to it, with the conditions on its type decided, so that an event
+/// is checked against only those, and a timeline of thousands of
+/// messages pays for the conditions on `type` once.
+by_type: [max_types]ByType = undefined,
+by_type_len: usize = 0,
+
+/// How many event types `by_type` keeps. An event of a type past them is
+/// checked against every rule.
+const max_types = 16;
+
+const ByType = struct {
+    type: []const u8,
+    override: []const Candidate,
+    underride: []const Candidate,
+};
+
+/// A rule that may apply to events of one type, and its conditions that
+/// do not ask for the type.
+const Candidate = struct {
+    rule: *const Rule,
+    conditions: []const Condition,
+};
 
 /// The kinds of rule, in the order they are evaluated.
 pub const Kind = enum {
@@ -50,6 +73,9 @@ pub const Rule = struct {
     conditions: []const Condition = &.{},
     /// What a content rule looks for in `content.body`.
     pattern: []const u8 = "",
+    /// Whether the pattern of a content rule, or the id of a room or
+    /// sender rule, has no `*` or `?`, so that it matches as it is.
+    is_literal: bool = true,
     /// Which rule of the specification's deprecated mention rules this
     /// is, which an event that has `m.mentions` turns off.
     legacy: Legacy = .none,
@@ -58,7 +84,7 @@ pub const Rule = struct {
 pub const Legacy = enum { none, contains_display_name, roomnotif, contains_user_name };
 
 pub const Condition = union(enum) {
-    event_match: struct { key: Key, pattern: []const u8 },
+    event_match: struct { key: Key, pattern: []const u8, is_literal: bool },
     event_property_is: struct { key: Key, value: Scalar },
     event_property_contains: struct { key: Key, value: Scalar },
     contains_display_name,
@@ -165,50 +191,124 @@ fn findIn(list: []const Rule, id: []const u8) ?usize {
 /// to a `push.Context`, or to any type with its fields and its
 /// `allowsNotification`, as `std.sort` takes a context of any type with
 /// the function it calls.
-pub fn evaluate(rules: *const Ruleset, e: *const Event, context: anytype) Actions {
+pub fn evaluate(rules: *Ruleset, e: *const Event, context: anytype) Actions {
     const rule = rules.match(e, context) orelse return .{};
     return rule.actions;
 }
 
 /// The first rule that applies to `e`, or null.
-pub fn match(rules: *const Ruleset, e: *const Event, context: anytype) ?*const Rule {
+pub fn match(rules: *Ruleset, e: *const Event, context: anytype) ?*const Rule {
     if (std.mem.eql(u8, e.sender, context.user_id)) return null;
-    for (rules.override) |*rule| if (appliesConditions(rule, e, context)) return rule;
+    var memo: Memo = .{};
+    const by_type = rules.forType(e.type);
+    if (by_type) |t| {
+        for (t.override) |c| if (appliesAll(c.rule, c.conditions, e, context, &memo)) return c.rule;
+    } else for (rules.override) |*rule| {
+        if (rule.is_enabled and appliesAll(rule, rule.conditions, e, context, &memo)) return rule;
+    }
     if (e.content.body) |body| for (rules.content) |*rule| {
         if (!rule.is_enabled) continue;
         if (rule.legacy != .none and e.content.has_mentions) continue;
-        if (glob.matchesWords(rule.pattern, body)) return rule;
+        if (memo.matchesWords(rule.pattern, rule.is_literal, body)) return rule;
     };
-    for (rules.room) |*rule| if (rule.is_enabled and glob.matches(rule.id, context.room_id)) return rule;
-    for (rules.sender) |*rule| if (rule.is_enabled and glob.matches(rule.id, e.sender)) return rule;
-    for (rules.underride) |*rule| if (appliesConditions(rule, e, context)) return rule;
+    for (rules.room) |*rule| if (rule.is_enabled and matchesId(rule, context.room_id)) return rule;
+    for (rules.sender) |*rule| if (rule.is_enabled and matchesId(rule, e.sender)) return rule;
+    if (by_type) |t| {
+        for (t.underride) |c| if (appliesAll(c.rule, c.conditions, e, context, &memo)) return c.rule;
+    } else for (rules.underride) |*rule| {
+        if (rule.is_enabled and appliesAll(rule, rule.conditions, e, context, &memo)) return rule;
+    }
     return null;
 }
 
-fn appliesConditions(rule: *const Rule, e: *const Event, context: anytype) bool {
-    if (!rule.is_enabled) return false;
+/// The rules that may apply to events of `event_type`, worked out the
+/// first time an event of it comes, or null past `max_types` types or
+/// when memory runs out.
+fn forType(rules: *Ruleset, event_type: []const u8) ?*const ByType {
+    for (rules.by_type[0..rules.by_type_len]) |*t| {
+        if (std.mem.eql(u8, t.type, event_type)) return t;
+    }
+    if (rules.by_type_len == max_types) return null;
+    const arena = rules.arena.allocator();
+    const t: ByType = .{
+        .type = arena.dupe(u8, event_type) catch return null,
+        .override = candidatesFor(arena, rules.override, event_type) catch return null,
+        .underride = candidatesFor(arena, rules.underride, event_type) catch return null,
+    };
+    rules.by_type[rules.by_type_len] = t;
+    rules.by_type_len += 1;
+    return &rules.by_type[rules.by_type_len - 1];
+}
+
+fn candidatesFor(arena: Allocator, list: []const Rule, event_type: []const u8) Allocator.Error![]const Candidate {
+    var candidates: std.ArrayList(Candidate) = .empty;
+    rules: for (list) |*rule| {
+        if (!rule.is_enabled) continue;
+        var kept: std.ArrayList(Condition) = .empty;
+        for (rule.conditions) |condition| {
+            if (condition == .event_match and condition.event_match.key == .type) {
+                const c = condition.event_match;
+                const holds = if (c.is_literal) std.ascii.eqlIgnoreCase(c.pattern, event_type) else glob.matches(c.pattern, event_type);
+                if (!holds) continue :rules;
+            } else try kept.append(arena, condition);
+        }
+        try candidates.append(arena, .{ .rule = rule, .conditions = kept.items });
+    }
+    return candidates.items;
+}
+
+/// The last two word searches of one event's evaluation, which the
+/// deprecated rules for the display name and the localpart often repeat,
+/// as a display name is often the localpart, with `@room` between them.
+const Memo = struct {
+    patterns: [2]?[]const u8 = .{ null, null },
+    results: [2]bool = .{ false, false },
+    next: u1 = 0,
+
+    fn matchesWords(memo: *Memo, pattern: []const u8, is_literal: bool, body: []const u8) bool {
+        for (memo.patterns, memo.results) |p, result| {
+            if (p) |seen| if (std.ascii.eqlIgnoreCase(seen, pattern)) return result;
+        }
+        const result = if (is_literal) glob.matchesLiteralWords(pattern, body) else glob.matchesWords(pattern, body);
+        memo.patterns[memo.next] = pattern;
+        memo.results[memo.next] = result;
+        memo.next +%= 1;
+        return result;
+    }
+};
+
+/// Whether the id of a room or sender rule matches `value`, which ruma
+/// matches as the pattern of `event_match`.
+fn matchesId(rule: *const Rule, value: []const u8) bool {
+    return if (rule.is_literal) std.ascii.eqlIgnoreCase(rule.id, value) else glob.matches(rule.id, value);
+}
+
+fn appliesAll(rule: *const Rule, conditions: []const Condition, e: *const Event, context: anytype, memo: *Memo) bool {
     if (rule.legacy != .none and e.content.has_mentions) return false;
-    for (rule.conditions) |*condition| {
-        if (!applies(condition, e, context)) return false;
+    for (conditions) |*condition| {
+        if (!applies(condition, e, context, memo)) return false;
     }
     return true;
 }
 
-fn applies(condition: *const Condition, e: *const Event, context: anytype) bool {
+fn applies(condition: *const Condition, e: *const Event, context: anytype, memo: *Memo) bool {
     return switch (condition.*) {
         .event_match => |c| {
             const value = switch (c.key) {
                 .room_id => context.room_id,
-                .body => return if (e.content.body) |body| glob.matchesWords(c.pattern, body) else false,
+                .body => return memo.matchesWords(c.pattern, c.is_literal, e.content.body orelse return false),
                 else => stringAt(e, c.key) orelse return false,
             };
-            return glob.matches(c.pattern, value);
+            // Most patterns are literal, and a length that differs rejects
+            // them at once.
+            return if (c.is_literal) std.ascii.eqlIgnoreCase(c.pattern, value) else glob.matches(c.pattern, value);
         },
         .event_property_is => |c| isProperty(e, c.key, c.value),
         .event_property_contains => |c| containsProperty(e, c.key, c.value),
         .contains_display_name => {
             const body = e.content.body orelse return false;
-            return glob.matchesWords(context.display_name, body);
+            const name = context.display_name;
+            return memo.matchesWords(name, std.mem.findAny(u8, name, "*?") == null, body);
         },
         .room_member_count => |c| switch (c.op) {
             .eq => context.member_count == c.count,
@@ -481,6 +581,7 @@ pub fn readRule(arena: Allocator, r: *json.Reader, kind: Kind) json.Error!?Rule 
     if (rule.id.len == 0) return null;
     if (kind == .content and !has_pattern) return null;
     rule.conditions = conditions.items;
+    rule.is_literal = isLiteral(if (kind == .content) rule.pattern else rule.id);
     rule.legacy = if (std.mem.eql(u8, rule.id, ".m.rule.contains_display_name"))
         .contains_display_name
     else if (std.mem.eql(u8, rule.id, ".m.rule.roomnotif"))
@@ -490,6 +591,10 @@ pub fn readRule(arena: Allocator, r: *json.Reader, kind: Kind) json.Error!?Rule 
     else
         .none;
     return rule;
+}
+
+fn isLiteral(pattern: []const u8) bool {
+    return std.mem.findAny(u8, pattern, "*?") == null;
 }
 
 /// Reads a rule's actions: `notify`, and the tweaks `sound` and
@@ -554,7 +659,7 @@ fn readCondition(arena: Allocator, r: *json.Reader) json.Error!Condition {
     if (std.mem.eql(u8, kind, "event_match")) {
         const k = key orelse return .unknown;
         const p = pattern orelse return .unknown;
-        return .{ .event_match = .{ .key = try parseKey(arena, k, true), .pattern = try arena.dupe(u8, p) } };
+        return .{ .event_match = .{ .key = try parseKey(arena, k, true), .pattern = try arena.dupe(u8, p), .is_literal = isLiteral(p) } };
     }
     if (std.mem.eql(u8, kind, "event_property_is") or std.mem.eql(u8, kind, "event_property_contains")) {
         const k = key orelse return .unknown;
@@ -699,7 +804,7 @@ fn testEvent(arena: Allocator, event_type: []const u8, sender: []const u8, state
     return .{ .type = event_type, .sender = sender, .state_key = state_key, .content = .readFrom(content, arena), .raw = "{}" };
 }
 
-fn expectRule(rules: *const Ruleset, expected: ?[]const u8, e: Event, context: *const push.Context) !void {
+fn expectRule(rules: *Ruleset, expected: ?[]const u8, e: Event, context: *const push.Context) !void {
     const rule = rules.match(&e, context);
     if (expected) |id| {
         try testing.expect(rule != null);

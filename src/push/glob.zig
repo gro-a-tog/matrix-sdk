@@ -93,11 +93,13 @@ fn isWordEnd(value: []const u8, i: usize) bool {
     return i == value.len or i == 0 or !isWordChar(value[i]) or !isWordChar(value[i - 1]);
 }
 
-/// The literal search of ruma's `matches_word`: the first place the
-/// pattern occurs, and when that is inside a word, the search again from
-/// the next word. It is kept as ruma has it, so that both libraries give
-/// the same answer for the same rules.
-fn matchesLiteralWords(pattern: []const u8, value: []const u8) bool {
+/// `matchesWords` for a pattern with no `*` or `?`, which a caller that
+/// keeps the pattern has checked once: the literal search of ruma's
+/// `matches_word`, the first place the pattern occurs, and when that is
+/// inside a word, the search again from the next word. It is kept as ruma
+/// has it, so that both libraries give the same answer for the same rules.
+pub fn matchesLiteralWords(pattern: []const u8, value: []const u8) bool {
+    if (pattern.len == 0) return value.len == 0;
     var rest = value;
     while (findFolded(rest, 0, pattern)) |start| {
         const end = start + pattern.len;
@@ -139,41 +141,47 @@ fn eqlFolded(pattern: []const u8, value: []const u8) bool {
     return true;
 }
 
-/// Finds `pattern` in `value` from `start`, ignoring
-/// the case of ASCII letters. The candidates for the first byte are found
-/// a block at a time: a byte ORed with 0x20 equals a lower-case letter only
-/// when it is that letter in either case.
+/// Finds `pattern` in `value` from `start`, ignoring the case of ASCII
+/// letters. The candidates are found sixteen places at a time, by the
+/// pattern's first two bytes together, as the "packed pair" searches of
+/// memchr libraries do, so that a common first letter, such as the `a` of
+/// "alice", costs no compare of the rest at each place it occurs. A byte
+/// ORed with 0x20 equals a lower-case letter only when it is that letter
+/// in either case.
 pub fn findFolded(value: []const u8, start: usize, pattern: []const u8) ?usize {
     if (pattern.len == 0) return start;
     if (pattern.len > value.len) return null;
     const last = value.len - pattern.len;
     const first = std.ascii.toLower(pattern[0]);
-    const is_letter = std.ascii.isLower(first);
     var i = start;
-    while (i <= last) {
-        i = if (is_letter) findFirstFolded(value[0 .. last + 1], i, first) orelse return null else std.mem.findScalarPos(u8, value[0 .. last + 1], i, first) orelse return null;
-        if (eqlFolded(pattern[1..], value[i + 1 ..][0 .. pattern.len - 1])) return i;
-        i += 1;
+    if (pattern.len >= 2) {
+        const n = 16;
+        const Block = @Vector(n, u8);
+        const second = std.ascii.toLower(pattern[1]);
+        const want_first: Block = @splat(first);
+        const want_second: Block = @splat(second);
+        const case_first: Block = @splat(if (std.ascii.isLower(first)) 0x20 else 0);
+        const case_second: Block = @splat(if (std.ascii.isLower(second)) 0x20 else 0);
+        // Each block reads the byte after it too, for the second byte. The
+        // last block ends at the value's end and may cover places a block
+        // before it covered, which found nothing there.
+        if (i + n < value.len) while (true) {
+            const x: Block = value[i..][0..n].*;
+            const y: Block = value[i + 1 ..][0..n].*;
+            const first_hits: u16 = @bitCast((x | case_first) == want_first);
+            const second_hits: u16 = @bitCast((y | case_second) == want_second);
+            var hits = first_hits & second_hits;
+            while (hits != 0) : (hits &= hits - 1) {
+                const at = i + @ctz(hits);
+                if (at > last) return null;
+                if (eqlFolded(pattern[2..], value[at + 2 ..][0 .. pattern.len - 2])) return at;
+            }
+            if (i + n + 1 == value.len) return null;
+            i = @min(i + n, value.len - n - 1);
+        };
     }
-    return null;
-}
-
-/// Finds the first byte at or after `start` that is the lower-case letter
-/// `letter` in either case, as `std.mem.findScalarPos` finds a byte.
-fn findFirstFolded(value: []const u8, start: usize, letter: u8) ?usize {
-    var i = start;
-    if (std.simd.suggestVectorLength(u8)) |block_len| {
-        const Block = @Vector(block_len, u8);
-        const want: Block = @splat(letter);
-        const case: Block = @splat(0x20);
-        while (i + block_len <= value.len) : (i += block_len) {
-            const block: Block = value[i..][0..block_len].*;
-            const hits = (block | case) == want;
-            if (@reduce(.Or, hits)) return i + std.simd.firstTrue(hits).?;
-        }
-    }
-    for (value[i..], i..) |c, j| {
-        if (c | 0x20 == letter) return j;
+    while (i <= last) : (i += 1) {
+        if (std.ascii.toLower(value[i]) == first and eqlFolded(pattern[1..], value[i + 1 ..][0 .. pattern.len - 1])) return i;
     }
     return null;
 }
@@ -216,4 +224,18 @@ test findFolded {
     try std.testing.expectEqual(@as(?usize, 53), findFolded(long, 0, "ALICE"));
     try std.testing.expectEqual(@as(?usize, null), findFolded(long, 0, "bob"));
     try std.testing.expectEqual(@as(?usize, 1), findFolded("x@room", 0, "@room"));
+    // Each length from below one block to past two, with the pattern at
+    // each place, and in no place.
+    var buffer: [40]u8 = undefined;
+    for (2..buffer.len) |len| {
+        @memset(buffer[0..len], 'x');
+        try std.testing.expectEqual(@as(?usize, null), findFolded(buffer[0..len], 0, "aL"));
+        for (0..len - 1) |at| {
+            @memset(buffer[0..len], 'a');
+            buffer[at] = 'A';
+            buffer[at + 1] = 'l';
+            try std.testing.expectEqual(@as(?usize, at), findFolded(buffer[0..len], 0, "al"));
+            try std.testing.expectEqual(@as(?usize, at), findFolded(buffer[0..len], at, "al"));
+        }
+    }
 }

@@ -48,6 +48,7 @@ const sync_ = @import("sync.zig");
 const Changes = sync_.Changes;
 const Machine = @import("crypto/Machine.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
+const push = @import("push/root.zig");
 
 const log = std.log.scoped(.matrix);
 
@@ -76,6 +77,15 @@ changes: Changes = .{},
 diagnostics: Diagnostics = .{},
 /// The device's keys and sessions, when `Options.pickle_key` was given.
 crypto: ?Machine = null,
+/// The user's push rules, read from `m.push_rules` the first time an event
+/// is evaluated, and again after it changes.
+push_rules: ?push.Ruleset = null,
+/// Whether the sync being processed has evaluated events, and whether its
+/// `m.push_rules` changed after it did, so that it evaluates them again.
+has_evaluated: bool = false,
+must_reevaluate: bool = false,
+/// The power levels of the room being evaluated, as the store keeps them.
+power_levels: std.ArrayList(u8) = .empty,
 
 next_room_id: i64 = 1,
 transaction_counter: u64 = 0,
@@ -301,6 +311,8 @@ fn deinitMemory(client: *Client) void {
     client.wedged.deinit(gpa);
     client.encrypted.deinit();
     if (client.crypto) |*m| m.deinit();
+    if (client.push_rules) |*rules| rules.deinit();
+    client.power_levels.deinit(gpa);
     gpa.free(client.filter);
     gpa.free(client.decompress_buffer);
 }
@@ -373,8 +385,8 @@ fn addStoredRoom(client: *Client, id: i64, row: Store.RoomRow) !void {
     _ = try Room.setString(gpa, &room.encryption, row.encryption);
     room.joined_member_count = @intCast(row.joined);
     room.invited_member_count = @intCast(row.invited);
-    room.notification_count = @intCast(row.notifications);
-    room.highlight_count = @intCast(row.highlights);
+    room.notification_count, room.push_notification_count = unpackCounts(row.notifications);
+    room.highlight_count, room.push_highlight_count = unpackCounts(row.highlights);
     room.latest_ts = row.latest_ts;
     room.chunk = row.chunk;
     room.next_index = row.next_index;
@@ -824,6 +836,8 @@ fn processSync(client: *Client) !*const Changes {
     client.changes.rooms.clearRetainingCapacity();
     client.changes.has_account_data = false;
     client.changes.is_initial = !client.has_next_batch;
+    client.has_evaluated = false;
+    client.must_reevaluate = false;
 
     var r = client.readBody();
     defer client.json_stack = r.finish();
@@ -831,6 +845,7 @@ fn processSync(client: *Client) !*const Changes {
     errdefer client.rollback();
     const result = try client.parser.parse(gpa, &r, SyncSink{ .client = client });
     const next_batch = result.next_batch orelse return error.BadResponse;
+    if (client.must_reevaluate) try client.reevaluateSync();
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try client.store.putValue("next_batch", next_batch);
     try client.commit();
@@ -1130,6 +1145,7 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     m.beginBatch(r.id, client.batch_events.items);
     var count: u32 = 0;
     var still_waiting = false;
+    var has_decrypted_shown = false;
     for (client.batch_events.items, client.batch_rows.items, 0..) |e, row, i| {
         const event_id = e.id;
         const d = switch ((try m.decryptAt(&client.store, i)).?) {
@@ -1157,6 +1173,16 @@ fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
             .content = d.content,
             .sender_device = d.sender_device,
         }, if (relation.kind != .none) relation else null);
+        // The rules decide again on what it decrypted to, which may
+        // mention the user where the encrypted event could not.
+        try client.evaluateAt(r, null, index);
+        has_decrypted_shown = true;
+    }
+    if (has_decrypted_shown) {
+        if (try client.recountPush(r)) {
+            try client.noteChange(r, .{ .unread = true }, 0);
+            try client.writeRoom(r, null);
+        }
     }
     try client.saveUnchecked(r);
     if (!still_waiting) {
@@ -1176,6 +1202,12 @@ fn applyAccountData(client: *Client, events: []const Event) !void {
         if (try Room.putAccountData(client.gpa, &client.account_data, e.type, e.content)) {
             try client.store.putAccountData(0, e.type, e.content);
             client.changes.has_account_data = true;
+            if (std.mem.eql(u8, e.type, "m.push_rules")) {
+                client.dropPushRules();
+                // Rooms that came before the rules in this sync were
+                // evaluated by the old ones.
+                if (client.has_evaluated) client.must_reevaluate = true;
+            }
         }
     }
 }
@@ -1264,12 +1296,32 @@ fn writeRoom(client: *Client, r: *Room, latest_event: ?[]const u8) !void {
         .heroes = client.scratch.written(),
         .joined = r.joined_member_count,
         .invited = r.invited_member_count,
-        .notifications = r.notification_count,
-        .highlights = r.highlight_count,
+        .notifications = packCounts(r.notification_count, r.push_notification_count),
+        .highlights = packCounts(r.highlight_count, r.push_highlight_count),
         .latest_ts = r.latest_ts,
         .chunk = r.chunk,
         .next_index = r.next_index,
     }, latest_event);
+}
+
+/// The server's count and the client's in the one column the store has for
+/// both: the server's in the low 32 bits and the client's in the high, so
+/// that the counts by the push rules add no column.
+fn packCounts(server: u32, client: u32) i64 {
+    return @bitCast((@as(u64, client) << 32) | server);
+}
+
+fn unpackCounts(column: i64) struct { u32, u32 } {
+    const bits: u64 = @bitCast(column);
+    return .{ @truncate(bits), @truncate(bits >> 32) };
+}
+
+test packCounts {
+    const server, const own = unpackCounts(packCounts(7, 3));
+    try std.testing.expectEqual(@as(u32, 7), server);
+    try std.testing.expectEqual(@as(u32, 3), own);
+    // A store written before the client counted holds the server's alone.
+    try std.testing.expectEqual(@as(u32, 0), unpackCounts(12)[1]);
 }
 
 /// The fields of content that the client reads from state events.
@@ -1362,6 +1414,8 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
     // An event may already be here when a sync that failed is asked again.
     const may_repeat = r.timeline.len() != 0;
     var added: u32 = 0;
+    var context: ?PushContext = null;
+    const counts = .{ r.push_notification_count, r.push_highlight_count };
     client.beginBatch(r, update.timeline);
     for (update.timeline, 0..) |e, i| {
         if (e.id.len == 0) continue;
@@ -1379,11 +1433,14 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
         added += 1;
         if (e.state_key != null) try client.applyState(r, e, what);
+        const content = if (i < update.timeline_content.len) update.timeline_content[i] else push.Content{ .raw = e.content };
+        try client.evaluateNew(r, &context, e, content, d.clear);
         if (std.mem.eql(u8, e.type, "m.room.redaction")) try client.applyRedaction(r, e);
     }
     try client.saveWaiting(r);
     try client.saveUnchecked(r);
     if (added != 0) what.timeline = true;
+    if (counts[0] != r.push_notification_count or counts[1] != r.push_highlight_count) what.unread = true;
     return added;
 }
 
@@ -1669,6 +1726,10 @@ fn applyEphemeral(client: *Client, r: *Room, e: Event, what: *Changes.What) !voi
                     if (try r.setReceipt(gpa, user_id, event_id, ts, is_private)) {
                         try client.store.putReceipt(r.store_id, user_id, receipt_type, event_id, ts);
                         what.receipts = true;
+                        // The user read the room up to here.
+                        if (client.user_id) |me| if (std.mem.eql(u8, me, user_id)) {
+                            if (try client.recountPush(r)) what.unread = true;
+                        };
                     }
                 }
             }
@@ -2270,6 +2331,236 @@ fn readEvents(gpa: Allocator, reader: *json.Reader, list: *std.ArrayList(Event))
         }
         try list.append(gpa, try Event.read(reader));
     }
+}
+
+// Push rules.
+
+/// The user's push rules: those of `m.push_rules` over the default rules,
+/// read the first time they are asked for after they changed. The pointer
+/// is valid until the next sync.
+pub fn pushRules(client: *Client) !*push.Ruleset {
+    if (client.push_rules) |*rules| return rules;
+    const user_id = client.user_id orelse return error.NotLoggedIn;
+    client.push_rules = try .parse(client.gpa, client.account_data.get("m.push_rules"), user_id);
+    return &client.push_rules.?;
+}
+
+fn dropPushRules(client: *Client) void {
+    if (client.push_rules) |*rules| rules.deinit();
+    client.push_rules = null;
+}
+
+/// What the push rules ask of a room while its events are evaluated: the
+/// user's name in it and its member count, as matrix-rust-sdk takes them,
+/// and its power levels, which are read from the store only when a rule
+/// asks, as only a mention of the whole room does.
+const PushContext = struct {
+    client: *Client,
+    room: *const Room,
+    room_id: []const u8,
+    user_id: []const u8,
+    display_name: []const u8,
+    member_count: u64,
+    power_levels: ?[]const u8 = null,
+    has_read_power_levels: bool = false,
+
+    fn init(client: *Client, r: *const Room) ?PushContext {
+        const user_id = client.user_id orelse return null;
+        const member = r.members.get(user_id);
+        const name = if (member) |m| m.display_name orelse push.localpart(user_id) else push.localpart(user_id);
+        return .{
+            .client = client,
+            .room = r,
+            .room_id = r.id,
+            .user_id = user_id,
+            .display_name = name,
+            .member_count = @as(u64, r.joined_member_count) + r.invited_member_count,
+        };
+    }
+
+    pub fn allowsNotification(context: *PushContext, sender: []const u8, key: []const u8) bool {
+        if (!context.has_read_power_levels) {
+            context.has_read_power_levels = true;
+            context.power_levels = context.client.readPowerLevels(context.room);
+        }
+        const content = context.power_levels orelse return false;
+        const levels: push.PowerLevels = .{ .content = content };
+        return levels.allows(sender, key, context.client.arena.allocator());
+    }
+};
+
+/// The content of the room's `m.room.power_levels`, as the store keeps it,
+/// valid until the next call. A store that fails gives none.
+fn readPowerLevels(client: *Client, r: *const Room) ?[]const u8 {
+    const found = client.store.getState(r.store_id, "m.room.power_levels", "", client.gpa, &client.power_levels) catch return null;
+    if (!found) return null;
+    var nesting: json.Nesting = .{};
+    var reader = nesting.reader(client.power_levels.items, client.arena.allocator());
+    const e = Event.read(&reader) catch return null;
+    return e.content;
+}
+
+/// Evaluates `e`, which the sync just appended to the timeline of `r`, with
+/// `content`, what the parser noted of its content, or what it decrypted
+/// to, and counts it.
+fn evaluateNew(client: *Client, r: *Room, context: *?PushContext, e: Event, content: push.Content, clear: Timeline.Clear) !void {
+    const me = client.user_id orelse return;
+    if (context.* == null) context.* = PushContext.init(client, r) orelse return;
+    client.has_evaluated = true;
+    const rules = try client.pushRules();
+    const view: push.Event = .{
+        .type = if (clear.encryption == .decrypted) clear.type else e.type,
+        .sender = e.sender,
+        .state_key = e.state_key,
+        .content = if (clear.encryption == .decrypted) .readFrom(clear.content, client.arena.allocator()) else content,
+        .raw = e.raw,
+    };
+    const actions = rules.evaluate(&view, &context.*.?);
+    try r.timeline.setPush(client.gpa, r.timeline.len() - 1, actions);
+    if (std.mem.eql(u8, e.sender, me)) {
+        // The user's own event marks what came before it as read.
+        r.push_notification_count = 0;
+        r.push_highlight_count = 0;
+        return;
+    }
+    if (actions.notify) r.push_notification_count += 1;
+    if (actions.highlight) r.push_highlight_count += 1;
+}
+
+/// Evaluates the event at `index` of the timeline of `r` from what the
+/// timeline holds of it, and records what the rules decided.
+fn evaluateAt(client: *Client, r: *Room, context: ?*PushContext, index: usize) !void {
+    var own: PushContext = undefined;
+    const ctx = context orelse blk: {
+        own = PushContext.init(client, r) orelse return;
+        break :blk &own;
+    };
+    const rules = try client.pushRules();
+    const entry = r.timeline.get(index);
+    const view: push.Event = .{
+        .type = entry.type,
+        .sender = entry.sender,
+        .state_key = entry.state_key,
+        .content = .readFrom(entry.content, client.arena.allocator()),
+        .raw = entry.raw,
+    };
+    try r.timeline.setPush(client.gpa, index, rules.evaluate(&view, ctx));
+}
+
+/// What the push rules decide for the event at `index` of the timeline of
+/// `r`. The sync decided for each event it brought; an event read back
+/// from the store or paged back is evaluated now, once. The sound is valid
+/// until the timeline next changes.
+pub fn pushActions(client: *Client, r: *Room, index: usize) !push.Actions {
+    if (r.timeline.get(index).push) |actions| return actions;
+    defer _ = client.arena.reset(.retain_capacity);
+    try client.evaluateAt(r, null, index);
+    return r.timeline.get(index).push orelse .{};
+}
+
+/// Counts again the events of `r` that notify and highlight after the
+/// newest one the user read: their latest read receipt's, or their own
+/// latest event. Returns whether the counts changed. When the timeline
+/// holds neither, the counts stay as they are.
+fn recountPush(client: *Client, r: *Room) !bool {
+    const me = client.user_id orelse return false;
+    const items = r.timeline.items.items;
+    const b = r.timeline.bytes.items;
+    const read_id = if (r.receipts.get(me)) |receipt| receipt.event_id else "";
+    var start = items.len;
+    while (start > 0) {
+        const item = items[start - 1];
+        if (std.mem.eql(u8, item.sender.slice(b), me)) break;
+        if (read_id.len != 0 and std.mem.eql(u8, item.id.slice(b), read_id)) break;
+        start -= 1;
+    } else return false;
+    var context = PushContext.init(client, r) orelse return false;
+    var notifications: u32 = 0;
+    var highlights: u32 = 0;
+    for (start..r.timeline.items.items.len) |i| {
+        if (!r.timeline.items.items[i].flags.is_evaluated) try client.evaluateAt(r, &context, i);
+        const flags = r.timeline.items.items[i].flags;
+        if (flags.notifies) notifications += 1;
+        if (flags.highlights) highlights += 1;
+    }
+    if (notifications == r.push_notification_count and highlights == r.push_highlight_count) return false;
+    r.push_notification_count = notifications;
+    r.push_highlight_count = highlights;
+    return true;
+}
+
+/// Evaluates again the events this sync brought, by rules that changed
+/// after the sync filed their rooms.
+fn reevaluateSync(client: *Client) !void {
+    for (client.changes.rooms.items) |change| {
+        const r = change.room;
+        var context = PushContext.init(client, r) orelse return;
+        const items = r.timeline.items.items;
+        var remaining = change.new_events;
+        var i = items.len;
+        while (i > 0 and remaining > 0) {
+            i -= 1;
+            if (items[i].send_state != .remote) continue;
+            try client.evaluateAt(r, &context, i);
+            remaining -= 1;
+        }
+        if (try client.recountPush(r)) try client.writeRoom(r, null);
+    }
+}
+
+/// Where `setPushRule` puts a new rule among the user's rules of its kind.
+pub const PushRulePlace = struct {
+    /// The id of the rule it goes before, or after, or null for the
+    /// place the server picks, which is first.
+    before: ?[]const u8 = null,
+    after: ?[]const u8 = null,
+};
+
+/// Adds or replaces the user's rule of `kind` with `rule_id`. `rule` is
+/// the rule's JSON without its id: `actions`, and `conditions` for an
+/// override or underride rule or `pattern` for a content rule. The next
+/// sync brings the rules as the server keeps them.
+pub fn setPushRule(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, rule: []const u8, place: PushRulePlace) !void {
+    const w = try client.beginPushRuleUrl(kind, rule_id, null);
+    if (place.before) |id| {
+        w.writeAll("?before=") catch return error.OutOfMemory;
+        writeQueryValue(w, id) catch return error.OutOfMemory;
+    } else if (place.after) |id| {
+        w.writeAll("?after=") catch return error.OutOfMemory;
+        writeQueryValue(w, id) catch return error.OutOfMemory;
+    }
+    try client.send(.PUT, rule, .token);
+}
+
+/// Removes the user's rule of `kind` with `rule_id`. A default rule
+/// cannot be removed, only turned off.
+pub fn deletePushRule(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8) !void {
+    _ = try client.beginPushRuleUrl(kind, rule_id, null);
+    try client.send(.DELETE, null, .token);
+}
+
+/// Turns the rule of `kind` with `rule_id` on or off.
+pub fn setPushRuleEnabled(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, is_enabled: bool) !void {
+    _ = try client.beginPushRuleUrl(kind, rule_id, "/enabled");
+    try client.send(.PUT, if (is_enabled) "{\"enabled\":true}" else "{\"enabled\":false}", .token);
+}
+
+/// Sets the actions of the rule of `kind` with `rule_id`, as a JSON array
+/// such as `["notify",{"set_tweak":"sound","value":"default"}]`.
+pub fn setPushRuleActions(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, actions: []const u8) !void {
+    _ = try client.beginPushRuleUrl(kind, rule_id, "/actions");
+    client.payload.clearRetainingCapacity();
+    client.payload.writer.print("{{\"actions\":{s}}}", .{actions}) catch return error.OutOfMemory;
+    try client.send(.PUT, client.payload.written(), .token);
+}
+
+fn beginPushRuleUrl(client: *Client, kind: push.Ruleset.Kind, rule_id: []const u8, suffix: ?[]const u8) !*Io.Writer {
+    const w = try client.beginUrl("/_matrix/client/v3/pushrules/global/");
+    w.writeAll(@tagName(kind)) catch return error.OutOfMemory;
+    w.writeByte('/') catch return error.OutOfMemory;
+    writeSegment(w, rule_id) catch return error.OutOfMemory;
+    if (suffix) |s| w.writeAll(s) catch return error.OutOfMemory;
+    return w;
 }
 
 // Media.

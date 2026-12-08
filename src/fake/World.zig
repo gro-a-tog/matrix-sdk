@@ -718,10 +718,18 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
     const user_id = request.session.user_id;
     const since = request.since orelse 0;
     const is_initial = request.since == null;
-    // The to-device messages come before the rooms, as Synapse writes
-    // them, so that a room key reaches a client before the events it
-    // decrypts.
-    try w.print("{{\"next_batch\":\"s{d}\",", .{world.stream});
+    // The account data and the to-device messages come before the rooms,
+    // as Synapse writes them, so that the push rules and a room key reach
+    // a client before the events they apply to.
+    try w.print("{{\"next_batch\":\"s{d}\",\"account_data\":{{\"events\":[", .{world.stream});
+    var first_data = true;
+    for (world.account_data.items) |a| {
+        if (a.pos <= since or !std.mem.eql(u8, a.user_id, user_id)) continue;
+        if (!first_data) try w.writeByte(',');
+        first_data = false;
+        try writeAccountData(w, a);
+    }
+    try w.writeAll("]},");
     try world.writeDeviceParts(w, request, scratch);
     try w.writeAll("\"rooms\":{\"join\":{");
     var first_room = true;
@@ -773,15 +781,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
         try writeEvent(w, member, request.session.token, null);
         try w.writeAll("],\"limited\":false}}");
     };
-    try w.writeAll("}},\"account_data\":{\"events\":[");
-    var first = true;
-    for (world.account_data.items) |a| {
-        if (a.pos <= since or !std.mem.eql(u8, a.user_id, user_id)) continue;
-        if (!first) try w.writeByte(',');
-        first = false;
-        try writeAccountData(w, a);
-    }
-    try w.writeAll("]}}");
+    try w.writeAll("}}}");
 }
 
 fn roomHasNews(room: *const Room, user_id: []const u8, since: u64) bool {
