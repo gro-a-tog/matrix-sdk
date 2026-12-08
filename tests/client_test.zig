@@ -1328,3 +1328,7 @@ test "a late room key for a room whose timeline is not in memory raises decrypte
     _ = try b.paginateBack(vault, 10);
     try expectEqualStrings("while you were out", try lastDecryptedBody(vault, arena.allocator()));
 }
+
+test {
+    _ = @import("trust_test.zig");
+}

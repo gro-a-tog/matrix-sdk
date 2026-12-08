@@ -47,6 +47,8 @@ const Store = @import("Store.zig");
 const sync_ = @import("sync.zig");
 const Changes = sync_.Changes;
 const Machine = @import("crypto/Machine.zig");
+const Trust = @import("crypto/Trust.zig");
+const trust = @import("trust.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 
 const log = std.log.scoped(.matrix);
@@ -437,12 +439,12 @@ pub fn isLoggedIn(client: *const Client) bool {
 // Transactions.
 
 /// Starts a transaction of the store, which `commit` or `rollback` ends.
-fn begin(client: *Client) Store.Error!void {
+pub fn begin(client: *Client) Store.Error!void {
     return client.store.begin();
 }
 
 /// Commits the transaction, with what the device's sessions noted in it.
-fn commit(client: *Client) !void {
+pub fn commit(client: *Client) !void {
     if (client.crypto) |*m| return m.commit(&client.store);
     return client.store.commit();
 }
@@ -451,7 +453,7 @@ fn commit(client: *Client) !void {
 /// the device's sessions, which come back from the store when next
 /// needed, which sessions the rooms' waiting events were recorded for,
 /// and the room keys from unknown devices noted for the store.
-fn rollback(client: *Client) void {
+pub fn rollback(client: *Client) void {
     if (client.crypto) |*m| m.rollback(&client.store) else client.store.rollback();
     for (client.rooms.values()) |r| r.waiting_sessions.clearRetainingCapacity();
     client.unchecked.clearRetainingCapacity();
@@ -461,7 +463,7 @@ fn rollback(client: *Client) void {
 // Requests.
 
 /// Starts the URL of a request with the homeserver and `path`.
-fn beginUrl(client: *Client, path: []const u8) ApiError!*Io.Writer {
+pub fn beginUrl(client: *Client, path: []const u8) ApiError!*Io.Writer {
     const homeserver = client.homeserver orelse return error.NoHomeserver;
     client.url.clearRetainingCapacity();
     const w = &client.url.writer;
@@ -473,7 +475,7 @@ fn beginUrl(client: *Client, path: []const u8) ApiError!*Io.Writer {
 /// Writes `s` as one segment of a URL's path, escaping every byte that is
 /// not unreserved, as `std.Uri.Component.percentEncode` does for its
 /// classes of characters.
-fn writeSegment(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
+pub fn writeSegment(w: *Io.Writer, s: []const u8) Io.Writer.Error!void {
     return std.Uri.Component.percentEncode(w, s, isUnreserved);
 }
 
@@ -488,12 +490,12 @@ fn isUnreserved(c: u8) bool {
     };
 }
 
-const Auth = enum { none, token };
+pub const Auth = enum { none, token };
 
 /// Sends the request whose URL is in `url`, and puts the response's body
 /// in `body`. A response that is not a success fills `diagnostics` and
 /// fails with the error its `errcode` names.
-fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth) !void {
+pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth) !void {
     client.body.clearRetainingCapacity();
     const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
     const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
@@ -572,13 +574,13 @@ fn readError(r: *json.Reader, d: *Diagnostics) !void {
 
 /// Starts reading the body of the latest response. The caller finishes
 /// the reader into `json_stack`.
-fn readBody(client: *Client) json.Reader {
+pub fn readBody(client: *Client) json.Reader {
     return .init(client.gpa, client.body.written(), client.json_stack, client.arena.allocator());
 }
 
 /// Reads the string field `name` of the latest response's top-level
 /// object, which stays valid until the next request.
-fn bodyString(client: *Client, name: []const u8) !?[]const u8 {
+pub fn bodyString(client: *Client, name: []const u8) !?[]const u8 {
     var r = client.readBody();
     defer client.json_stack = r.finish();
     try r.beginObject();
@@ -787,6 +789,35 @@ pub fn logout(client: *Client) !void {
     client.clearSession();
 }
 
+// Trust: cross-signing, verification by emoji, secret storage and key
+// backup, whose requests are in `trust.zig`.
+
+pub const BootstrapOptions = trust.BootstrapOptions;
+pub const RequestOptions = trust.RequestOptions;
+pub const StorageOptions = trust.StorageOptions;
+pub const RecoveryKey = trust.RecoveryKey;
+pub const Unlock = trust.Unlock;
+pub const bootstrapCrossSigning = trust.bootstrapCrossSigning;
+pub const queryKeys = trust.queryKeys;
+pub const deviceTrust = trust.deviceTrust;
+pub const userTrust = trust.userTrust;
+pub const eventTrust = trust.eventTrust;
+pub const acceptIdentityChange = trust.acceptIdentityChange;
+pub const requestVerification = trust.requestVerification;
+pub const verifications = trust.verifications;
+pub const acceptVerification = trust.acceptVerification;
+pub const startSas = trust.startSas;
+pub const confirmSas = trust.confirmSas;
+pub const mismatchSas = trust.mismatchSas;
+pub const cancelVerification = trust.cancelVerification;
+pub const dismissVerification = trust.dismissVerification;
+pub const requestSecrets = trust.requestSecrets;
+pub const enableSecretStorage = trust.enableSecretStorage;
+pub const openSecretStorage = trust.openSecretStorage;
+pub const enableBackup = trust.enableBackup;
+pub const uploadBackup = trust.uploadBackup;
+pub const restoreBackup = trust.restoreBackup;
+
 // Sync.
 
 pub const SyncOptions = struct {
@@ -812,6 +843,8 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
         if (m.queries.items.len != 0) client.checkDevices(m) catch |err| log.warn("could not check the devices of senders: {t}", .{err});
         if (m.needsUpload()) client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
         if (m.wedged.items.len != 0) client.unwedge() catch |err| log.warn("could not mend a wedged session: {t}", .{err});
+        m.trust.reportNotices(&client.changes);
+        if (m.trust.hasWork()) trust.afterSync(client) catch |err| log.warn("could not carry on with trust: {t}", .{err});
     }
     return changes;
 }
@@ -823,7 +856,9 @@ fn processSync(client: *Client) !*const Changes {
     for (client.changes.rooms.items) |change| change.room.change_index = null;
     client.changes.rooms.clearRetainingCapacity();
     client.changes.has_account_data = false;
+    client.changes.has_verifications = false;
     client.changes.is_initial = !client.has_next_batch;
+    if (client.crypto) |*m| m.trust.sync_now_ms = null;
 
     var r = client.readBody();
     defer client.json_stack = r.finish();
@@ -897,6 +932,10 @@ const SyncSink = struct {
 fn applyToDevice(client: *Client, events: []const Event) !void {
     const m = if (client.crypto) |*m| m else return;
     for (events) |e| {
+        if (Trust.isTrustToDevice(e.type)) {
+            try Trust.noteToDevice(m, e);
+            continue;
+        }
         if (std.mem.eql(u8, e.type, "m.room_key.withheld")) {
             const notice = (try m.receiveWithheld(&client.store, e)) orelse continue;
             const r = client.rooms.get(notice.room_id) orelse continue;
@@ -1094,7 +1133,7 @@ const Waiting = struct { start: usize, id_len: usize, len: usize, row: i64 };
 /// Decrypts the events of `r` that waited for the Megolm session
 /// `session_id`, in the store and in the timeline, and reports them as a
 /// change of the room, whether its timeline holds them or not.
-fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
+pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     const gpa = client.gpa;
     const m = &client.crypto.?;
     // Most room keys come before any event waits for them.
@@ -1376,6 +1415,7 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         if (d.is_unchecked) try client.noteUnchecked(e, row);
         r.next_index += 1;
         try r.timeline.append(gpa, e, try client.relationOf(e, d.clear), position, d.clear);
+        if (client.crypto) |*m| try Trust.noteTimelineEvent(m, r.id, e, d.clear);
         r.latest_ts = @max(r.latest_ts, e.origin_server_ts);
         added += 1;
         if (e.state_key != null) try client.applyState(r, e, what);
@@ -1686,7 +1726,7 @@ pub const SendOptions = struct {
 
 /// Writes a new transaction id into `buffer`: the time and a counter, which
 /// no earlier run of this client used.
-fn newTransactionId(client: *Client, buffer: []u8) []const u8 {
+pub fn newTransactionId(client: *Client, buffer: []u8) []const u8 {
     client.transaction_counter += 1;
     const now = Io.Clock.real.now(client.io).toMilliseconds();
     return std.mem.print(buffer, "m{d}.{d}", .{ now, client.transaction_counter }) catch unreachable;
