@@ -24,6 +24,26 @@ pub const Changes = struct {
     has_account_data: bool = false,
     /// Whether this was the first sync, with no token.
     is_initial: bool = false,
+    /// The users whose cross-signing identity changed in a way the app
+    /// must hear of since the latest sync, which stay valid until the
+    /// next one.
+    identities: []const IdentityChange = &.{},
+    /// Whether a verification by emoji came, moved or ended.
+    has_verifications: bool = false,
+
+    pub const IdentityChange = struct {
+        user_id: []const u8,
+        kind: Kind,
+
+        pub const Kind = enum {
+            /// The user's master key is not the one the device first saw,
+            /// and trusts nothing until the app accepts it.
+            master_key_changed,
+            /// A signature in the chain from the user's master key to a
+            /// key or device does not hold, and the link trusts nothing.
+            broken_chain,
+        };
+    };
 
     pub const Change = struct {
         room: *Room,

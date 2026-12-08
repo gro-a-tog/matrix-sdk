@@ -80,6 +80,8 @@ verified_master: ?[32]u8 = null,
 /// The bytes the short authentication string comes from, once the keys
 /// are exchanged.
 sas_bytes: ?[6]u8 = null,
+/// Whether the client recorded what the flow proved, once it was done.
+is_recorded: bool = false,
 
 pub const State = enum {
     /// A request went or came, and waits for its ready.
@@ -306,7 +308,8 @@ pub const Outbox = struct {
         out.bytes.clearRetainingCapacity();
     }
 
-    fn add(out: *Outbox, gpa: Allocator, s: []const u8) Allocator.Error!Span {
+    /// Copies `s` into `bytes`, for an item's field.
+    pub fn add(out: *Outbox, gpa: Allocator, s: []const u8) Allocator.Error!Span {
         const offset = out.bytes.items.len;
         try out.bytes.appendSlice(gpa, s);
         return .{ .start = @intCast(offset), .len = @intCast(s.len) };
