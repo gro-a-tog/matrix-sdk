@@ -1601,10 +1601,11 @@ test "an encrypted attachment that one client sends, another reads" {
     // The same through the message, which names its files.
     const vault = b.getRoom(vault_id).?;
     out.clearRetainingCapacity();
-    _ = try b.downloadEventMedia(vault, vault.timeline.len() - 1, .{ .width = 32, .height = 32 }, &out.writer);
+    // The server holds only ciphertext, so the type is the message's.
+    try expectEqualStrings("image/png", (try b.downloadEventMedia(vault, vault.timeline.len() - 1, .{ .width = 32, .height = 32 }, &out.writer)).content_type);
     try expectEqualStrings("a small picture", out.written());
     out.clearRetainingCapacity();
-    _ = try b.downloadEventMedia(vault, vault.timeline.len() - 1, null, &out.writer);
+    try expectEqualStrings("image/png", (try b.downloadEventMedia(vault, vault.timeline.len() - 1, null, &out.writer)).content_type);
     try std.testing.expectEqualSlices(u8, &picture, out.written());
     try std.testing.expectError(error.NotFound, b.downloadEventMedia(vault, 0, null, &out.writer));
 
