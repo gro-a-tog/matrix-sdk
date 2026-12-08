@@ -312,6 +312,12 @@ fn latestBackup(world: *World, user_id: []const u8) ?*Backup {
     return null;
 }
 
+/// The number of room keys in the current backup of `user_id`.
+pub fn backupKeyCount(world: *World, user_id: []const u8) usize {
+    const b = latestBackup(world, user_id) orelse return 0;
+    return b.keys.items.len;
+}
+
 fn findBackup(world: *World, user_id: []const u8, version: []const u8) ?*Backup {
     for (world.trust.backups.items) |*b| {
         if (std.mem.eql(u8, b.user_id, user_id) and std.mem.eql(u8, b.version, version) and !b.is_deleted) return b;

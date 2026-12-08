@@ -241,7 +241,7 @@ const HandleError = error{ConnectionDropped} || Allocator.Error || Io.Writer.Err
 
 fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.Allocating, scratch: *std.ArrayList([]const u8)) HandleError!void {
     const io = hs.io;
-    const target = Target.parse(request.head.target);
+    const head_target = Target.parse(request.head.target);
     const method = request.head.method;
     var auth_buffer: [128]u8 = undefined;
     const token: ?[]const u8 = blk: {
@@ -257,10 +257,16 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         }
         break :blk null;
     };
+    // The path and the query, copied before the body's reading reuses the
+    // buffer that holds the head.
     var path_buffer: [1024]u8 = undefined;
-    const path_len = @min(target.path.len, path_buffer.len);
-    @memcpy(path_buffer[0..path_len], target.path[0..path_len]);
+    const path_len = @min(head_target.path.len, path_buffer.len);
+    @memcpy(path_buffer[0..path_len], head_target.path[0..path_len]);
     const path = path_buffer[0..path_len];
+    var query_buffer: [1024]u8 = undefined;
+    const query_len = @min(head_target.query.len, query_buffer.len);
+    @memcpy(query_buffer[0..query_len], head_target.query[0..query_len]);
+    const target: Target = .{ .path = path, .query = query_buffer[0..query_len] };
     if (hs.request_log) |log| {
         hs.mutex.lockUncancelable(io);
         defer hs.mutex.unlock(io);
@@ -774,7 +780,8 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
 /// `POST /_fake/event?room=ID` adds the event of its body, an object of
 /// `type`, `sender`, `content` and an optional `state_key`, and
 /// `PUT /_fake/account-data?user=ID&type=TYPE` sets the user's global
-/// account data of the type to its body.
+/// account data of the type to its body. `GET /_fake/backup-count?user=ID`
+/// counts the room keys of the user's current key backup.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8, body: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/event")) {
@@ -846,6 +853,14 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         var user_buffer: [256]u8 = undefined;
         const sender = target.param("sender", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the sender");
         const count = hs.lock().countToDevice(sender);
+        hs.unlock();
+        var response: [64]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/backup-count")) {
+        var user_buffer: [256]u8 = undefined;
+        const user_id = target.param("user", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the user");
+        const count = trust.backupKeyCount(hs.lock(), user_id);
         hs.unlock();
         var response: [64]u8 = undefined;
         return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);

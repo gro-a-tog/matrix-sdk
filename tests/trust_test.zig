@@ -452,3 +452,39 @@ test "a backup that no trusted key signed is refused" {
     defer s.hs.unlock();
     try expectEqual(@as(usize, 0), world.trust.backups.items[0].keys.items.len);
 }
+
+test "the fake reads the backup version of an upload larger than its buffer" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    const version = try a.enableBackup();
+    // 60 keys of about 600 bytes each: more than the 16 KiB in which the
+    // fake reads a request's head, so that the body's reading reuses it.
+    var body: std.Io.Writer.Allocating = .init(gpa);
+    defer body.deinit();
+    try body.writer.writeAll("{\"rooms\":{\"!vault:fake.local\":{\"sessions\":{");
+    for (0..60) |i| {
+        if (i != 0) try body.writer.writeByte(',');
+        try body.writer.print("\"session{d}\":{{\"first_message_index\":0,\"forwarded_count\":0,\"is_verified\":false,\"session_data\":{{\"padding\":\"", .{i});
+        try body.writer.splatByteAll('x', 600);
+        try body.writer.writeAll("\"}}");
+    }
+    try body.writer.writeAll("}}}}");
+    var url_buffer: [256]u8 = undefined;
+    var base_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "{s}/_matrix/client/v3/room_keys/keys?version={s}", .{ s.hs.url(&base_buffer), version });
+    var authorization_buffer: [256]u8 = undefined;
+    var http: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer http.deinit();
+    const result = try http.fetch(.{
+        .location = .{ .url = url },
+        .method = .PUT,
+        .payload = body.written(),
+        .headers = .{ .authorization = .{ .override = try std.mem.print(&authorization_buffer, "Bearer {s}", .{a.access_token.?}) } },
+    });
+    try expectEqual(std.http.Status.ok, result.status);
+    try expectEqual(@as(usize, 60), fake.trust.backupKeyCount(s.hs.lock(), alice));
+    s.hs.unlock();
+}
