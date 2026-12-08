@@ -74,8 +74,6 @@ notices: std.ArrayList(Changes.IdentityChange) = .empty,
 notice_bytes: std.ArrayList(u8) = .empty,
 reported: std.ArrayList(Changes.IdentityChange) = .empty,
 reported_bytes: std.ArrayList(u8) = .empty,
-/// The secrets this device asked its other devices for.
-secret_requests: std.ArrayList(SecretRequest) = .empty,
 key_backup: KeyBackup = .{},
 /// Whether a room key came since the backup last took the new ones.
 has_new_sessions: bool = false,
@@ -87,12 +85,6 @@ now_offset_ms: i64 = 0,
 sync_now_ms: ?i64 = null,
 
 const Cached = struct { generation: u64, is_verified: bool };
-
-/// A secret this device asked for, by the id of its request.
-pub const SecretRequest = struct {
-    request_id: [16]u8,
-    name: []const u8,
-};
 
 /// The backup the device uploads room keys to.
 pub const KeyBackup = struct {
@@ -192,7 +184,6 @@ pub fn deinit(t: *Trust, gpa: Allocator) void {
     t.notice_bytes.deinit(gpa);
     t.reported.deinit(gpa);
     t.reported_bytes.deinit(gpa);
-    t.secret_requests.deinit(gpa);
     t.key_backup.clear(gpa);
     t.* = undefined;
 }

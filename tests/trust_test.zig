@@ -127,6 +127,44 @@ test "two devices of one user verify by emoji, and then trust each other" {
     try expectEqual(UserTrust.unverified, try b.userTrust(alice));
 }
 
+test "a secret that comes after the device that asked for it restarts still counts" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/a2.db", .{tmp.sub_path}, 0);
+    const options: Client.Options = .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "alice", .store_path = path };
+
+    // a2 verifies a1, asks it for the private keys, and stops before a1
+    // answers, as a program closed right after a verification would.
+    {
+        var a2 = try Client.init(gpa, io, options);
+        defer a2.deinit();
+        try a2.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try a2.sync(.{});
+        const v2 = try a2.requestVerification(alice, .{});
+        const v1 = try walk(&a2, v2, &a1);
+        try expectEqual(Verification.State.done, v1.state);
+        try expectEqual(Verification.State.done, v2.state);
+        const keys = try matrix.crypto.Trust.privateKeys(&a2.crypto.?, &a2.store);
+        try expect(!keys.has(.master));
+    }
+    _ = try a1.sync(.{});
+
+    var a2 = try Client.init(gpa, io, options);
+    defer a2.deinit();
+    _ = try a2.sync(.{});
+    const keys = try matrix.crypto.Trust.privateKeys(&a2.crypto.?, &a2.store);
+    try expect(keys.has(.master));
+    try expect(keys.has(.self_signing));
+    try expect(keys.has(.user_signing));
+}
+
 test "a verification of another user in a room marks every device that user cross-signed" {
     const s = try Server.start();
     defer s.stop();

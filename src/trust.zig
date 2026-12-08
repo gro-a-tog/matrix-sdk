@@ -588,31 +588,58 @@ fn receiveIncoming(client: *Client, m: *Machine, item: Trust.Incoming, bytes: []
 
 // Secrets.
 
+/// The secrets that devices of one user share: the private cross-signing
+/// keys and the backup key.
+const secret_names = [_][]const u8{
+    cross_signing.Usage.master.secretName(),
+    cross_signing.Usage.self_signing.secretName(),
+    cross_signing.Usage.user_signing.secretName(),
+    backup.secret_name,
+};
+
+const secret_request_prefix = "secret_request:";
+
+/// The store's key of the request `request_id` for a secret, whose value
+/// is the secret's name.
+fn secretRequestKey(request_id: *const [16]u8) [secret_request_prefix.len + 16]u8 {
+    var key: [secret_request_prefix.len + 16]u8 = undefined;
+    @memcpy(key[0..secret_request_prefix.len], secret_request_prefix);
+    @memcpy(key[secret_request_prefix.len..], request_id);
+    return key;
+}
+
 /// Asks the user's other devices for each secret this device lacks: the
 /// private cross-signing keys and the backup key. A verified device that
-/// holds one sends it encrypted.
+/// holds one sends it encrypted. The store keeps the requests, so that an
+/// answer counts in a later run of the program too, as an answer waits
+/// for the other device to sync and often to claim a key of this one.
 pub fn requestSecrets(client: *Client) !void {
     const m = try machine(client);
-    const t = &m.trust;
     const gpa = client.gpa;
-    const names = [_][]const u8{
-        cross_signing.Usage.master.secretName(),
-        cross_signing.Usage.self_signing.secretName(),
-        cross_signing.Usage.user_signing.secretName(),
-        backup.secret_name,
-    };
+    const store = &client.store;
+    var is_wanted: [secret_names.len]bool = undefined;
     var out: [64]u8 = undefined;
-    for (names) |name| {
-        if (try Trust.secretFor(m, &client.store, name, &out) != null) continue;
-        var id: [16]u8 = undefined;
-        randomId(client.io, &id);
+    for (secret_names, &is_wanted) |name, *w| w.* = try Trust.secretFor(m, store, name, &out) == null;
+    std.crypto.secureZero(u8, &out);
+    var ids: [secret_names.len][16]u8 = undefined;
+    {
+        try client.begin();
+        errdefer client.rollback();
+        for (secret_names, is_wanted, &ids) |name, w, *id| {
+            if (!w) continue;
+            randomId(client.io, id);
+            try store.putValue(&secretRequestKey(id), name);
+        }
+        try client.commit();
+    }
+    for (secret_names, is_wanted, &ids) |name, w, *id| {
+        if (!w) continue;
         var content: Writer.Allocating = .init(gpa);
         defer content.deinit();
-        const w = &content.writer;
-        w.print("{{\"action\":\"request\",\"name\":\"{s}\",\"request_id\":\"{s}\",\"requesting_device_id\":", .{ name, &id }) catch return error.OutOfMemory;
-        json.writeString(w, m.device_id) catch return error.OutOfMemory;
-        w.writeByte('}') catch return error.OutOfMemory;
-        try t.secret_requests.append(gpa, .{ .request_id = id, .name = name });
+        const writer = &content.writer;
+        writer.print("{{\"action\":\"request\",\"name\":\"{s}\",\"request_id\":\"{s}\",\"requesting_device_id\":", .{ name, id }) catch return error.OutOfMemory;
+        json.writeString(writer, m.device_id) catch return error.OutOfMemory;
+        writer.writeByte('}') catch return error.OutOfMemory;
         try sendToDevice(client, "m.secret.request", m.user_id, "*", content.written());
     }
 }
@@ -654,13 +681,15 @@ fn answerSecretRequest(client: *Client, m: *Machine, sender: []const u8, content
 /// Takes a secret a device of this user sent, for a request of this
 /// device, when the device is verified.
 fn receiveSecret(client: *Client, m: *Machine, sender: []const u8, sender_key: [32]u8, content: []const u8, arena: Allocator) !void {
-    const t = &m.trust;
+    const store = &client.store;
     if (!std.mem.eql(u8, sender, m.user_id)) return;
     const request_id = (try json.findString(content, &.{"request_id"}, arena)) orelse return;
-    const index = for (t.secret_requests.items, 0..) |r, i| {
-        if (std.mem.eql(u8, &r.request_id, request_id)) break i;
+    if (request_id.len != 16) return;
+    const request_key = secretRequestKey(request_id[0..16]);
+    const asked = (try store.getValue(arena, &request_key)) orelse return;
+    const name = for (secret_names) |n| {
+        if (std.mem.eql(u8, n, asked)) break n;
     } else return;
-    const name = t.secret_requests.items[index].name;
     const device = (try m.findDevice(&client.store, m.user_id, sender_key)) orelse return;
     if (try Trust.deviceTrust(m, &client.store, m.user_id, device.device_id) != .verified) {
         log.warn("an unverified device sent {s}; it is ignored", .{name});
@@ -677,8 +706,8 @@ fn receiveSecret(client: *Client, m: *Machine, sender: []const u8, sender_key: [
         },
         else => return err,
     };
+    try store.deleteValue(&request_key);
     try client.commit();
-    _ = t.secret_requests.swapRemove(index);
     // A device that now holds the self-signing key vouches for itself.
     if (std.mem.eql(u8, name, cross_signing.Usage.self_signing.secretName())) {
         signOwnDevice(client, m, m.device_id) catch |err| log.warn("could not sign this device: {t}", .{err});
