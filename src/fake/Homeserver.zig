@@ -16,6 +16,7 @@ const Io = std.Io;
 const http = std.http;
 const World = @import("World.zig");
 const Bots = @import("Bots.zig");
+const trust = @import("trust.zig");
 
 gpa: Allocator,
 io: Io,
@@ -304,6 +305,7 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/sync")) return hs.handleSync(request, target, s, response, scratch);
+    if (try hs.handleTrust(request, s, path, target.query, body, response)) return;
     if (std.mem.startsWith(u8, path, "/_matrix/client/v3/keys/")) {
         return hs.handleKeys(request, s, path["/_matrix/client/v3/keys/".len..], body, response);
     }
@@ -558,7 +560,11 @@ fn handleKeys(hs: *Homeserver, request: *http.Server.Request, session: World.Ses
                 try w.writeByte('}');
             }
         }
-        try w.writeAll("},\"failures\":{}}");
+        try w.writeByte('}');
+        var users: std.ArrayList([]const u8) = .empty;
+        if (wanted == .object) try users.appendSlice(arena, wanted.object.keys());
+        try trust.writeQuerySections(world, arena, session.user_id, users.items, w);
+        try w.writeAll(",\"failures\":{}}");
         return respond(request, response.written(), .ok);
     }
     if (std.mem.eql(u8, action, "claim")) {
@@ -595,6 +601,20 @@ fn handleKeys(hs: *Homeserver, request: *http.Server.Request, session: World.Ses
         return respond(request, response.written(), .ok);
     }
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized keys request");
+}
+
+/// Answers a request of cross-signing, account data or key backup, which
+/// `trust.zig` serves, and returns whether it was one.
+fn handleTrust(hs: *Homeserver, request: *http.Server.Request, session: World.Session, path: []const u8, query: []const u8, body: []const u8, response: *Io.Writer.Allocating) HandleError!bool {
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    response.clearRetainingCapacity();
+    const world = hs.lock();
+    const answer = trust.handle(world, arena_state.allocator(), session.user_id, request.head.method, path, query, body, &response.writer);
+    hs.unlock();
+    const a = (try answer) orelse return false;
+    if (a.errcode) |code| try respondError(request, a.status, code, a.message) else try respond(request, response.written(), a.status);
+    return true;
 }
 
 /// `PUT /sendToDevice/{type}/{txn}`: queues each message for its device.

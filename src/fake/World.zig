@@ -29,6 +29,12 @@ media: std.ArrayList(Media) = .empty,
 account_data: std.ArrayList(AccountData) = .empty,
 /// The time of position 0, in milliseconds since the epoch.
 ts_base: i64 = 1_700_000_000_000,
+/// The clock that dates new events, for a client that checks how old an
+/// event is, as one does a verification request; null dates each by its
+/// position after `ts_base`.
+clock: ?std.Io = null,
+/// Cross-signing keys, signatures and key backups (`trust.zig`).
+trust: @import("trust.zig").State = .{},
 session_counter: u32 = 0,
 /// The devices that uploaded keys, in the order they first did.
 devices: std.ArrayList(*Device) = .empty,
@@ -160,6 +166,7 @@ pub fn deinit(world: *World) void {
     world.held_to_device.deinit(gpa);
     world.key_changes.deinit(gpa);
     world.to_device_transactions.deinit(gpa);
+    world.trust.deinit(gpa);
     world.arena.deinit();
     world.* = undefined;
 }
@@ -246,7 +253,8 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
     world.stream += 1;
     const pos = world.stream;
     const id = try world.eventId(pos);
-    const head = try world.renderHead(id, new.type, new.sender, new.state_key, world.ts_base + @as(i64, @intCast(pos)) * 1000, new.content, new.redacts);
+    const ts = if (world.clock) |io| std.Io.Clock.real.now(io).toMilliseconds() else world.ts_base + @as(i64, @intCast(pos)) * 1000;
+    const head = try world.renderHead(id, new.type, new.sender, new.state_key, ts, new.content, new.redacts);
     try room.events.append(world.gpa, .{
         .pos = pos,
         .id = id,

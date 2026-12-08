@@ -4,11 +4,14 @@
 //!
 //!     matrix-fake [--port N] [--world small|bench|bench-e2ee] [--rooms N]
 //!                 [--messages N] [--deep-messages N] [--members N] [--log]
+//!                 [--real-time]
 //!
 //! The small world is the tests' (alice, password "wonderland"). The bench
 //! world is the benchmark's, 500 rooms by default, and the bench-e2ee world
 //! the encryption benchmark's, 50 encrypted rooms by default, whose other
 //! users' devices are `fake.Bots`. `--log` prints each request.
+//! `--real-time` dates new events by the clock, as a client that checks a
+//! verification request's age needs.
 
 const std = @import("std");
 const fake = @import("fake");
@@ -23,11 +26,16 @@ pub fn main(init: std.process.Init) !void {
     var options: fake.World.BenchOptions = .{};
     var e2ee_options: fake.Bots.Options = .{};
     var is_logging = false;
+    var is_real_time = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--log")) {
             is_logging = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--real-time")) {
+            is_real_time = true;
             continue;
         }
         if (i + 1 == args.len) usage(args[0]);
@@ -65,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
         },
     };
     defer world.deinit();
+    if (is_real_time) world.clock = io;
     const hs = try fake.Homeserver.start(gpa, io, &world, port);
     defer hs.stop();
     if (kind == .@"bench-e2ee") hs.bots = &bots;
@@ -79,5 +88,5 @@ pub fn main(init: std.process.Init) !void {
 }
 
 fn usage(argv0: []const u8) noreturn {
-    std.process.fatal("usage: {s} [--port N] [--world small|bench|bench-e2ee] [--rooms N] [--messages N] [--deep-messages N] [--members N] [--log]", .{argv0});
+    std.process.fatal("usage: {s} [--port N] [--world small|bench|bench-e2ee] [--rooms N] [--messages N] [--deep-messages N] [--members N] [--log] [--real-time]", .{argv0});
 }
