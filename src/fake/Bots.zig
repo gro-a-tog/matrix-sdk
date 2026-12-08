@@ -88,9 +88,7 @@ pub fn addDevice(bots: *Bots, world: *World, io: Io, user_id: []const u8, device
     defer signed.deinit();
     // Each object is written in canonical form, so that what is signed
     // is the object without its signatures.
-    try unsigned.writer.print("{{\"algorithms\":[\"" ++ olm_algorithm ++ "\",\"" ++ megolm_algorithm ++ "\"],\"device_id\":\"{s}\",\"keys\":{{\"curve25519:{s}\":\"{s}\",\"ed25519:{s}\":\"{s}\"}},\"user_id\":\"{s}\"}}", .{
-        device_id, device_id, &d.curve25519, device_id, &d.ed25519, user_id,
-    });
+    try writeDeviceObject(&unsigned.writer, d);
     try writeSigned(&signed.writer, d, unsigned.written());
     try world.setDeviceKeys(server_device, signed.written());
 
@@ -334,6 +332,99 @@ fn decodeKey(text: []const u8) ?[32]u8 {
 fn writeBase64(w: *Writer, bytes: []const u8) Writer.Error!void {
     const out = try w.writableSlice(olm.base64.encodedLength(bytes.len));
     _ = olm.base64.encode(out, bytes);
+}
+
+// Cross-signing.
+
+/// Gives each user who has a device here a cross-signing identity, as
+/// their clients would have made: a master key, a self-signing key and a
+/// user-signing key, each of the last two signed by the master key, and
+/// each of the user's devices signed by the self-signing key. The keys go
+/// into the world's `trust` state, which `/keys/query` reads.
+pub fn crossSign(bots: *Bots, world: *World, io: Io) !void {
+    const gpa = bots.gpa;
+    const keep = world.arena.allocator();
+    var object: Writer.Allocating = .init(gpa);
+    defer object.deinit();
+    var signed: Writer.Allocating = .init(gpa);
+    defer signed.deinit();
+    for (bots.devices.items, 0..) |d, i| {
+        // Each user once, at their first device.
+        const is_first = for (bots.devices.items[0..i]) |e| {
+            if (std.mem.eql(u8, e.user_id, d.user_id)) break false;
+        } else true;
+        if (!is_first) continue;
+        const master: Ed25519.KeyPair = .generate(io);
+        const self_signing: Ed25519.KeyPair = .generate(io);
+        const user_signing: Ed25519.KeyPair = .generate(io);
+        const master_name = encodeKey(master.public_key.toBytes());
+
+        object.clearRetainingCapacity();
+        try writeCrossSigningKey(&object.writer, d.user_id, "master", master);
+        const master_json = try keep.dupe(u8, object.written());
+        object.clearRetainingCapacity();
+        try writeCrossSigningKey(&object.writer, d.user_id, "self_signing", self_signing);
+        signed.clearRetainingCapacity();
+        try writeSignedBy(&signed.writer, object.written(), d.user_id, master, &master_name);
+        const self_signing_json = try keep.dupe(u8, signed.written());
+        object.clearRetainingCapacity();
+        try writeCrossSigningKey(&object.writer, d.user_id, "user_signing", user_signing);
+        signed.clearRetainingCapacity();
+        try writeSignedBy(&signed.writer, object.written(), d.user_id, master, &master_name);
+        const user_signing_json = try keep.dupe(u8, signed.written());
+        try world.trust.identities.append(world.gpa, .{
+            .user_id = d.user_id,
+            .master = master_json,
+            .self_signing = self_signing_json,
+            .user_signing = user_signing_json,
+        });
+
+        const self_signing_name = encodeKey(self_signing.public_key.toBytes());
+        for (bots.devices.items[i..]) |e| {
+            if (!std.mem.eql(u8, e.user_id, d.user_id)) continue;
+            object.clearRetainingCapacity();
+            try writeDeviceObject(&object.writer, e);
+            signed.clearRetainingCapacity();
+            try writeSigned(&signed.writer, e, object.written());
+            // The device's own signature, and then the self-signing key's
+            // beside it in the user's object of signatures.
+            const text = signed.written();
+            const at = text.len - 3;
+            var with_both: Writer.Allocating = .init(gpa);
+            defer with_both.deinit();
+            try with_both.writer.writeAll(text[0..at]);
+            try with_both.writer.print(",\"ed25519:{s}\":\"", .{&self_signing_name});
+            try writeBase64(&with_both.writer, &(try self_signing.sign(object.written(), null)).toBytes());
+            try with_both.writer.writeAll("\"}}}");
+            try world.setDeviceKeys(try world.getDevice(e.user_id, e.device_id), with_both.written());
+        }
+    }
+}
+
+const Ed25519 = std.crypto.sign.Ed25519;
+
+/// Writes the canonical object of the cross-signing key `key` of
+/// `user_id` for `usage`, without signatures.
+fn writeCrossSigningKey(w: *Writer, user_id: []const u8, usage: []const u8, key: Ed25519.KeyPair) Writer.Error!void {
+    const name = encodeKey(key.public_key.toBytes());
+    try w.print("{{\"keys\":{{\"ed25519:{s}\":\"{s}\"}},\"usage\":[\"{s}\"],\"user_id\":\"{s}\"}}", .{ &name, &name, usage, user_id });
+}
+
+/// Writes the canonical object `unsigned` with the signature of `signer`,
+/// whose public key in base64 is `signer_name`, as its last member.
+fn writeSignedBy(w: *Writer, unsigned: []const u8, user_id: []const u8, signer: Ed25519.KeyPair, signer_name: []const u8) !void {
+    try w.writeAll(unsigned[0 .. unsigned.len - 1]);
+    try w.print(",\"signatures\":{{\"{s}\":{{\"ed25519:{s}\":\"", .{ user_id, signer_name });
+    try writeBase64(w, &(try signer.sign(unsigned, null)).toBytes());
+    try w.writeAll("\"}}}");
+}
+
+/// Writes the canonical object of `d`'s device keys, without signatures,
+/// as `addDevice` uploads it.
+fn writeDeviceObject(w: *Writer, d: *const Device) Writer.Error!void {
+    try w.print("{{\"algorithms\":[\"" ++ olm_algorithm ++ "\",\"" ++ megolm_algorithm ++ "\"],\"device_id\":\"{s}\",\"keys\":{{\"curve25519:{s}\":\"{s}\",\"ed25519:{s}\":\"{s}\"}},\"user_id\":\"{s}\"}}", .{
+        d.device_id, d.device_id, &d.curve25519, d.device_id, &d.ed25519, d.user_id,
+    });
 }
 
 /// The sizes of the encrypted benchmark world.

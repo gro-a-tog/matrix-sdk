@@ -12,7 +12,12 @@
 # benchmark instead, in the fake's world of 50 encrypted rooms (100 events
 # of each in the first sync, 5,000 in all, and their room keys; 1,200 in
 # !room0 to page back and decrypt; a crowd of 50 devices in !room1 to send
-# 100 messages to). Each side's lines go to OUT/results.txt with its name
+# 100 messages to); bench-trust runs the benchmark of trust, in that
+# world with 20 writers in each room, whose 1,000 room keys come to the
+# device, and with a cross-signing identity for each other user: the
+# first sync, a backup of the room keys and its restore on a second
+# device, and a verification by emoji between the two devices. Each
+# side's lines go to OUT/results.txt with its name
 # and round in front; `uptime` goes before and after the rounds, and the
 # rival's version beside them. bench/summarize.py prints the table.
 #
@@ -39,6 +44,7 @@ world=${3:-bench}
 case $world in
 bench) sync=sync open=open ;;
 bench-e2ee) sync=e2ee open=e2ee-open ;;
+bench-trust) sync=trust open= ;;
 *) echo "unknown world $world" >&2; exit 2 ;;
 esac
 mkdir -p "$out"
@@ -73,7 +79,11 @@ run_side() {
         program=$rival
     fi
     "$program" "$sync" "$url" "$dir" > "$dir/sync.txt"
-    "$program" "$open" "$dir" > "$dir/open.txt"
+    if [ -n "$open" ]; then
+        "$program" "$open" "$dir" > "$dir/open.txt"
+    else
+        : > "$dir/open.txt"
+    fi
     : > "$dir/push.txt"
     : > "$dir/media.txt"
     if [ "$world" = bench ]; then
@@ -86,7 +96,7 @@ run_side() {
     wait "$fake" 2>/dev/null || true
     sed "s/^/side=$side round=$round /" "$dir/sync.txt" "$dir/open.txt" "$dir/push.txt" "$dir/media.txt" >> "$results"
     # The stores and files are big, and only the numbers are evidence.
-    rm -rf "$dir"/rust* "$dir"/zig.db* "$dir"/media.db* "$dir"/attachment.*
+    rm -rf "$dir"/rust* "$dir"/zig.db* "$dir"/zig2.db* "$dir"/media.db* "$dir"/attachment.*
 }
 
 round=1

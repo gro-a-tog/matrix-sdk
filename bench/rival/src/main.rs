@@ -6,6 +6,8 @@
 //!     rival open DIR       opening from the store left by `sync`
 //!     rival e2ee URL DIR   the same in encrypted rooms, and sending
 //!     rival e2ee-open DIR  opening from the store left by `e2ee`
+//!     rival trust URL DIR  a first sync among cross-signed users, a backup of 1,000
+//!                          room keys and its restore, and a verification by emoji
 //!     rival interop URL DIR
 //!                          bob in the small world's encrypted vault: sends a
 //!                          message, then waits for alice's and decrypts it
@@ -64,6 +66,7 @@ use matrix_sdk::store::RoomLoadSettings;
 use matrix_sdk::Client;
 use std::sync::{Arc, Mutex};
 use matrix_sdk::encryption::verification::{SasVerification, Verification, VerificationRequest};
+use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::uiaa;
 use matrix_sdk::ruma::events::key::verification::request::ToDeviceKeyVerificationRequestEvent;
@@ -644,6 +647,153 @@ fn print_sas(sas: &SasVerification) {
     say(&format!("decimals: {a} {b} {c}"));
 }
 
+/// Makes the user's cross-signing keys, proving who the user is with the
+/// password when the server asks, as matrix-sdk's documentation of
+/// `bootstrap_cross_signing` shows.
+async fn bootstrap(client: &Client, user: &str, password: &str) -> matrix_sdk::Result<()> {
+    if let Err(e) = client.encryption().bootstrap_cross_signing(None).await {
+        let Some(response) = e.as_uiaa_response() else { return Err(e) };
+        let mut auth = uiaa::Password::new(
+            uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user.to_owned())),
+            password.to_owned(),
+        );
+        auth.session = response.session.clone();
+        client.encryption().bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth))).await?;
+    }
+    Ok(())
+}
+
+/// What `bench/main.zig`'s `trust` measures, against the fake's
+/// bench-trust world: the first sync, among other users whose devices
+/// their cross-signing identities sign; after making the user's
+/// cross-signing keys, a backup of every room key with recovery turned on,
+/// which keeps the backup key and the private keys in secret storage; on
+/// a second device, after a sync that asks for nothing and so uploads its
+/// keys and asks for its user's, the restore, which opens secret storage
+/// with the recovery key and, with matrix-sdk's `OneShot` strategy,
+/// downloads and imports every room key at once, as ours does; and a
+/// verification by emoji between the two devices, from the second's
+/// request to both sides' done, each side syncing in turn and acting as
+/// soon as its flow allows.
+async fn trust(counter: &Counter, url: &str, dir: &Path) -> matrix_sdk::Result<()> {
+    let alice = UserId::parse("@alice:fake.local").unwrap();
+    let first = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    first.matrix_auth().login_username("alice", "wonderland").send().await?;
+    let nothing = SyncSettings::default().filter(Filter::FilterDefinition(FilterDefinition::ignore_all())).timeout(Duration::ZERO);
+    first.sync_once(nothing.clone()).await?;
+    let room_keys = fake_count(url, "POST", "/_fake/share-room-keys?user=%40alice%3Afake.local");
+    assert!(room_keys > 0);
+    let mut filter = FilterDefinition::with_lazy_loading();
+    filter.room.timeline.limit = Some(UInt::from(100u32));
+    let settings = SyncSettings::default()
+        .filter(Filter::FilterDefinition(filter))
+        .timeout(Duration::ZERO)
+        .token(SyncToken::NoToken);
+    let start = mark(counter);
+    let response = first.sync_once(settings).await?;
+    let events: usize = response.rooms.joined.values().map(|r| r.timeline.events.len()).sum();
+    let decrypted: usize = response
+        .rooms
+        .joined
+        .values()
+        .map(|r| r.timeline.events.iter().filter(|e| e.encryption_info().is_some()).count())
+        .sum();
+    report(
+        counter,
+        "initial_sync",
+        start,
+        format!("rooms={} events={events} decrypted={decrypted} room_keys={room_keys}", response.rooms.joined.len()),
+    );
+
+    bootstrap(&first, "alice", "wonderland").await?;
+    let start = mark(counter);
+    let recovery_key = first.encryption().recovery().enable().wait_for_backups_to_upload().await.unwrap_or_else(|e| {
+        eprintln!("could not turn on recovery: {e}");
+        std::process::exit(1);
+    });
+    let backed_up = fake_count(url, "GET", "/_fake/backup-count?user=%40alice%3Afake.local");
+    report(counter, "backup", start, format!("keys={backed_up}"));
+
+    let mut encryption = EncryptionSettings::default();
+    encryption.backup_download_strategy = BackupDownloadStrategy::OneShot;
+    let second = Client::builder()
+        .homeserver_url(url)
+        .sqlite_store(dir.join("rust2"), None)
+        .with_encryption_settings(encryption)
+        .build()
+        .await
+        .unwrap();
+    second.matrix_auth().login_username("alice", "wonderland").send().await?;
+    second.sync_once(nothing).await?;
+    let start = mark(counter);
+    second.encryption().recovery().recover(&recovery_key).await.unwrap_or_else(|e| {
+        eprintln!("could not recover: {e}");
+        std::process::exit(1);
+    });
+    report(counter, "restore", start, format!("keys={backed_up}"));
+
+    // Each device learns of the other before the verification starts.
+    let quick = SyncSettings::default().timeout(Duration::ZERO);
+    second.sync_once(quick.clone()).await?;
+    first.sync_once(quick.clone()).await?;
+    let start = mark(counter);
+    let first_device = second.encryption().get_device(&alice, first.device_id().unwrap()).await?.expect("the first device");
+    let r2 = first_device.request_verification().await?;
+    let flow = r2.flow_id().to_owned();
+    let mut r1: Option<VerificationRequest> = None;
+    let mut sas1: Option<SasVerification> = None;
+    let mut sas2: Option<SasVerification> = None;
+    let (mut confirmed1, mut confirmed2) = (false, false);
+    let mut syncs = 0;
+    loop {
+        if sas1.as_ref().is_some_and(|s| s.is_done()) && sas2.as_ref().is_some_and(|s| s.is_done()) {
+            break;
+        }
+        if syncs > 100 || r2.is_cancelled() {
+            eprintln!(
+                "the verification is stuck: request {:?}, first {:?} {:?}, second {:?}",
+                r2.state(),
+                r1.as_ref().map(|r| r.state()),
+                sas1.as_ref().map(|s| s.state()),
+                sas2.as_ref().map(|s| s.state())
+            );
+            std::process::exit(1);
+        }
+        syncs += 2;
+        first.sync_once(quick.clone()).await?;
+        if r1.is_none() {
+            if let Some(r) = first.encryption().get_verification_request(&alice, &flow).await {
+                r.accept().await?;
+                r1 = Some(r);
+            }
+        }
+        if sas1.is_none() {
+            if let Some(Verification::SasV1(s)) = first.encryption().get_verification(&alice, &flow).await {
+                s.accept().await?;
+                sas1 = Some(s);
+            }
+        }
+        if let Some(s) = &sas1 {
+            if s.can_be_presented() && !confirmed1 {
+                s.confirm().await?;
+                confirmed1 = true;
+            }
+        }
+        second.sync_once(quick.clone()).await?;
+        if sas2.is_none() && r2.is_ready() {
+            sas2 = r2.start_sas().await?;
+        }
+        if let Some(s) = &sas2 {
+            if s.can_be_presented() && !confirmed2 {
+                s.confirm().await?;
+                confirmed2 = true;
+            }
+        }
+    }
+    report(counter, "verification", start, format!("syncs={syncs}"));
+    Ok(())
+}
+
 /// A device of USER in the small world, doing a step for each line on
 /// stdin, beside `.audit/probes/sdk-trust/interop.sh`, which drives the
 /// command-line client and the fake:
@@ -700,15 +850,7 @@ async fn interop_trust(url: &str, dir: &Path, user: &str, password: &str) -> mat
         let deadline = Instant::now() + Duration::from_secs(120);
         match step {
             "bootstrap" => {
-                if let Err(e) = client.encryption().bootstrap_cross_signing(None).await {
-                    let Some(response) = e.as_uiaa_response() else { return Err(e) };
-                    let mut auth = uiaa::Password::new(
-                        uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user.to_owned())),
-                        password.to_owned(),
-                    );
-                    auth.session = response.session.clone();
-                    client.encryption().bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth))).await?;
-                }
+                bootstrap(&client, user, password).await?;
                 let own = client.user_id().unwrap().to_owned();
                 print_trust(&client, &name, &own).await?;
                 say(&format!("{name} made its cross-signing keys"));
@@ -882,6 +1024,7 @@ fn main() {
             Some("sync") if args.len() == 4 => sync(&counter, &args[2], Path::new(&args[3])).await,
             Some("open") | Some("e2ee-open") if args.len() == 3 => open(&counter, Path::new(&args[2])).await,
             Some("e2ee") if args.len() == 4 => e2ee(&counter, &args[2], Path::new(&args[3])).await,
+            Some("trust") if args.len() == 4 => trust(&counter, &args[2], Path::new(&args[3])).await,
             Some("interop") if args.len() == 4 => interop(&args[2], Path::new(&args[3])).await,
             Some("interop-late") if args.len() == 4 => interop_late(&args[2], Path::new(&args[3])).await,
             Some("push") if args.len() == 4 => push(&counter, &args[2], Path::new(&args[3])).await,
@@ -892,7 +1035,7 @@ fn main() {
             Some("interop-trust") if args.len() == 6 => interop_trust(&args[2], Path::new(&args[3]), &args[4], &args[5]).await,
             _ => {
                 eprintln!(
-                    "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | interop URL DIR | interop-late URL DIR \
+                    "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | trust URL DIR | interop URL DIR | interop-late URL DIR \
                      | push URL DIR | media URL DIR | push-decisions URL DIR | interop-media-send URL DIR | interop-media-read URL DIR \
                      | interop-trust URL DIR USER PASSWORD",
                     args[0]
