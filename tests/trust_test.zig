@@ -268,12 +268,12 @@ test "a cancelled verification ends with m.user" {
     _ = try a1.sync(.{});
     const v1 = newest(&a1);
     try a1.cancelVerification(v1);
-    try expectEqual(Verification.CancelCode.user, v1.cancel_code.?);
+    try expectEqual(@as(?Verification.CancelCode, .user), v1.cancel_code);
     try expect(v1.is_cancelled_by_us);
     const changes = try a2.sync(.{});
     try expect(changes.has_verifications);
     try expectEqual(Verification.State.cancelled, v2.state);
-    try expectEqual(Verification.CancelCode.user, v2.cancel_code.?);
+    try expectEqual(@as(?Verification.CancelCode, .user), v2.cancel_code);
     try expect(!v2.is_cancelled_by_us);
 }
 
@@ -292,9 +292,9 @@ test "a verification that waits too long ends with m.timeout" {
     // Eleven minutes pass on a1 with no answer.
     a1.crypto.?.trust.now_offset_ms = 11 * 60 * 1000;
     _ = try a1.sync(.{});
-    try expectEqual(Verification.CancelCode.timeout, v1.cancel_code.?);
+    try expectEqual(@as(?Verification.CancelCode, .timeout), v1.cancel_code);
     _ = try a2.sync(.{});
-    try expectEqual(Verification.CancelCode.timeout, v2.cancel_code.?);
+    try expectEqual(@as(?Verification.CancelCode, .timeout), v2.cancel_code);
 }
 
 /// Changes the MAC of the key ids in the newest `m.key.verification.mac`
@@ -339,10 +339,10 @@ test "a verification whose MAC does not match ends with m.key_mismatch" {
     try tamperMac(s);
     _ = try a1.sync(.{});
     try a1.confirmSas(v1);
-    try expectEqual(Verification.CancelCode.key_mismatch, v1.cancel_code.?);
+    try expectEqual(@as(?Verification.CancelCode, .key_mismatch), v1.cancel_code);
     try expect(v1.verified_device == null);
     _ = try a2.sync(.{});
-    try expectEqual(Verification.CancelCode.key_mismatch, v2.cancel_code.?);
+    try expectEqual(@as(?Verification.CancelCode, .key_mismatch), v2.cancel_code);
     try expectEqual(DeviceTrust.unverified, try a1.deviceTrust(alice, a2.device_id.?));
 }
 
