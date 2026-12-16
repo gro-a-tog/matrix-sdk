@@ -9,6 +9,8 @@
 //!     matrix-bench media URL DIR        a cached thumbnail, and 10 MiB encrypted up and down
 //!     matrix-bench trust URL DIR        a first sync among cross-signed users, a backup of
 //!                                       1,000 room keys and its restore, and a verification
+//!     matrix-bench rooms URL DIR        an encrypted room made for ten and its first message,
+//!                                       and a join of a room of 1,000 members
 //!
 //! and, as no measure, the steps of `.audit/probes/sdk-media/interop.sh`:
 //!
@@ -53,6 +55,15 @@
 //! from the second device's request to both sides' done, each side
 //! syncing in turn and acting as soon as its flow allows.
 //!
+//! `rooms` runs against the fake's bench-rooms world. After logging in
+//! and a first sync, it measures making an encrypted room that invites
+//! ten users and sending its first message, which shares the room's key
+//! with their twenty devices: the members asked for, their devices'
+//! keys queried and one-time keys claimed, twenty Olm messages, and the
+//! message itself. Then it measures joining the public room of 1,000
+//! members by its alias, with the sync that brings the room, as a room
+//! list needs it.
+//!
 //! It prints one line for each measure:
 //!
 //!     <measure> wall_ns=<n> instructions=<n> rss_kib=<n> hwm_kib=<n> <detail>
@@ -85,6 +96,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 3 and (std.mem.eql(u8, args[1], "open") or std.mem.eql(u8, args[1], "e2ee-open"))) return bench.open(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "e2ee")) return bench.e2ee(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "trust")) return bench.trust(args[2], args[3]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "rooms")) return bench.createAndJoin(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "push")) return bench.evaluatePush(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "media")) return bench.media(args[2], args[3]);
     if (args.len == 3 and std.mem.eql(u8, args[1], "push-defaults")) return bench.writePushDefaults(args[2]);
@@ -92,7 +104,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-login")) return bench.interopLogin(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-media")) return bench.interopMedia(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-rooms")) return bench.interopRooms(args[2], args[3]);
-    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | push URL DIR | media URL DIR" ++
+    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | rooms URL DIR | push URL DIR | media URL DIR" ++
         " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR | interop-rooms URL DIR", .{args[0]});
 }
 
@@ -263,6 +275,29 @@ const Bench = struct {
         var body_buffer: [64]u8 = undefined;
         for (0..100) |i| _ = try client.sendText(crowd, try std.mem.print(&body_buffer, "message {d} to the crowd", .{i}), .{});
         try b.report("send_100", start, "sent=100", .{});
+        try b.out.print("to_device count={d}\n", .{try b.fetchCount(url, "/_fake/to-device-count?sender=%40alice%3Afake.local")});
+    }
+
+    fn createAndJoin(b: Bench, url: []const u8, dir: []const u8) !void {
+        var path_buffer: [512]u8 = undefined;
+        const path = try b.storePath(dir, &path_buffer);
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .timeline_limit = 100, .pickle_key = pickle_key });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+
+        var names: [10][32]u8 = undefined;
+        var invitees: [10][]const u8 = undefined;
+        for (&invitees, &names, 0..) |*id, *name, i| id.* = try std.mem.print(name, "@invitee{d}:fake.local", .{i});
+        var start = try b.mark();
+        const room = try client.createRoom(.{ .name = "Ten of us", .invite = &invitees });
+        _ = try client.sendText(room, "the first message", .{});
+        try b.report("create_room_send", start, "invited={d}", .{invitees.len});
+
+        start = try b.mark();
+        const crowd = try client.join("#crowd:fake.local", .{});
+        _ = try client.sync(.{});
+        try b.report("join_1000", start, "members={d} events={d}", .{ crowd.joined_member_count, crowd.timeline.len() });
         try b.out.print("to_device count={d}\n", .{try b.fetchCount(url, "/_fake/to-device-count?sender=%40alice%3Afake.local")});
     }
 

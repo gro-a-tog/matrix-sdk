@@ -336,6 +336,17 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return hs.handleMedia(request, parts, target);
     };
 
+    // An alias resolves with no access token, as the spec allows, and
+    // matrix-rust-sdk asks it so before it joins by an alias.
+    if (method == .GET) if (segments(path, "/_matrix/client/v3/directory/room/", &seg_out, &seg_buffer)) |parts| {
+        if (parts.len != 1) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
+        hs.mutex.lockUncancelable(io);
+        defer hs.mutex.unlock(io);
+        const room = hs.world.findAlias(parts[0]) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Room alias not found");
+        try w.print("{{\"room_id\":\"{s}\",\"servers\":[\"fake.local\"]}}", .{room.id});
+        return respond(request, response.written(), .ok);
+    };
+
     // Everything else needs a session.
     hs.mutex.lockUncancelable(io);
     const session = if (token) |t| hs.world.findSession(t) else null;

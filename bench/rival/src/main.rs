@@ -8,6 +8,8 @@
 //!     rival e2ee-open DIR  opening from the store left by `e2ee`
 //!     rival trust URL DIR  a first sync among cross-signed users, a backup of 1,000
 //!                          room keys and its restore, and a verification by emoji
+//!     rival rooms URL DIR  an encrypted room made for ten and its first message,
+//!                          and a join of a room of 1,000 members
 //!     rival interop URL DIR
 //!                          bob in the small world's encrypted vault: sends a
 //!                          message, then waits for alice's and decrypts it
@@ -487,6 +489,41 @@ async fn interop_rooms(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// The rooms benchmark, as `bench/main.zig` runs it: an encrypted room
+/// made for ten invitees and its first message, which shares the room's key
+/// with their twenty devices; then a join of the public room of 1,000
+/// members by its alias, with the sync that brings it.
+async fn rooms(counter: &Counter, url: &str, dir: &Path) -> matrix_sdk::Result<()> {
+    use matrix_sdk::ruma::api::client::room::create_room;
+    use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+    use matrix_sdk::ruma::events::InitialStateEvent;
+    let client = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    client.matrix_auth().login_username("alice", "wonderland").send().await?;
+    let settings = first_sync_settings(100);
+    client.sync_once(settings.clone()).await?;
+
+    let invitees: Vec<OwnedUserId> = (0..10).map(|i| UserId::parse(format!("@invitee{i}:fake.local")).unwrap()).collect();
+    let start = mark(counter);
+    let mut request = create_room::v3::Request::new();
+    request.name = Some("Ten of us".to_string());
+    request.invite = invitees.clone();
+    request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
+    request.initial_state =
+        vec![InitialStateEvent::with_empty_state_key(RoomEncryptionEventContent::with_recommended_defaults()).to_raw_any()];
+    let room = client.create_room(request).await?;
+    room.send(RoomMessageEventContent::text_plain("the first message")).await?;
+    report(counter, "create_room_send", start, format!("invited={}", invitees.len()));
+
+    let start = mark(counter);
+    let alias = matrix_sdk::ruma::RoomOrAliasId::parse("#crowd:fake.local").unwrap();
+    let crowd = client.join_room_by_id_or_alias(&alias, &[]).await?;
+    let response = client.sync_once(settings).await?;
+    let events = response.rooms.joined.get(crowd.room_id()).map_or(0, |r| r.timeline.events.len());
+    report(counter, "join_1000", start, format!("members={} events={events}", crowd.joined_members_count()));
+    println!("to_device count={}", fake_count(url, "GET", "/_fake/to-device-count?sender=%40alice%3Afake.local"));
     Ok(())
 }
 
@@ -1128,6 +1165,7 @@ fn main() {
             Some("open") | Some("e2ee-open") if args.len() == 3 => open(&counter, Path::new(&args[2])).await,
             Some("e2ee") if args.len() == 4 => e2ee(&counter, &args[2], Path::new(&args[3])).await,
             Some("trust") if args.len() == 4 => trust(&counter, &args[2], Path::new(&args[3])).await,
+            Some("rooms") if args.len() == 4 => rooms(&counter, &args[2], Path::new(&args[3])).await,
             Some("interop") if args.len() == 4 => interop(&args[2], Path::new(&args[3])).await,
             Some("interop-late") if args.len() == 4 => interop_late(&args[2], Path::new(&args[3])).await,
             Some("push") if args.len() == 4 => push(&counter, &args[2], Path::new(&args[3])).await,
@@ -1139,7 +1177,7 @@ fn main() {
             Some("interop-rooms") if args.len() == 4 => interop_rooms(&args[2], Path::new(&args[3])).await,
             _ => {
                 eprintln!(
-                    "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | trust URL DIR | interop URL DIR | interop-late URL DIR \
+                    "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | trust URL DIR | rooms URL DIR | interop URL DIR | interop-late URL DIR \
                      | push URL DIR | media URL DIR | push-decisions URL DIR | interop-media-send URL DIR | interop-media-read URL DIR \
                      | interop-trust URL DIR USER PASSWORD | interop-rooms URL DIR",
                     args[0]
