@@ -52,6 +52,10 @@ held_to_device: std.ArrayList(ToDevice) = .empty,
 key_changes: std.ArrayList(KeyChange) = .empty,
 /// The `/sendToDevice` transactions done, as the token and the id joined.
 to_device_transactions: std.ArrayList([]const u8) = .empty,
+/// The rooms' aliases, which `/join` takes in place of a room id.
+aliases: std.ArrayList(Alias) = .empty,
+/// How many rooms `/createRoom` made, which names the next.
+created_count: u32 = 0,
 
 pub const User = struct { id: []const u8, password: []const u8 };
 
@@ -102,6 +106,9 @@ pub const Event = struct {
 
 pub const Receipt = struct { pos: u64, event_id: []const u8, user_id: []const u8, ts: i64 };
 
+/// An alias such as `#den:fake.local`, and the room it names.
+pub const Alias = struct { alias: []const u8, room: *Room };
+
 pub const Room = struct {
     id: []const u8,
     events: std.ArrayList(Event) = .empty,
@@ -114,6 +121,9 @@ pub const Room = struct {
     notification_count: u32 = 0,
     highlight_count: u32 = 0,
     unread_pos: u64 = 0,
+    /// The users who forgot the room after they left it, whose syncs no
+    /// longer name it, until they join or are invited again.
+    forgotten: std.ArrayList([]const u8) = .empty,
 
     /// The current state event of `event_type` and `state_key`.
     pub fn getState(room: *const Room, event_type: []const u8, state_key: []const u8) ?*const Event {
@@ -138,7 +148,19 @@ pub const Room = struct {
         return null;
     }
 
+    pub fn isForgotten(room: *const Room, user_id: []const u8) bool {
+        for (room.forgotten.items) |u| if (std.mem.eql(u8, u, user_id)) return true;
+        return false;
+    }
+
+    /// Whether the room's join rule lets anyone join.
+    pub fn isPublic(room: *const Room) bool {
+        const e = room.getState("m.room.join_rules", "") orelse return false;
+        return std.mem.find(u8, e.head, "\"join_rule\":\"public\"") != null;
+    }
+
     fn deinit(room: *Room, gpa: Allocator) void {
+        room.forgotten.deinit(gpa);
         room.events.deinit(gpa);
         room.state.deinit(gpa);
         room.receipts.deinit(gpa);
@@ -168,6 +190,7 @@ pub fn deinit(world: *World) void {
     world.held_to_device.deinit(gpa);
     world.key_changes.deinit(gpa);
     world.to_device_transactions.deinit(gpa);
+    world.aliases.deinit(gpa);
     world.trust.deinit(gpa);
     world.arena.deinit();
     world.* = undefined;
@@ -378,6 +401,19 @@ pub fn setTyping(world: *World, room: *Room, user_ids: []const []const u8) Alloc
     const list = try world.arena.allocator().alloc([]const u8, user_ids.len);
     for (list, user_ids) |*d, s| d.* = try world.dupe(s);
     room.typing = list;
+    room.typing_pos = world.stream;
+}
+
+/// Adds `user_id` to the users typing in `room`, or takes them out, as
+/// `PUT /rooms/{roomId}/typing/{userId}` asks. The fake keeps them typing
+/// until they say they stopped, whatever the timeout.
+pub fn setUserTyping(world: *World, room: *Room, user_id: []const u8, is_typing: bool) Allocator.Error!void {
+    const arena = world.arena.allocator();
+    var list: std.ArrayList([]const u8) = .empty;
+    for (room.typing) |u| if (!std.mem.eql(u8, u, user_id)) try list.append(arena, u);
+    if (is_typing) try list.append(arena, try world.dupe(user_id));
+    world.stream += 1;
+    room.typing = list.items;
     room.typing_pos = world.stream;
 }
 
@@ -687,6 +723,12 @@ pub fn noteToDeviceTransaction(world: *World, token: []const u8, transaction_id:
     return false;
 }
 
+/// The room that `alias` names, or null.
+pub fn findAlias(world: *const World, alias: []const u8) ?*Room {
+    for (world.aliases.items) |a| if (std.mem.eql(u8, a.alias, alias)) return a.room;
+    return null;
+}
+
 /// Whether `a` and `b` are both joined to some room.
 pub fn shareRoom(world: *const World, a: []const u8, b: []const u8) bool {
     for (world.rooms.items) |room| {
@@ -820,7 +862,9 @@ pub fn hasNews(world: *const World, session: Session, since: u64) bool {
     for (world.rooms.items) |room| {
         const membership = room.membershipOf(user_id) orelse continue;
         if (!std.mem.eql(u8, membership, "join") and !std.mem.eql(u8, membership, "invite")) {
-            // A room the user left reports the leave once.
+            // A room the user left reports the leave once, unless they
+            // forgot it.
+            if (room.isForgotten(user_id)) continue;
             const e = room.getState("m.room.member", user_id).?;
             if (e.pos > since) return true;
             continue;
@@ -879,6 +923,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
             const e = &room.events.items[i];
             const wanted = std.mem.eql(u8, e.type, "m.room.name") or std.mem.eql(u8, e.type, "m.room.avatar") or
                 std.mem.eql(u8, e.type, "m.room.create") or std.mem.eql(u8, e.type, "m.room.join_rules") or
+                std.mem.eql(u8, e.type, "m.room.encryption") or std.mem.eql(u8, e.type, "m.room.canonical_alias") or
                 (std.mem.eql(u8, e.type, "m.room.member") and std.mem.eql(u8, e.state_key.?, user_id));
             if (!wanted) continue;
             if (!first) try w.writeByte(',');
@@ -893,7 +938,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
         const membership = room.membershipOf(user_id) orelse continue;
         if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) continue;
         const member = room.getState("m.room.member", user_id).?;
-        if (member.pos <= since) continue;
+        if (member.pos <= since or room.isForgotten(user_id)) continue;
         if (!first_room) try w.writeByte(',');
         first_room = false;
         try writeString(w, room.id);
@@ -1089,12 +1134,137 @@ pub fn createRoom(world: *World, local: []const u8, creator: []const u8) Allocat
 
 pub fn join(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
     const local = user_id[1..std.mem.findScalar(u8, user_id, ':').?];
+    remember(room, user_id);
     _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", local) });
 }
 
 pub fn invite(world: *World, room: *Room, sender: []const u8, user_id: []const u8) Allocator.Error!void {
+    return world.inviteWith(room, sender, user_id, .{});
+}
+
+/// What an invite says beyond who sent it to whom.
+pub const InviteOptions = struct {
+    reason: ?[]const u8 = null,
+    /// Whether the room is a direct chat with the sender, as `/createRoom`
+    /// with `is_direct` marks its invites.
+    is_direct: bool = false,
+};
+
+pub fn inviteWith(world: *World, room: *Room, sender: []const u8, user_id: []const u8, options: InviteOptions) Allocator.Error!void {
     const local = user_id[1..std.mem.findScalar(u8, user_id, ':').?];
-    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = try world.memberContent("invite", local) });
+    var content: Writer.Allocating = .init(world.gpa);
+    defer content.deinit();
+    const w = &content.writer;
+    w.print("{{\"membership\":\"invite\",\"displayname\":\"{s}\"", .{local}) catch return error.OutOfMemory;
+    if (options.is_direct) w.writeAll(",\"is_direct\":true") catch return error.OutOfMemory;
+    if (options.reason) |r| {
+        w.writeAll(",\"reason\":") catch return error.OutOfMemory;
+        writeString(w, r) catch return error.OutOfMemory;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    remember(room, user_id);
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = content.written() });
+}
+
+/// Ends `user_id`'s membership of `room`: a leave, or the decline of an
+/// invite, with an optional reason.
+pub fn leave(world: *World, room: *Room, user_id: []const u8, reason: ?[]const u8) Allocator.Error!void {
+    var content: Writer.Allocating = .init(world.gpa);
+    defer content.deinit();
+    const w = &content.writer;
+    w.writeAll("{\"membership\":\"leave\"") catch return error.OutOfMemory;
+    if (reason) |r| {
+        w.writeAll(",\"reason\":") catch return error.OutOfMemory;
+        writeString(w, r) catch return error.OutOfMemory;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = content.written() });
+}
+
+/// Leaves `room` out of `user_id`'s syncs from now on, as `/forget` asks.
+pub fn forget(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
+    if (room.isForgotten(user_id)) return;
+    try room.forgotten.append(world.gpa, try world.dupe(user_id));
+}
+
+/// Takes `user_id` out of the users who forgot `room`, as a new membership
+/// does.
+fn remember(room: *Room, user_id: []const u8) void {
+    for (room.forgotten.items, 0..) |u, i| if (std.mem.eql(u8, u, user_id)) {
+        _ = room.forgotten.swapRemove(i);
+        return;
+    };
+}
+
+/// What `POST /createRoom` asks for, as the homeserver read it.
+pub const CreateOptions = struct {
+    preset: Preset = .private_chat,
+    name: ?[]const u8 = null,
+    topic: ?[]const u8 = null,
+    invite: []const []const u8 = &.{},
+    is_direct: bool = false,
+    /// The whole alias, such as `#den:fake.local`.
+    alias: ?[]const u8 = null,
+    room_version: []const u8 = "11",
+    /// State events after the preset's, as JSON objects of `type`,
+    /// `state_key` and `content`.
+    initial_state: []const StateEvent = &.{},
+
+    pub const Preset = enum { private_chat, trusted_private_chat, public_chat };
+    pub const StateEvent = struct { type: []const u8, state_key: []const u8, content: []const u8 };
+};
+
+/// Makes a room as `/createRoom` does, in the order the specification
+/// gives: the creation, the creator's join, the power levels, the alias,
+/// the preset's rules, `initial_state`, the name and topic, and the
+/// invites. A `trusted_private_chat` gives each invitee the creator's
+/// power. The caller checks that the alias is free.
+pub fn createRoomAs(world: *World, creator: []const u8, options: CreateOptions) Allocator.Error!*Room {
+    world.created_count += 1;
+    var local: [32]u8 = undefined;
+    const room = try world.addRoom(std.mem.print(&local, "made{d}", .{world.created_count}) catch unreachable);
+    const arena = world.arena.allocator();
+    _ = try world.addEvent(room, .{ .type = "m.room.create", .sender = creator, .state_key = "", .content = try world.print("{{\"room_version\":\"{s}\",\"creator\":\"{s}\"}}", .{ options.room_version, creator }) });
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = creator, .state_key = creator, .content = try world.memberContent("join", creator[1..std.mem.findScalar(u8, creator, ':').?]) });
+    var levels: Writer.Allocating = .init(arena);
+    levels.writer.print("{{\"users\":{{\"{s}\":100", .{creator}) catch return error.OutOfMemory;
+    if (options.preset == .trusted_private_chat) for (options.invite) |u| {
+        levels.writer.print(",\"{s}\":100", .{u}) catch return error.OutOfMemory;
+    };
+    levels.writer.writeAll("},\"users_default\":0,\"events_default\":0,\"state_default\":50,\"invite\":0}") catch return error.OutOfMemory;
+    _ = try world.addEvent(room, .{ .type = "m.room.power_levels", .sender = creator, .state_key = "", .content = levels.written() });
+    if (options.alias) |alias| {
+        const copy = try world.dupe(alias);
+        try world.aliases.append(world.gpa, .{ .alias = copy, .room = room });
+        _ = try world.addEvent(room, .{ .type = "m.room.canonical_alias", .sender = creator, .state_key = "", .content = try world.print("{{\"alias\":\"{s}\"}}", .{copy}) });
+    }
+    const is_public = options.preset == .public_chat;
+    _ = try world.addEvent(room, .{ .type = "m.room.join_rules", .sender = creator, .state_key = "", .content = if (is_public) "{\"join_rule\":\"public\"}" else "{\"join_rule\":\"invite\"}" });
+    _ = try world.addEvent(room, .{ .type = "m.room.history_visibility", .sender = creator, .state_key = "", .content = "{\"history_visibility\":\"shared\"}" });
+    _ = try world.addEvent(room, .{ .type = "m.room.guest_access", .sender = creator, .state_key = "", .content = if (is_public) "{\"guest_access\":\"forbidden\"}" else "{\"guest_access\":\"can_join\"}" });
+    for (options.initial_state) |e| _ = try world.addEvent(room, .{ .type = e.type, .sender = creator, .state_key = e.state_key, .content = e.content });
+    if (options.name) |name| {
+        var content: Writer.Allocating = .init(arena);
+        content.writer.writeAll("{\"name\":") catch return error.OutOfMemory;
+        writeString(&content.writer, name) catch return error.OutOfMemory;
+        content.writer.writeByte('}') catch return error.OutOfMemory;
+        _ = try world.addEvent(room, .{ .type = "m.room.name", .sender = creator, .state_key = "", .content = content.written() });
+    }
+    if (options.topic) |topic| {
+        var content: Writer.Allocating = .init(arena);
+        content.writer.writeAll("{\"topic\":") catch return error.OutOfMemory;
+        writeString(&content.writer, topic) catch return error.OutOfMemory;
+        content.writer.writeByte('}') catch return error.OutOfMemory;
+        _ = try world.addEvent(room, .{ .type = "m.room.topic", .sender = creator, .state_key = "", .content = content.written() });
+    }
+    for (options.invite) |u| try world.inviteWith(room, creator, u, .{ .is_direct = options.is_direct });
+    return room;
+}
+
+/// Whether the world has a user with `user_id`.
+pub fn hasUser(world: *const World, user_id: []const u8) bool {
+    for (world.users.items) |u| if (std.mem.eql(u8, u.id, user_id)) return true;
+    return false;
 }
 
 pub fn say(world: *World, room: *Room, sender: []const u8, body: []const u8) Allocator.Error!*const Event {

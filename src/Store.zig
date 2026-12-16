@@ -231,6 +231,15 @@ pub const Query = enum {
     put_backed_up,
     delete_backed_up,
     delete_every_backed_up,
+    delete_room,
+    delete_room_state,
+    delete_room_chunks,
+    delete_room_clears,
+    delete_room_events,
+    delete_room_receipts,
+    delete_room_account_data,
+    delete_room_waiting,
+    delete_room_unchecked,
 };
 
 const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
@@ -409,6 +418,17 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .put_backed_up = "INSERT OR REPLACE INTO value (key, value) VALUES ('backed_up:' || ?1, '1')",
     .delete_backed_up = "DELETE FROM value WHERE key = 'backed_up:' || ?1",
     .delete_every_backed_up = "DELETE FROM value WHERE key >= 'backed_up:' AND key < 'backed_up;'",
+    // A forgotten room's rows, each table by the room's column, which
+    // leads its key or its index where it has one.
+    .delete_room = "DELETE FROM room WHERE id = ?1",
+    .delete_room_state = "DELETE FROM state WHERE room = ?1",
+    .delete_room_chunks = "DELETE FROM chunk WHERE room = ?1",
+    .delete_room_clears = "DELETE FROM event_clear WHERE event IN (SELECT id FROM event WHERE room = ?1)",
+    .delete_room_events = "DELETE FROM event WHERE room = ?1",
+    .delete_room_receipts = "DELETE FROM receipt WHERE room = ?1",
+    .delete_room_account_data = "DELETE FROM account_data WHERE room = ?1",
+    .delete_room_waiting = "DELETE FROM waiting_session WHERE room = ?1",
+    .delete_room_unchecked = "DELETE FROM value WHERE key > 'unchecked:' AND key < 'unchecked;' AND value ->> '$[0]' = ?1",
 });
 
 /// Opens the store in the file at `path`, or a new one, or a store in
@@ -577,6 +597,22 @@ pub fn loadRooms(store: *Store, visitor: anytype) !void {
             .next_index = try s.getColumn(i64, 15),
         });
     }
+}
+
+/// Forgets the room `room` and all the store holds of it: its row, its
+/// state, its chunks and events with what they decrypted to, its receipts
+/// and account data, and the room keys from unknown devices and the
+/// sessions that its events wait for. The device's Megolm sessions stay,
+/// as matrix-rust-sdk keeps them when it forgets a room, so that the
+/// room's history reads again should the user come back to it.
+pub fn deleteRoom(store: *Store, room: i64) Error!void {
+    // What an event decrypted to goes before the event that names it.
+    const queries = [_]Query{
+        .delete_room_clears,  .delete_room_events,       .delete_room_chunks,
+        .delete_room_state,   .delete_room_receipts,     .delete_room_account_data,
+        .delete_room_waiting, .delete_room_unchecked,    .delete_room,
+    };
+    for (queries) |query| try store.run(query, .{room});
 }
 
 /// Writes the current state event of `event_type` and `state_key`.
@@ -1158,6 +1194,75 @@ test Store {
         }
     };
     try store.loadEvents(newer, 1, 10, Plain{});
+}
+
+test deleteRoom {
+    var store: Store = try .open(":memory:", .{});
+    defer store.close();
+    const row: RoomRow = .{
+        .room_id = undefined,   .membership = 2, .name = null, .topic = null, .avatar_url = null,
+        .canonical_alias = null, .encryption = null, .heroes = "[]", .joined = 0, .invited = 0,
+        .notifications = 0,     .highlights = 0, .latest_ts = 0, .chunk = 0,  .next_index = 0,
+    };
+    try store.begin();
+    for ([_]i64{ 1, 2 }, [_][]const u8{ "!gone:x", "!kept:x" }) |room, room_id| {
+        var r = row;
+        r.room_id = room_id;
+        try store.putRoom(room, r, null);
+        try store.putState(room, "m.room.member", "@a:x", "{}");
+        try store.putReceipt(room, "@a:x", "m.read", "$e", 1);
+        try store.putAccountData(room, "m.tag", "{}");
+        const chunk = try store.newChunk(room, "p");
+        const event = (try store.putEvent(room, chunk, 0, "$e", "{}", .{ .decrypted = "{}" })).?;
+        try store.putWaiting(room, "S", .{ .first_event = event, .last_event = event });
+        try store.putUnchecked("@a:x", room_id, .{ .room = room, .first_event = event, .last_event = event });
+    }
+    try store.putAccountData(0, "m.direct", "{}");
+    try store.deleteRoom(1);
+    try store.commit();
+
+    const Rooms = struct {
+        ids: *std.ArrayList(i64),
+        pub fn room(v: @This(), id: i64, _: RoomRow) !void {
+            try v.ids.append(std.testing.allocator, id);
+        }
+    };
+    var ids: std.ArrayList(i64) = .empty;
+    defer ids.deinit(std.testing.allocator);
+    try store.loadRooms(Rooms{ .ids = &ids });
+    try std.testing.expectEqualSlices(i64, &.{2}, ids.items);
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(std.testing.allocator);
+    try std.testing.expect(!try store.getState(1, "m.room.member", "@a:x", std.testing.allocator, &json));
+    try std.testing.expect(try store.getState(2, "m.room.member", "@a:x", std.testing.allocator, &json));
+    try std.testing.expectEqual(null, try store.findEvent(1, "$e", std.testing.allocator, null));
+    try std.testing.expect(try store.findEvent(2, "$e", std.testing.allocator, null) != null);
+    try std.testing.expectEqual(null, try store.getWaiting(1, "S"));
+    try std.testing.expect(try store.getWaiting(2, "S") != null);
+    // One unchecked key is left, the kept room's, and the global account
+    // data stays.
+    var count: usize = 0;
+    try store.loadUnchecked("@a:x", struct {
+        count: *usize,
+        pub fn session(v: @This(), session_id: []const u8, unchecked: Unchecked) !void {
+            try std.testing.expectEqualStrings("!kept:x", session_id);
+            try std.testing.expectEqual(@as(i64, 2), unchecked.room);
+            v.count.* += 1;
+        }
+    }{ .count = &count });
+    try std.testing.expectEqual(1, count);
+    const Data = struct {
+        count: *usize,
+        pub fn accountData(v: @This(), _: []const u8, _: []const u8) !void {
+            v.count.* += 1;
+        }
+    };
+    count = 0;
+    try store.loadAccountData(0, Data{ .count = &count });
+    try std.testing.expectEqual(1, count);
+    count = 0;
+    try store.loadAccountData(1, Data{ .count = &count });
+    try std.testing.expectEqual(0, count);
 }
 
 test "a key from a device not known yet names it on the events it decrypted, or loses them" {
