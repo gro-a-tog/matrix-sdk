@@ -418,7 +418,8 @@ typedef enum matrix_preset {
     MATRIX_PRESET_PUBLIC_CHAT = 2
 } matrix_preset;
 
-/* Whether a new room's messages are encrypted. */
+/* Whether a new room's messages are encrypted. An m.room.encryption among
+ * the options' initial_state encrypts the room whatever this says. */
 typedef enum matrix_room_encryption {
     /* Encrypted unless the preset is public, as Element does. */
     MATRIX_ROOM_ENCRYPTION_DEFAULT = 0,

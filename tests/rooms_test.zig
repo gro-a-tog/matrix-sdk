@@ -419,6 +419,40 @@ test "an encrypted room's key goes to whoever is invited or joins, and not to wh
     try expect(!try hasDecrypted(c.getRoom(room_id).?, "after carol left", arena.allocator()));
 }
 
+test "a room whose history only the joined see gives its key to no one invited" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a: Client = undefined;
+    try s.startCryptoClient(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.startCryptoClient(&b, "bob", "builder");
+    defer b.deinit();
+
+    // Alice writes before any sync brings the room's state, so the
+    // visibility she asked for counts from the room's making.
+    const invited_at = s.stream();
+    const room = try a.createRoom(.{ .name = "Members only", .invite = &.{bob}, .initial_state = &.{
+        .{ .type = "m.room.history_visibility", .content = "{\"history_visibility\":\"joined\"}" },
+    } });
+    const room_id = try gpa.dupe(u8, room.id);
+    defer gpa.free(room_id);
+    _ = try a.sendText(room, "before bob joined", .{});
+    try expect(!s.hasToDeviceFor(bob, invited_at));
+
+    _ = try b.sync(.{});
+    _ = try b.join(room_id, .{});
+    _ = try b.sync(.{});
+    try expect(!try hasDecrypted(b.getRoom(room_id).?, "before bob joined", arena.allocator()));
+
+    _ = try a.sync(.{});
+    _ = try a.sendText(a.getRoom(room_id).?, "after bob joined", .{});
+    _ = try b.sync(.{});
+    try expectEqualStrings("after bob joined", try lastDecryptedBody(b.getRoom(room_id).?, arena.allocator()));
+}
+
 test "leaving drops the room's session, so that a return starts a new one" {
     const s = try Server.start();
     defer s.stop();

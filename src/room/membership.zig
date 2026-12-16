@@ -189,7 +189,7 @@ pub const CreateOptions = struct {
 /// creation, and its first message goes out encrypted.
 pub fn createRoom(client: *Client, options: CreateOptions) !*Room {
     const gpa = client.gpa;
-    const own_encryption = ownEncryption(options.initial_state);
+    const own_encryption = ownState(options.initial_state, "m.room.encryption");
     const is_encrypted = own_encryption != null or (options.is_encrypted orelse (options.preset != .public_chat));
     _ = try client.beginUrl("/_matrix/client/v3/createRoom");
     client.payload.clearRetainingCapacity();
@@ -216,16 +216,30 @@ pub fn createRoom(client: *Client, options: CreateOptions) !*Room {
     }
     for (options.invite) |user_id| _ = try r.setMember(gpa, user_id, .invite, null, null);
     if (client.user_id) |me| _ = try r.setMember(gpa, me, .join, null, null);
-    try writeRoom(client, r);
+    {
+        try client.begin();
+        errdefer client.rollback();
+        try client.writeRoom(r, null);
+        // Whether those invited get the room's key follows the visibility
+        // of its history, as the store holds it, and a message may go out
+        // before the sync that brings the room's state.
+        if (ownState(options.initial_state, "m.room.history_visibility")) |content| {
+            client.scratch.clearRetainingCapacity();
+            const w = &client.scratch.writer;
+            w.print("{{\"type\":\"m.room.history_visibility\",\"state_key\":\"\",\"content\":{s}}}", .{content}) catch return error.OutOfMemory;
+            try client.store.putState(r.store_id, "m.room.history_visibility", "", client.scratch.written());
+        }
+        try client.commit();
+    }
     if (options.is_direct and options.invite.len != 0) try addDirect(client, options.invite, r.id);
     return r;
 }
 
-/// The content of the room's `m.room.encryption` among `initial_state`,
-/// if the caller gave one.
-fn ownEncryption(initial_state: []const StateEvent) ?[]const u8 {
+/// The content of the room's state event of `event_type` among
+/// `initial_state`, if the caller gave one.
+fn ownState(initial_state: []const StateEvent, event_type: []const u8) ?[]const u8 {
     for (initial_state) |e| {
-        if (std.mem.eql(u8, e.type, "m.room.encryption") and e.state_key.len == 0) return e.content;
+        if (std.mem.eql(u8, e.type, event_type) and e.state_key.len == 0) return e.content;
     }
     return null;
 }
@@ -257,7 +271,7 @@ fn writeCreate(w: *Io.Writer, options: CreateOptions, is_encrypted: bool) Io.Wri
         }
         try w.writeByte(']');
     }
-    const adds_encryption = is_encrypted and ownEncryption(options.initial_state) == null;
+    const adds_encryption = is_encrypted and ownState(options.initial_state, "m.room.encryption") == null;
     if (adds_encryption or options.initial_state.len != 0) {
         try w.writeAll(",\"initial_state\":[");
         if (adds_encryption) {
