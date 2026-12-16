@@ -13,7 +13,7 @@ const std = @import("std");
 pub const alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".*;
 
 comptime {
-    std.debug.assert(alphabet.len == 58);
+    std.lang.assert(alphabet.len == 58);
 }
 
 pub const Error = error{

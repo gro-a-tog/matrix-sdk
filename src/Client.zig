@@ -70,9 +70,9 @@ access_token: ?[]const u8 = null,
 /// "Bearer " and the access token, for the Authorization header.
 authorization: ?[]const u8 = null,
 /// The rooms, by room id, in the order the client learned of them.
-rooms: std.StringArrayHashMapUnmanaged(*Room) = .empty,
+rooms: std.array_hash_map.String(*Room) = .empty,
 /// The global account data, by event type, as JSON content.
-account_data: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+account_data: std.array_hash_map.String([]const u8) = .empty,
 /// The token of the latest sync, which the next one starts from.
 next_batch: std.ArrayList(u8) = .empty,
 has_next_batch: bool = false,
@@ -1555,7 +1555,7 @@ fn beginBatch(client: *Client, r: *const Room, events: []const Event) void {
 /// next events. A caller files an event that came in the clear, as most
 /// do, without this call, which copies the event.
 fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decrypting {
-    std.debug.assert(e.isEncrypted());
+    std.lang.assert(e.isEncrypted());
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
         var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };

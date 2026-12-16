@@ -39,8 +39,8 @@
 //! transaction gathered and commits.
 //!
 //! Modelled on `std.http.Client` for a type that owns state and takes an
-//! allocator and an `Io`, with `std.AutoHashMapUnmanaged` and
-//! `std.StringHashMapUnmanaged` keeping what it has loaded.
+//! allocator and an `Io`, with `std.hash_map.Auto` and
+//! `std.hash_map.String` keeping what it has loaded.
 
 const Machine = @This();
 
@@ -79,11 +79,11 @@ server_one_time_keys: ?u32 = null,
 /// said, or null when it did not say.
 has_unused_fallback: ?bool = null,
 /// The Olm sessions, by the other device's identity key.
-olm_sessions: std.AutoHashMapUnmanaged([32]u8, OlmSessions) = .empty,
+olm_sessions: std.hash_map.Auto([32]u8, OlmSessions) = .empty,
 /// The Megolm sessions that decrypt, by session id in base64, as events
 /// and the store name them, so that finding one decodes nothing, and for
 /// an id the store does not have either, why the sender withheld it.
-group_sessions: std.AutoHashMapUnmanaged(EncodedKey, GroupEntry) = .empty,
+group_sessions: std.hash_map.Auto(EncodedKey, GroupEntry) = .empty,
 /// The Megolm sessions whose fingerprints memory holds, which the commit
 /// writes where the store lacks them and then lets go.
 dirty: std.ArrayList(*GroupSession) = .empty,
@@ -99,14 +99,14 @@ wedged: std.ArrayList(Wedged) = .empty,
 /// When the client last mended its session with a device, by the
 /// device's identity key, or null when it never did, as far as it has
 /// looked.
-unwedged: std.AutoHashMapUnmanaged([32]u8, ?i64) = .empty,
+unwedged: std.hash_map.Auto([32]u8, ?i64) = .empty,
 /// Whether a device was told that it gets no keys for want of an Olm
 /// session, by the device's identity key, as far as it has looked.
-told_no_olm: std.AutoHashMapUnmanaged([32]u8, bool) = .empty,
+told_no_olm: std.hash_map.Auto([32]u8, bool) = .empty,
 /// The Megolm session each room sends with, by room id.
-outbound: std.StringHashMapUnmanaged(*Outbound) = .empty,
+outbound: std.hash_map.String(*Outbound) = .empty,
 /// The devices of each user the client has asked about, by user id.
-users: std.StringHashMapUnmanaged(*User) = .empty,
+users: std.hash_map.String(*User) = .empty,
 /// The latest value of `last_used` given to an Olm session.
 last_use: i64 = 0,
 /// Bytes of a message, decoded from base64.
@@ -212,7 +212,7 @@ pub const Seen = struct {
     };
 
     comptime {
-        std.debug.assert(@sizeOf(Seen) == entry_length);
+        std.lang.assert(@sizeOf(Seen) == entry_length);
     }
 
     fn order(index: u32, s: Seen) std.math.Order {
@@ -253,7 +253,7 @@ pub const Outbound = struct {
     created_ms: i64,
     /// The devices the session went to, by `user_id ++ "\x00" ++
     /// device_id`, with the identity key each had then.
-    shared: std.StringHashMapUnmanaged([32]u8) = .empty,
+    shared: std.hash_map.String([32]u8) = .empty,
 
     fn deinit(out: *Outbound, gpa: Allocator) void {
         var it = out.shared.keyIterator();
@@ -1480,7 +1480,7 @@ pub fn beginBatch(m: *Machine, room_id: []const u8, events: []const Event) void 
 /// change nothing. A plaintext stays valid until the next batch.
 pub fn decryptAt(m: *Machine, store: *Store, index: usize) !?Decryption {
     const b = &m.batch;
-    std.debug.assert(index >= b.start and index < b.events.len);
+    std.lang.assert(index >= b.start and index < b.events.len);
     if (index >= b.end) try m.readBatch(store, index);
     const e = &b.events[index];
     return switch (b.slots.items[index - b.start]) {

@@ -9,8 +9,8 @@
             .hash = "sqlite-3.54.1-jkLpo-dwnQBh0X4ZvI15Fwbkf1Qdo1stGyw7Q_UhCzu7",
         },
         .sqlite_bindings = .{
-            .url = "git+https://github.com/gro-a-tog/zig-sqlite3#fc6da6d4ab6ea9842a46618704f0ea1b245144c0",
-            .hash = "sqlite-0.0.0-Pshd0ho8BwCAyYU2ueQP3h7MioaGd4lL0YVuTfJ1l8bM",
+            .url = "git+https://github.com/gro-a-tog/zig-sqlite3#bb9f02e8db162f8c076b2edb848bafe871e84339",
+            .hash = "sqlite-0.0.0-Pshd0ig-BwArrk6P07Si2YR2k2TpOGboNcbrLjmnS-wq",
         },
         // The owner's Olm library, which lives beside this repository and
         // is not on the forge yet.

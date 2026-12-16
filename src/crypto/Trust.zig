@@ -24,7 +24,7 @@
 //! key sealed with the pickle key as libolm seals a pickle.
 //!
 //! Modelled on `std.http.Client` for a type that owns state and takes an
-//! allocator and an `Io`, with `std.StringHashMapUnmanaged` keeping what it
+//! allocator and an `Io`, with `std.hash_map.String` keeping what it
 //! read of the store.
 
 const Trust = @This();
@@ -54,13 +54,13 @@ private: cross_signing.PrivateKeys = .{},
 is_private_loaded: bool = false,
 /// The identities read so far, by user id; null for a user the store has
 /// none for.
-identities: std.StringHashMapUnmanaged(?*Identity) = .empty,
+identities: std.hash_map.String(?*Identity) = .empty,
 /// Bumped whenever something that trust follows from changes, so that a
 /// user's verified state, which takes a signature check, is checked once
 /// for each.
 generation: u64 = 1,
 /// Each user's verified state, and the generation it was found at.
-verified_cache: std.StringHashMapUnmanaged(Cached) = .empty,
+verified_cache: std.hash_map.String(Cached) = .empty,
 verifications: std.ArrayList(*Verification) = .empty,
 outbox: Verification.Outbox = .{},
 /// The trust events of the sync being filed, for after it commits.

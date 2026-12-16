@@ -4,7 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const bindings = b.dependency("sqlite_bindings", .{ .target = target, .optimize = optimize });
+    // std.Build refuses one package configured two ways in one namespace,
+    // and a namespace sees the packages of those above it. The library and
+    // the benchmark build SQLite and olm in different modes, so each takes
+    // them from a namespace of its own.
+    const library = b.createNamespace();
+    const bindings = library.dependency("sqlite_bindings", .{ .target = target, .optimize = optimize });
     // SQLite goes into the shared library too, so its objects must not
     // assume where they load.
     bindings.artifact("sqlite3").root_module.pic = true;
@@ -13,7 +18,7 @@ pub fn build(b: *std.Build) void {
     // `../olm`. To build against another checkout, such as a branch of olm
     // being measured, build a worktree of this repository that sits beside
     // it: `zig build --fork` replaces only a dependency that has a hash.
-    const olm = b.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
+    const olm = library.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
 
     const matrix = b.addModule("matrix", .{
         .root_source_file = b.path("src/matrix.zig"),
@@ -125,8 +130,9 @@ pub fn build(b: *std.Build) void {
     // and matrix-rust-sdk's harness built by cargo in bench/rival/target.
     // No other step depends on this one, so only it builds the rival.
     const bench_step = b.step("bench", "Build the benchmark's programs into zig-out/bench, and the rival with cargo");
-    const bench_bindings = b.dependency("sqlite_bindings", .{ .target = target, .optimize = .fast });
-    const bench_olm = b.dependency("olm", .{ .target = target, .optimize = .fast }).module("olm");
+    const bench = b.createNamespace();
+    const bench_bindings = bench.dependency("sqlite_bindings", .{ .target = target, .optimize = .fast });
+    const bench_olm = bench.dependency("olm", .{ .target = target, .optimize = .fast }).module("olm");
     const bench_matrix = b.createModule(.{
         .root_source_file = b.path("src/matrix.zig"),
         .target = target,

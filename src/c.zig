@@ -257,12 +257,12 @@ pub const Change = extern struct {
 
 comptime {
     // The header's MATRIX_CHANGE_ flags are the bits of `What`.
-    std.debug.assert(@as(u16, @bitCast(What{ .joined = true })) == 1 << 0);
-    std.debug.assert(@as(u16, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
-    std.debug.assert(@as(u16, @bitCast(What{ .account_data = true })) == 1 << 10);
-    std.debug.assert(@as(u16, @bitCast(What{ .decrypted = true })) == 1 << 11);
-    std.debug.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
-    std.debug.assert(@as(u16, @bitCast(What{ .checked = true })) == 1 << 13);
+    std.lang.assert(@as(u16, @bitCast(What{ .joined = true })) == 1 << 0);
+    std.lang.assert(@as(u16, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
+    std.lang.assert(@as(u16, @bitCast(What{ .account_data = true })) == 1 << 10);
+    std.lang.assert(@as(u16, @bitCast(What{ .decrypted = true })) == 1 << 11);
+    std.lang.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
+    std.lang.assert(@as(u16, @bitCast(What{ .checked = true })) == 1 << 13);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {

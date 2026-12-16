@@ -46,13 +46,13 @@ push_notification_count: u32 = 0,
 push_highlight_count: u32 = 0,
 /// The members the client has seen, by user id. With lazy-loaded members
 /// these are the senders of the events it holds, not the whole room.
-members: std.StringArrayHashMapUnmanaged(Member) = .empty,
+members: std.array_hash_map.String(Member) = .empty,
 /// The latest read receipt of each user, by user id.
-receipts: std.StringArrayHashMapUnmanaged(Receipt) = .empty,
+receipts: std.array_hash_map.String(Receipt) = .empty,
 /// The users typing now.
 typing: std.ArrayList([]const u8) = .empty,
 /// The room's account data, by event type, as JSON content.
-account_data: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
+account_data: std.array_hash_map.String([]const u8) = .empty,
 timeline: Timeline = .empty,
 /// The time of the newest event, in milliseconds since the epoch, for
 /// ordering a room list.
@@ -232,7 +232,7 @@ pub fn setAccountData(room: *Room, gpa: Allocator, event_type: []const u8, conte
 
 /// Sets `content` for `event_type` in `map`, which owns its keys and
 /// values. Returns whether it changed.
-pub fn putAccountData(gpa: Allocator, map: *std.StringArrayHashMapUnmanaged([]const u8), event_type: []const u8, content: []const u8) Allocator.Error!bool {
+pub fn putAccountData(gpa: Allocator, map: *std.array_hash_map.String([]const u8), event_type: []const u8, content: []const u8) Allocator.Error!bool {
     const gop = try map.getOrPut(gpa, event_type);
     if (gop.found_existing) {
         if (std.mem.eql(u8, gop.value_ptr.*, content)) return false;

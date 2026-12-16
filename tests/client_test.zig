@@ -474,7 +474,7 @@ test "a limited sync starts a new chunk, and paging back closes the gap" {
     try expectEqual(@as(usize, 100), garden.timeline.len());
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: std.hash_map.String(void) = .empty;
     var previous: i64 = 0;
     for (0..garden.timeline.len()) |i| {
         const entry = garden.timeline.get(i);
