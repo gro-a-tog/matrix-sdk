@@ -1377,7 +1377,7 @@ fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
 /// member list, which it asks for again before it next shares a key there.
 pub fn noteLeft(client: *Client, r: *Room) !void {
     r.has_all_members = false;
-    r.typing_notice_until = null;
+    r.typing_notice_until = 0;
     if (client.crypto) |*m| try m.discardOutbound(&client.store, r.id);
 }
 
@@ -2253,13 +2253,10 @@ pub fn setTyping(client: *Client, r: *Room, is_typing: bool) !void {
     const now = Io.Clock.awake.now(client.io).toMilliseconds();
     const timeout: i64 = client.options.typing_timeout_ms;
     if (is_typing) {
-        if (r.typing_notice_until) |until| if (until - now > @divTrunc(timeout, 2)) return;
-    } else {
-        const until = r.typing_notice_until orelse return;
-        if (until <= now) {
-            r.typing_notice_until = null;
-            return;
-        }
+        if (r.typing_notice_until - now > @divTrunc(timeout, 2)) return;
+    } else if (r.typing_notice_until <= now) {
+        r.typing_notice_until = 0;
+        return;
     }
     const user_id = client.user_id orelse return error.NotLoggedIn;
     const w = try client.beginUrl("/_matrix/client/v3/rooms/");
@@ -2272,7 +2269,7 @@ pub fn setTyping(client: *Client, r: *Room, is_typing: bool) !void {
         p.print("{{\"typing\":true,\"timeout\":{d}}}", .{timeout}) catch return error.OutOfMemory;
     } else p.writeAll("{\"typing\":false}") catch return error.OutOfMemory;
     try client.send(.PUT, client.payload.written(), .token);
-    r.typing_notice_until = if (is_typing) now + timeout else null;
+    r.typing_notice_until = if (is_typing) now + timeout else 0;
 }
 
 // Paging back.

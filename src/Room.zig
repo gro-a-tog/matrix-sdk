@@ -75,9 +75,11 @@ change_index: ?u32 = null,
 /// membership as a change though the client set it already.
 has_unsynced_membership: bool = false,
 /// When the server's notice that the user types in the room lapses, in
-/// milliseconds of `std.Io.Clock.awake`, or null when the client has not
-/// said the user types, or said last that the user stopped.
-typing_notice_until: ?i64 = null,
+/// milliseconds of `std.Io.Clock.awake`, or 0 when the client has not said
+/// the user types, or said last that the user stopped. No optional, whose
+/// flag would grow every room by eight bytes for the rooms the user types
+/// in; the awake clock is past 0 from the boot on.
+typing_notice_until: i64 = 0,
 /// The Megolm sessions that events of the room wait for, as far as this
 /// client noted them, with the store's rows of the first and the last of
 /// those events, so that a sync of many waiting events writes one row for

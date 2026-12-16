@@ -175,7 +175,8 @@ pub const CreateOptions = struct {
     is_direct: bool = false,
     /// Whether the room's messages are encrypted from the first. Null
     /// encrypts a private room and leaves a public one in the clear, as
-    /// Element does.
+    /// Element does. An `m.room.encryption` in `initial_state` encrypts
+    /// the room whatever this says.
     is_encrypted: ?bool = null,
     /// More state the room starts with.
     initial_state: []const StateEvent = &.{},
@@ -188,7 +189,8 @@ pub const CreateOptions = struct {
 /// creation, and its first message goes out encrypted.
 pub fn createRoom(client: *Client, options: CreateOptions) !*Room {
     const gpa = client.gpa;
-    const is_encrypted = options.is_encrypted orelse (options.preset != .public_chat);
+    const own_encryption = ownEncryption(options.initial_state);
+    const is_encrypted = own_encryption != null or (options.is_encrypted orelse (options.preset != .public_chat));
     _ = try client.beginUrl("/_matrix/client/v3/createRoom");
     client.payload.clearRetainingCapacity();
     writeCreate(&client.payload.writer, options, is_encrypted) catch return error.OutOfMemory;
@@ -199,12 +201,33 @@ pub fn createRoom(client: *Client, options: CreateOptions) !*Room {
     r.has_unsynced_membership = true;
     _ = try Room.setString(gpa, &r.name, options.name);
     _ = try Room.setString(gpa, &r.topic, options.topic);
-    if (is_encrypted) _ = try Room.setString(gpa, &r.encryption, megolm_algorithm);
+    if (is_encrypted) {
+        // The caller's own event names the algorithm, which the room's
+        // state then holds, as the sync would read it.
+        defer _ = client.arena.reset(.retain_capacity);
+        const algorithm = if (own_encryption) |content|
+            (json.findString(content, &.{"algorithm"}, client.arena.allocator()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => null,
+            }) orelse "unknown"
+        else
+            megolm_algorithm;
+        _ = try Room.setString(gpa, &r.encryption, algorithm);
+    }
     for (options.invite) |user_id| _ = try r.setMember(gpa, user_id, .invite, null, null);
     if (client.user_id) |me| _ = try r.setMember(gpa, me, .join, null, null);
     try writeRoom(client, r);
     if (options.is_direct and options.invite.len != 0) try addDirect(client, options.invite, r.id);
     return r;
+}
+
+/// The content of the room's `m.room.encryption` among `initial_state`,
+/// if the caller gave one.
+fn ownEncryption(initial_state: []const StateEvent) ?[]const u8 {
+    for (initial_state) |e| {
+        if (std.mem.eql(u8, e.type, "m.room.encryption") and e.state_key.len == 0) return e.content;
+    }
+    return null;
 }
 
 fn writeCreate(w: *Io.Writer, options: CreateOptions, is_encrypted: bool) Io.Writer.Error!void {
@@ -234,10 +257,7 @@ fn writeCreate(w: *Io.Writer, options: CreateOptions, is_encrypted: bool) Io.Wri
         }
         try w.writeByte(']');
     }
-    const has_own_encryption = for (options.initial_state) |e| {
-        if (std.mem.eql(u8, e.type, "m.room.encryption")) break true;
-    } else false;
-    const adds_encryption = is_encrypted and !has_own_encryption;
+    const adds_encryption = is_encrypted and ownEncryption(options.initial_state) == null;
     if (adds_encryption or options.initial_state.len != 0) {
         try w.writeAll(",\"initial_state\":[");
         if (adds_encryption) {

@@ -326,6 +326,14 @@ test "making rooms, and the errors of making one" {
 
     const public = try c.createRoom(.{ .preset = .public_chat, .visibility = .public, .alias_name = "square" });
     try expect(!public.isEncrypted());
+    // The caller's own m.room.encryption encrypts a public room from its
+    // first message, before any sync, so that a client without the keys
+    // refuses to send there rather than send in the clear.
+    const sealed = try c.createRoom(.{ .preset = .public_chat, .initial_state = &.{
+        .{ .type = "m.room.encryption", .content = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":10}" },
+    } });
+    try expectEqualStrings("m.megolm.v1.aes-sha2", sealed.encryption.?);
+    try expectError(error.EncryptionUnavailable, c.sendText(sealed, "in the clear?", .{}));
     try expectError(error.RoomInUse, c.createRoom(.{ .preset = .public_chat, .alias_name = "square" }));
     try expectEqualStrings("M_ROOM_IN_USE", c.diagnostics.getErrcode());
     try expectError(error.UnsupportedRoomVersion, c.createRoom(.{ .room_version = "99" }));
@@ -339,7 +347,7 @@ test "making rooms, and the errors of making one" {
     try expectError(error.RateLimited, c.createRoom(.{}));
     _ = try c.sync(.{});
     // Only the rooms the server made are there.
-    try expectEqual(@as(usize, 6), c.rooms.count());
+    try expectEqual(@as(usize, 7), c.rooms.count());
 }
 
 test "an encrypted room's key goes to whoever is invited or joins, and not to whoever left" {
