@@ -1366,9 +1366,11 @@ fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
         const latest = if (new_events != 0) update.timeline[update.timeline.len - 1].raw else null;
         try client.writeRoom(r, latest);
     }
-    if (client.crypto) |*m| {
-        if (r.membership == .join and r.isEncrypted() and (what.joined or what.members or what.state)) try client.trackMembers(m, r);
-    }
+    // Only a change of the room's members or state brings someone new to
+    // follow, and most syncs bring neither.
+    if (what.joined or what.members or what.state) if (client.crypto) |*m| {
+        if (r.membership == .join and r.isEncrypted()) try client.trackMembers(m, r);
+    };
     try client.noteChange(r, what, new_events);
 }
 
@@ -1955,12 +1957,12 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
 
     client.user_ids.clearRetainingCapacity();
     var has_invited = false;
+    // The joined come first, so that a room with no invite pending costs
+    // what it cost before invitees got the key.
     for (r.members.keys(), r.members.values()) |user_id, member| {
-        switch (member.membership) {
-            .join => try client.user_ids.append(gpa, user_id),
-            .invite => has_invited = true,
-            .leave, .ban, .knock => {},
-        }
+        if (member.membership == .join) {
+            try client.user_ids.append(gpa, user_id);
+        } else if (member.membership == .invite) has_invited = true;
     }
     if (has_invited and try client.isHistoryShared(r)) {
         for (r.members.keys(), r.members.values()) |user_id, member| {
