@@ -332,6 +332,7 @@ test "making rooms, and the errors of making one" {
     const sealed = try c.createRoom(.{ .preset = .public_chat, .initial_state = &.{
         .{ .type = "m.room.encryption", .content = "{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"rotation_period_msgs\":10}" },
     } });
+    try expect(sealed.isEncrypted());
     try expectEqualStrings("m.megolm.v1.aes-sha2", sealed.encryption.?);
     try expectError(error.EncryptionUnavailable, c.sendText(sealed, "in the clear?", .{}));
     try expectError(error.RoomInUse, c.createRoom(.{ .preset = .public_chat, .alias_name = "square" }));
