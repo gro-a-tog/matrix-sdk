@@ -59,11 +59,12 @@ pub fn join(client: *Client, id_or_alias: []const u8, options: JoinOptions) !*Ro
         }
     }
     try writeReason(client, options.reason);
+    try client.unsynced_rooms.ensureUnusedCapacity(client.gpa, 1);
     try client.send(.POST, client.payload.written(), .token);
     const room_id = (try client.bodyString("room_id")) orelse return error.BadResponse;
     const r, _ = try client.getOrAddRoom(room_id);
     r.membership = .join;
-    r.has_unsynced_membership = true;
+    client.noteUnsynced(r);
     try writeRoom(client, r);
     if (invited) |room| if (try readInvite(client, room)) |inviter| {
         try addDirect(client, &.{inviter}, room.id);
@@ -80,9 +81,10 @@ pub fn leave(client: *Client, r: *Room, reason: ?[]const u8) !void {
     writeSegment(w, r.id) catch return error.OutOfMemory;
     w.writeAll("/leave") catch return error.OutOfMemory;
     try writeReason(client, reason);
+    try client.unsynced_rooms.ensureUnusedCapacity(client.gpa, 1);
     try client.send(.POST, client.payload.written(), .token);
     r.membership = .leave;
-    r.has_unsynced_membership = true;
+    client.noteUnsynced(r);
     try client.begin();
     errdefer client.rollback();
     try client.noteLeft(r);
@@ -129,6 +131,10 @@ pub fn forget(client: *Client, r: *Room) !void {
         try client.store.deleteRoom(r.store_id);
         try client.commit();
     }
+    for (client.unsynced_rooms.items, 0..) |u, i| if (u == r) {
+        _ = client.unsynced_rooms.swapRemove(i);
+        break;
+    };
     const changes = &client.changes.rooms;
     if (r.change_index) |i| {
         _ = changes.orderedRemove(i);
@@ -194,11 +200,12 @@ pub fn createRoom(client: *Client, options: CreateOptions) !*Room {
     _ = try client.beginUrl("/_matrix/client/v3/createRoom");
     client.payload.clearRetainingCapacity();
     writeCreate(&client.payload.writer, options, is_encrypted) catch return error.OutOfMemory;
+    try client.unsynced_rooms.ensureUnusedCapacity(client.gpa, 1);
     try client.send(.POST, client.payload.written(), .token);
     const room_id = (try client.bodyString("room_id")) orelse return error.BadResponse;
     const r, _ = try client.getOrAddRoom(room_id);
     r.membership = .join;
-    r.has_unsynced_membership = true;
+    client.noteUnsynced(r);
     _ = try Room.setString(gpa, &r.name, options.name);
     _ = try Room.setString(gpa, &r.topic, options.topic);
     if (is_encrypted) {

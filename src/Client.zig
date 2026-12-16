@@ -139,6 +139,11 @@ checks: std.ArrayList(Check) = .empty,
 /// The joined members of a room whose key is being shared, every device
 /// of theirs, those that lack the key, and those it went to.
 user_ids: std.ArrayList([]const u8) = .empty,
+/// The rooms that the user joined, left or made through the client since
+/// the last sync that brought them, so that the sync reports each one's
+/// membership as a change though the client set it already. The list is
+/// empty but for a call's room, and a sync reads it once, not each room.
+unsynced_rooms: std.ArrayList(*Room) = .empty,
 recipients: std.ArrayList(Machine.Recipient) = .empty,
 unshared: std.ArrayList(Machine.Recipient) = .empty,
 sent: std.ArrayList(Machine.Recipient) = .empty,
@@ -339,6 +344,7 @@ fn deinitMemory(client: *Client) void {
     client.unchecked_senders.deinit(gpa);
     client.checks.deinit(gpa);
     client.user_ids.deinit(gpa);
+    client.unsynced_rooms.deinit(gpa);
     client.recipients.deinit(gpa);
     client.unshared.deinit(gpa);
     client.sent.deinit(gpa);
@@ -948,6 +954,7 @@ fn processSync(client: *Client) !*const Changes {
     errdefer client.rollback();
     const result = try client.parser.parse(gpa, &r, SyncSink{ .client = client });
     const next_batch = result.next_batch orelse return error.BadResponse;
+    if (client.unsynced_rooms.items.len != 0) client.reportUnsynced();
     if (client.must_reevaluate) try client.reevaluateSync();
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try client.store.putValue("next_batch", next_batch);
@@ -956,6 +963,36 @@ fn processSync(client: *Client) !*const Changes {
     try client.next_batch.appendSlice(gpa, next_batch);
     client.has_next_batch = true;
     return &client.changes;
+}
+
+/// Notes that a call of the user's set the membership of `r`, for the next
+/// sync to report. The caller reserved the room's place in
+/// `unsynced_rooms` before its request, so that nothing fails after the
+/// server said yes.
+pub fn noteUnsynced(client: *Client, r: *Room) void {
+    for (client.unsynced_rooms.items) |u| if (u == r) return;
+    client.unsynced_rooms.appendAssumeCapacity(r);
+}
+
+/// Reports the membership of each room in `unsynced_rooms` that the sync
+/// being processed brought, and keeps the others for a later sync.
+fn reportUnsynced(client: *Client) void {
+    var kept: usize = 0;
+    for (client.unsynced_rooms.items) |r| {
+        const i = r.change_index orelse {
+            client.unsynced_rooms.items[kept] = r;
+            kept += 1;
+            continue;
+        };
+        const what = &client.changes.rooms.items[i].what;
+        switch (r.membership) {
+            .join => what.joined = true,
+            .invite => what.invited = true,
+            .leave, .ban => what.left = true,
+            .knock => {},
+        }
+    }
+    client.unsynced_rooms.shrinkRetainingCapacity(kept);
 }
 
 /// Records that `room` changed in the sync being processed.
@@ -1319,8 +1356,7 @@ fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
     const gpa = client.gpa;
     var what: Changes.What = .{};
     const r, const is_new = try client.getOrAddRoom(update.id);
-    if (is_new or r.has_unsynced_membership or r.membership != update.membership) {
-        r.has_unsynced_membership = false;
+    if (is_new or r.membership != update.membership) {
         r.membership = update.membership;
         switch (update.membership) {
             .join => what.joined = true,

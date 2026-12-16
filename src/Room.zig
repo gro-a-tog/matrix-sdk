@@ -70,10 +70,6 @@ is_loaded: bool = false,
 has_all_members: bool = false,
 /// Where the room's entry is in the changes of the sync being processed.
 change_index: ?u32 = null,
-/// Whether the user joined, left or made the room through the client since
-/// the last sync, so that the sync that brings the room reports its
-/// membership as a change though the client set it already.
-has_unsynced_membership: bool = false,
 /// When the server's notice that the user types in the room lapses, in
 /// milliseconds of `std.Io.Clock.awake`, or 0 when the client has not said
 /// the user types, or said last that the user stopped. No optional, whose
