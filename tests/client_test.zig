@@ -1892,4 +1892,5 @@ test "an event that decrypts to a mention highlights" {
 
 test {
     _ = @import("trust_test.zig");
+    _ = @import("rooms_test.zig");
 }

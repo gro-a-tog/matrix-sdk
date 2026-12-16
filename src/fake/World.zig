@@ -967,8 +967,10 @@ fn writeAccountData(w: *Writer, a: AccountData) Writer.Error!void {
 
 fn writeJoinedRoom(world: *const World, w: *Writer, room: *const Room, request: SyncRequest, scratch: *std.ArrayList([]const u8)) !void {
     const user_id = request.session.user_id;
-    const since = request.since orelse 0;
-    const is_initial = request.since == null;
+    // A room the user joined since the last sync comes whole, its state and
+    // its latest events, as in a first sync and as Synapse sends it.
+    const is_initial = if (request.since) |since| room.getState("m.room.member", user_id).?.pos > since else true;
+    const since = if (is_initial) 0 else request.since.?;
     const events = room.events.items;
     // The new events, and the window of them that the timeline carries.
     var new_start: usize = events.len;
