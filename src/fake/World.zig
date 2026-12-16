@@ -706,11 +706,34 @@ pub fn setRotation(world: *World, room: *Room, sender: []const u8, msgs: u32) Al
 
 /// How many to-device messages `sender` has sent.
 pub fn countToDevice(world: *const World, sender: []const u8) usize {
+    return world.countToDeviceFor(sender, null);
+}
+
+/// How many to-device messages `sender` has sent to `user_id`, or to
+/// anyone for null.
+pub fn countToDeviceFor(world: *const World, sender: []const u8, user_id: ?[]const u8) usize {
     var count: usize = 0;
     for (world.to_device.items) |m| {
-        if (std.mem.eql(u8, m.sender, sender)) count += 1;
+        if (!std.mem.eql(u8, m.sender, sender)) continue;
+        if (user_id) |u| if (!std.mem.eql(u8, m.user_id, u)) continue;
+        count += 1;
     }
     return count;
+}
+
+/// The Megolm session of the newest encrypted event of `room`, or null.
+pub fn lastSessionId(room: *const Room) ?[]const u8 {
+    const key = "\"session_id\":\"";
+    var i = room.events.items.len;
+    while (i > 0) {
+        i -= 1;
+        const e = &room.events.items[i];
+        if (!std.mem.eql(u8, e.type, "m.room.encrypted")) continue;
+        const start = (std.mem.find(u8, e.head, key) orelse continue) + key.len;
+        const end = std.mem.findScalarPos(u8, e.head, start, '"') orelse continue;
+        return e.head[start..end];
+    }
+    return null;
 }
 
 /// Records a `/sendToDevice` transaction, and returns whether it was done

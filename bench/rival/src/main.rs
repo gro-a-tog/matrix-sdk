@@ -27,14 +27,18 @@
 //!                          a device of USER, a step for each line on stdin:
 //!                          cross-signing, verification by emoji, recovery
 //!                          and key backup
+//!     rival interop-rooms URL DIR
+//!                          bob, a step for each line on stdin: a direct chat
+//!                          made and an invite taken, messages, a leave
 //!
-//! `interop`, `interop-late`, `push-decisions`, the `interop-media` modes
-//! and `interop-trust` are no measure. They show that matrix-rust-sdk and
+//! `interop`, `interop-late`, `push-decisions`, the `interop-media` modes,
+//! `interop-trust` and `interop-rooms` are no measure. They show that matrix-rust-sdk and
 //! ours speak the same encryption and decide the same notifications:
 //! `.audit/probes/sdk-e2ee/interop.sh`,
 //! `.audit/probes/sdk-harden/interop.sh`,
-//! `.audit/probes/sdk-media/interop.sh` and
-//! `.audit/probes/sdk-trust/interop.sh` run them beside our side.
+//! `.audit/probes/sdk-media/interop.sh`,
+//! `.audit/probes/sdk-trust/interop.sh` and
+//! `.audit/probes/sdk-rooms/interop.sh` run them beside our side.
 //!
 //! The client uses matrix-sdk's SQLite store in DIR/rust, with its default
 //! settings, and the event cache that sync fills. `sync` keeps the session
@@ -376,6 +380,105 @@ async fn interop_late(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
                 let event = vault.decrypt_event(raw.cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(), None).await?;
                 show(&event);
                 say("bob retried");
+            }
+            "quit" => break,
+            other => {
+                eprintln!("unknown step {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Prints each message of alice's in `room_id` that a sync brought, as bob
+/// sees it, and keeps the bodies of those that decrypted.
+fn absorb(response: &matrix_sdk::sync::SyncResponse, room_id: &RoomId, bodies: &mut std::collections::HashSet<String>) {
+    let joined = response.rooms.joined.get(room_id).map(|r| &r.timeline.events);
+    let left = response.rooms.left.get(room_id).map(|r| &r.timeline.events);
+    for event in joined.into_iter().chain(left).flatten() {
+        let sender: String = event.raw().get_field("sender").unwrap().unwrap_or_default();
+        let kind: String = event.raw().get_field("type").unwrap().unwrap_or_default();
+        if sender != "@alice:fake.local" || (kind != "m.room.encrypted" && event.encryption_info().is_none()) {
+            continue;
+        }
+        if show(event) {
+            let content: serde_json::Value = event.raw().get_field("content").unwrap().unwrap_or_default();
+            bodies.insert(content["body"].as_str().unwrap_or("").to_string());
+        }
+    }
+}
+
+/// Bob, a step for each line on stdin, beside
+/// `.audit/probes/sdk-rooms/interop.sh`, which drives alice through
+/// `matrix-bench interop-rooms` and the fake: `create` makes an encrypted
+/// direct chat with alice, as `Client::create_dm` does; `accept ROOM` waits
+/// for alice's invite to ROOM and joins it; `send TEXT` syncs and sends
+/// TEXT to the room; `read TEXT` syncs until alice's TEXT decrypted there;
+/// `leave` leaves the room; `check TEXT` syncs and says whether alice's
+/// TEXT decrypted; `quit` ends. Each step prints a line that starts with
+/// "bob" when it is done.
+async fn interop_rooms(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
+    let client = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    client.matrix_auth().login_username("bob", "builder").send().await?;
+    let settings = SyncSettings::default().timeout(Duration::ZERO);
+    client.sync_once(settings.clone()).await?;
+    say("bob logged in");
+    let alice = UserId::parse("@alice:fake.local").unwrap();
+    let mut room_id: Option<matrix_sdk::ruma::OwnedRoomId> = None;
+    let mut bodies = std::collections::HashSet::new();
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let (step, text) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        match step {
+            "create" => {
+                let room = client.create_dm(&alice).await?;
+                let encrypted = room.latest_encryption_state().await?.is_encrypted();
+                say(&format!("bob made {} for alice, encrypted {encrypted}", room.room_id()));
+                room_id = Some(room.room_id().to_owned());
+            }
+            "accept" => {
+                let id = RoomId::parse(text).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while client.get_room(&id).map(|r| r.state()) != Some(matrix_sdk::RoomState::Invited) && Instant::now() < deadline {
+                    client.sync_once(settings.clone().timeout(Duration::from_secs(5))).await?;
+                }
+                client.get_room(&id).expect("alice's invite came").join().await?;
+                let response = client.sync_once(settings.clone()).await?;
+                absorb(&response, &id, &mut bodies);
+                let encrypted = client.get_room(&id).unwrap().latest_encryption_state().await?.is_encrypted();
+                say(&format!("bob joined {id}, encrypted {encrypted}"));
+                room_id = Some(id);
+            }
+            "send" => {
+                let id = room_id.as_ref().expect("a room comes first");
+                let response = client.sync_once(settings.clone()).await?;
+                absorb(&response, id, &mut bodies);
+                let sent = client.get_room(id).unwrap().send(RoomMessageEventContent::text_plain(text)).await?;
+                let session = sent.encryption_info.as_ref().and_then(|i| i.session_id().map(str::to_string));
+                say(&format!("bob sent \"{text}\" as {} (session {})", sent.response.event_id, session.as_deref().unwrap_or("none")));
+            }
+            "read" => {
+                let id = room_id.as_ref().expect("a room comes first");
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while !bodies.contains(text) && Instant::now() < deadline {
+                    let response = client.sync_once(settings.clone().timeout(Duration::from_secs(5))).await?;
+                    absorb(&response, id, &mut bodies);
+                }
+                say(&format!("bob {} \"{text}\"", if bodies.contains(text) { "read" } else { "did not read" }));
+            }
+            "leave" => {
+                let id = room_id.as_ref().expect("a room comes first");
+                client.get_room(id).unwrap().leave().await?;
+                let response = client.sync_once(settings.clone()).await?;
+                absorb(&response, id, &mut bodies);
+                say(&format!("bob left {id}"));
+            }
+            "check" => {
+                let id = room_id.as_ref().expect("a room comes first");
+                let response = client.sync_once(settings.clone()).await?;
+                absorb(&response, id, &mut bodies);
+                say(&format!("bob {} \"{text}\" after he left", if bodies.contains(text) { "read" } else { "did not read" }));
             }
             "quit" => break,
             other => {
@@ -1033,11 +1136,12 @@ fn main() {
             Some("interop-media-send") if args.len() == 4 => interop_media_send(&args[2], Path::new(&args[3])).await,
             Some("interop-media-read") if args.len() == 4 => interop_media_read(&args[2], Path::new(&args[3])).await,
             Some("interop-trust") if args.len() == 6 => interop_trust(&args[2], Path::new(&args[3]), &args[4], &args[5]).await,
+            Some("interop-rooms") if args.len() == 4 => interop_rooms(&args[2], Path::new(&args[3])).await,
             _ => {
                 eprintln!(
                     "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | trust URL DIR | interop URL DIR | interop-late URL DIR \
                      | push URL DIR | media URL DIR | push-decisions URL DIR | interop-media-send URL DIR | interop-media-read URL DIR \
-                     | interop-trust URL DIR USER PASSWORD",
+                     | interop-trust URL DIR USER PASSWORD | interop-rooms URL DIR",
                     args[0]
                 );
                 std::process::exit(2);
