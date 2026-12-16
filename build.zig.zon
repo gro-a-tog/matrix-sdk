@@ -4,10 +4,6 @@
     .fingerprint = 0x2717062bb29fff07, // Changing this has security and trust implications.
     .minimum_zig_version = "0.18.0-dev.1375+c37d733de",
     .dependencies = .{
-        .sqlite = .{
-            .url = "git+https://github.com/gro-a-tog/sqlite#1d36aaef2dcac41d750d16ac8280a5ad82b80ab3",
-            .hash = "sqlite-3.54.1-jkLpo-dwnQBh0X4ZvI15Fwbkf1Qdo1stGyw7Q_UhCzu7",
-        },
         .sqlite_bindings = .{
             .url = "git+https://github.com/gro-a-tog/zig-sqlite3#bb9f02e8db162f8c076b2edb848bafe871e84339",
             .hash = "sqlite-0.0.0-Pshd0ig-BwArrk6P07Si2YR2k2TpOGboNcbrLjmnS-wq",
