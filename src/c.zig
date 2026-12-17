@@ -1040,7 +1040,7 @@ fn setPushRuleActions(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, ac
 
 const Verification = matrix.crypto.Verification;
 
-pub const Trust = enum(c_int) { unverified = 0, cross_signed = 1, verified = 2 };
+pub const Trust = enum(c_int) { unverified = 0, cross_signed = 1, verified = 2, unknown = 3 };
 pub const UserTrust = enum(c_int) { unknown = 0, unverified = 1, verified = 2, changed = 3 };
 pub const IdentityChangeKind = enum(c_int) { master_key_changed = 0, broken_chain = 1 };
 pub const VerificationState = enum(c_int) {

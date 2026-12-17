@@ -728,14 +728,17 @@ matrix_status matrix_client_set_push_rule_actions(matrix_client *client, matrix_
  * it by emoji, or when its user's self-signing key signed it and this
  * device verified that user; MATRIX_TRUST_CROSS_SIGNED when its user's
  * self-signing key signed it but the user is not verified; and
- * MATRIX_TRUST_UNVERIFIED otherwise. A master key unlike the one the
- * client first saw is a change, which trusts nothing until the program
- * accepts it.
+ * MATRIX_TRUST_UNVERIFIED otherwise. This device counts as any other. A
+ * device that is not among its user's devices the client knows, one
+ * that signed out or one it never saw, is MATRIX_TRUST_UNKNOWN. A master
+ * key unlike the one the client first saw is a change, which trusts
+ * nothing until the program accepts it.
  */
 typedef enum matrix_trust {
     MATRIX_TRUST_UNVERIFIED = 0,
     MATRIX_TRUST_CROSS_SIGNED = 1,
-    MATRIX_TRUST_VERIFIED = 2
+    MATRIX_TRUST_VERIFIED = 2,
+    MATRIX_TRUST_UNKNOWN = 3
 } matrix_trust;
 
 typedef enum matrix_user_trust {

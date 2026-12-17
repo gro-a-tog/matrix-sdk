@@ -375,6 +375,58 @@ test "a verification whose MAC does not match ends with m.key_mismatch" {
     try expectEqual(DeviceTrust.unverified, try a1.deviceTrust(alice, a2.device_id.?));
 }
 
+test "this device reads as verified only once its user's self-signing key signed it" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try expectEqual(DeviceTrust.unverified, try a1.deviceTrust(alice, a1.device_id.?));
+    try a1.bootstrapCrossSigning(.{});
+    try expectEqual(DeviceTrust.verified, try a1.deviceTrust(alice, a1.device_id.?));
+    const recovery = try a1.enableSecretStorage(.{});
+
+    // A new device that nobody verified knows the user's identity but is
+    // not verified, until it opens secret storage and signs itself.
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    _ = try a2.queryKeys(&.{alice});
+    try expectEqual(UserTrust.unverified, try a2.userTrust(alice));
+    try expectEqual(DeviceTrust.unverified, try a2.deviceTrust(alice, a2.device_id.?));
+    try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+    try expectEqual(DeviceTrust.verified, try a2.deviceTrust(alice, a2.device_id.?));
+}
+
+test "a device that signed out reads as unknown, and so does the message it sent" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    var device_buffer: [32]u8 = undefined;
+    const device_id = try std.mem.print(&device_buffer, "{s}", .{b.device_id.?});
+    _ = try b.sendText(b.getRoom(vault_id).?, "from a device about to sign out", .{});
+    _ = try a.sync(.{});
+    const vault = a.getRoom(vault_id).?;
+    const index = vault.timeline.len() - 1;
+    try expectEqual(DeviceTrust.unverified, try a.deviceTrust(bob, device_id));
+    try expectEqual(DeviceTrust.unverified, (try a.eventTrust(vault, index)).?);
+
+    // The server deletes the device and names bob among the users whose
+    // devices changed, which the client asks for again.
+    try b.logout();
+    _ = try a.sync(.{});
+    _ = try a.queryKeys(&.{bob});
+    try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, device_id));
+    try expectEqual(DeviceTrust.unknown, (try a.eventTrust(vault, index)).?);
+    // A device the client never saw reads the same.
+    try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, "NEVERSEEN"));
+}
+
 test "a recovery key and a passphrase open secret storage, and a wrong one is refused" {
     const s = try Server.start();
     defer s.stop();

@@ -266,11 +266,25 @@ pub fn findSession(world: *const World, token: []const u8) ?Session {
     return null;
 }
 
-pub fn logout(world: *World, token: []const u8) void {
-    for (world.sessions.items, 0..) |s, i| if (std.mem.eql(u8, s.token, token)) {
-        _ = world.sessions.swapRemove(i);
+/// Ends the session of `token` and deletes its device with the device's
+/// keys, as Synapse does, so that the device list of its user changes for
+/// those who share a room with them.
+pub fn logout(world: *World, token: []const u8) Allocator.Error!void {
+    const session = for (world.sessions.items, 0..) |s, i| {
+        if (std.mem.eql(u8, s.token, token)) break world.sessions.swapRemove(i);
+    } else return;
+    for (world.devices.items, 0..) |d, i| {
+        if (!std.mem.eql(u8, d.user_id, session.user_id) or !std.mem.eql(u8, d.device_id, session.device_id)) continue;
+        _ = world.devices.orderedRemove(i);
+        const had_keys = d.keys != null;
+        d.one_time_keys.deinit(world.gpa);
+        world.gpa.destroy(d);
+        if (had_keys) {
+            world.stream += 1;
+            try world.key_changes.append(world.gpa, .{ .pos = world.stream, .user_id = session.user_id });
+        }
         return;
-    };
+    }
 }
 
 pub fn addRoom(world: *World, local: []const u8) Allocator.Error!*Room {

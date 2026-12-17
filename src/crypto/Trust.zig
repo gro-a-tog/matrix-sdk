@@ -171,6 +171,9 @@ pub const DeviceTrust = enum {
     /// verified.
     cross_signed,
     verified,
+    /// The device is not among its user's devices that the client knows:
+    /// one that signed out since, or one it never saw.
+    unknown,
 };
 
 pub const UserTrust = enum {
@@ -545,18 +548,21 @@ pub fn finishQuery(m: *Machine, store: *Store, arena: Allocator) !void {
 // Trust.
 
 /// The trust of the device `device_id` of `user_id`, as the devices and
-/// identities the device knows now say.
+/// identities the device knows now say. This device counts as any other:
+/// it is verified once its user's self-signing key signed it and the
+/// user's identity is verified.
 pub fn deviceTrust(m: *Machine, store: *Store, user_id: []const u8, device_id: []const u8) !DeviceTrust {
-    if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) return .verified;
-    const user = try m.getUser(store, user_id);
-    const device = for (user.devices.items) |*d| {
-        if (std.mem.eql(u8, d.device_id, device_id)) break d;
-    } else return .unverified;
-    if (try isDeviceVerifiedHere(m, store, user_id, device_id, device.ed25519)) return .verified;
+    const is_this = std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id);
+    const ed25519 = if (is_this) m.account.?.identityKeys().ed25519 else key: {
+        const user = try m.getUser(store, user_id);
+        for (user.devices.items) |d| if (std.mem.eql(u8, d.device_id, device_id)) break :key d.ed25519;
+        return .unknown;
+    };
+    if (!is_this and try isDeviceVerifiedHere(m, store, user_id, device_id, ed25519)) return .verified;
     const identity = (try getIdentity(m, store, user_id)) orelse return .unverified;
     if (identity.isChanged()) return .unverified;
     const signed = identity.signedDevice(device_id) orelse return .unverified;
-    if (!std.mem.eql(u8, &signed, &device.ed25519)) return .unverified;
+    if (!std.mem.eql(u8, &signed, &ed25519)) return .unverified;
     return if (try isUserVerified(m, store, user_id, identity)) .verified else .cross_signed;
 }
 

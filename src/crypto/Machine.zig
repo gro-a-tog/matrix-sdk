@@ -1897,7 +1897,13 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
         if (user.findDevice(device_id)) |old| {
             if (!std.mem.eql(u8, &old.ed25519, &ed25519)) continue;
         }
-        if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) continue;
+        // This device stays out of its user's devices, but whether the
+        // self-signing key signed it counts as for any other, when the
+        // server names its own key.
+        if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) {
+            if (std.mem.eql(u8, &ed25519, &m.account.?.identityKeys().ed25519)) try Trust.noteDevice(m, user_id, device_id, ed25519, object);
+            continue;
+        }
         try Trust.noteDevice(m, user_id, device_id, ed25519, object);
         try fresh.ensureUnusedCapacity(gpa, 1);
         fresh.appendAssumeCapacity(.{ .device_id = try gpa.dupe(u8, device_id), .curve25519 = curve25519, .ed25519 = ed25519 });

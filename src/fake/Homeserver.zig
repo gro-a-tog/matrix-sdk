@@ -368,8 +368,9 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/logout")) {
         hs.mutex.lockUncancelable(io);
-        hs.world.logout(s.token);
+        const done = hs.world.logout(s.token);
         hs.mutex.unlock(io);
+        try done;
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/sync")) return hs.handleSync(request, target, s, response, scratch);
