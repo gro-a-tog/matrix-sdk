@@ -1,13 +1,19 @@
 /*
  * Logs in to a homeserver, syncs, and lists the rooms, through the C API
- * alone. tests/c/run.sh builds it against the installed header and
- * library and runs it against the fake homeserver.
+ * alone; then logs in to a server that never answers, which fails with
+ * MATRIX_ERROR_TIMEOUT. tests/c/run.sh builds it against the installed
+ * header and library and runs it against the fake homeserver.
  *
  *     smoke URL USER PASSWORD
  */
 #include <matrix-sdk.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 static void check(matrix_client *client, matrix_status status, const char *what) {
     if (status == MATRIX_OK) return;
@@ -61,5 +67,32 @@ int main(int argc, char **argv) {
     }
 
     matrix_client_free(client);
+
+    /* A socket that listens and accepts nothing: the kernel takes the
+     * connection, and no answer ever comes. */
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = 0};
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t address_len = sizeof address;
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof address) != 0 || listen(listener, 4) != 0 ||
+        getsockname(listener, (struct sockaddr *)&address, &address_len) != 0) {
+        perror("listen");
+        return 1;
+    }
+    char silent[64];
+    snprintf(silent, sizeof silent, "http://127.0.0.1:%d", ntohs(address.sin_port));
+    matrix_client_options silent_options = {0};
+    silent_options.homeserver = silent;
+    silent_options.request_timeout_ms = 200;
+    if (matrix_client_new(&silent_options, &client) != MATRIX_OK) {
+        fprintf(stderr, "matrix_client_new failed\n");
+        return 1;
+    }
+    matrix_status status = matrix_client_login(client, argv[2], argv[3]);
+    matrix_string error = matrix_client_last_error(client);
+    printf("a server that never answers: status %d: %.*s\n", (int)status, (int)error.len, error.ptr);
+    if (status != MATRIX_ERROR_TIMEOUT || error.len == 0 || strncmp(error.ptr, "no answer", 9) != 0) return 1;
+    matrix_client_free(client);
+    close(listener);
     return 0;
 }

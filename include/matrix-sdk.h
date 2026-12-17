@@ -94,7 +94,12 @@ typedef enum matrix_status {
     MATRIX_ERROR_INVALID_ROOM_STATE = 22,
     /* M_UNSUPPORTED_ROOM_VERSION: the server does not make rooms of the
      * version asked for. */
-    MATRIX_ERROR_UNSUPPORTED_ROOM_VERSION = 23
+    MATRIX_ERROR_UNSUPPORTED_ROOM_VERSION = 23,
+    /* The server sent or took nothing for the request timeout: it is down
+     * or slow, or a server on plain HTTP was asked over https and waits
+     * for the rest of a TLS handshake. matrix_client_last_error says
+     * which. */
+    MATRIX_ERROR_TIMEOUT = 24
 } matrix_status;
 
 typedef struct matrix_string {
@@ -125,6 +130,11 @@ typedef struct matrix_client_options {
      * The same key must open the same store each time. */
     const uint8_t *pickle_key;
     size_t pickle_key_len;
+    /* How long a request waits for the server, at each read of what it
+     * answers and each write of what it sends, before it fails with
+     * MATRIX_ERROR_TIMEOUT. A sync waits its own timeout more. 0 means
+     * 30,000. */
+    uint32_t request_timeout_ms;
 } matrix_client_options;
 
 /* Opens the store and reads the session and the rooms from it. */

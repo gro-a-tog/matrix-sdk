@@ -528,6 +528,25 @@ fn session(d: *Driver) !void {
     try c.discover(d.url);
     try d.want(eql(c.homeserver, d.url), "the homeserver {s}, not {?s}", .{ d.url, c.homeserver });
 
+    try d.step("its name alone is asked over https, which Synapse on plain HTTP does not speak, and fails within the timeout");
+    {
+        const bare = try d.newClient(.{ .request_timeout_ms = 2_000 });
+        const name = std.mem.cutPrefix(u8, d.url, "http://") orelse d.url;
+        const start = Io.Clock.awake.now(d.io).toMilliseconds();
+        const result = bare.discover(name);
+        const elapsed = Io.Clock.awake.now(d.io).toMilliseconds() - start;
+        // Synapse waits for the end of a request line, unless a byte of
+        // the handshake ends one, and then it answers 400, which is no TLS.
+        if (result) |_| {
+            try d.want(false, "a failure, and it succeeded", .{});
+        } else |err| switch (err) {
+            error.Timeout => try d.want(std.mem.find(u8, bare.diagnostics.getMessage(), "TLS handshake") != null, "the diagnostics to name the TLS handshake, not \"{s}\"", .{bare.diagnostics.getMessage()}),
+            error.TlsInitializationFailed => {},
+            else => try d.want(false, "error.Timeout or a failed handshake, not {t}", .{err}),
+        }
+        try d.want(elapsed < 10_000, "an answer within 10 s, not after {d} ms", .{elapsed});
+    }
+
     try d.step("a wrong password is refused with M_FORBIDDEN");
     try d.wantError(error.Forbidden, c.login(.{ .user = d.alice, .password = "not the password" }));
     try d.want(std.mem.eql(u8, c.diagnostics.getErrcode(), "M_FORBIDDEN"), "M_FORBIDDEN, not {s}", .{c.diagnostics.getErrcode()});

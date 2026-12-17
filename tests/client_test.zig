@@ -99,6 +99,123 @@ test "discovery finds the homeserver through its well-known file" {
     try expectEqualStrings(s.url(), c.homeserver.?);
 }
 
+/// A server that takes connections and never answers, as Synapse on plain
+/// HTTP waits for the end of a request line that a TLS handshake never
+/// sends. It accepts none: the kernel takes them. It closes after five
+/// seconds at most, so that a client with no timeout fails rather than
+/// waits forever.
+const Silent = struct {
+    server: std.Io.net.Server,
+    is_done: std.Io.Event = .unset,
+    closer: std.Thread,
+
+    fn start(s: *Silent) !void {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{ .server = try address.listen(io, .{}), .closer = undefined };
+        errdefer s.server.deinit(io);
+        s.closer = try std.Thread.spawn(.{}, close, .{s});
+    }
+
+    fn close(s: *Silent) void {
+        s.is_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+        s.server.deinit(io);
+    }
+
+    fn stop(s: *Silent) void {
+        s.is_done.set(io);
+        s.closer.join();
+    }
+
+    fn port(s: *const Silent) u16 {
+        return s.server.socket.address.getPort();
+    }
+};
+
+test "a request the server never answers fails with error.Timeout, and says whether TLS waited" {
+    var silent: Silent = undefined;
+    try silent.start();
+    defer silent.stop();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}", .{silent.port()});
+    var c = try matrix.Client.init(gpa, io, .{ .homeserver = url, .request_timeout_ms = 200 });
+    defer c.deinit();
+    // The login sends its password as no other request does.
+    try std.testing.expectError(error.Timeout, c.login(.{ .user = "alice", .password = "wonderland" }));
+    try expectEqualStrings("no answer from the server within 200 ms", c.diagnostics.getMessage());
+    try std.testing.expectError(error.Timeout, c.discover(url));
+    // A bare name is asked over https, whose handshake gets no answer.
+    var name_buffer: [32]u8 = undefined;
+    try std.testing.expectError(error.Timeout, c.discover(try std.mem.print(&name_buffer, "127.0.0.1:{d}", .{silent.port()})));
+    try expectEqualStrings("no answer to the TLS handshake within 200 ms: the server may speak plain HTTP", c.diagnostics.getMessage());
+}
+
+/// A server that answers the head of one request with `answer`, a head
+/// and the start of a body, and then sends nothing more until it stops, or
+/// five seconds pass, so that a client with no timeout fails rather than
+/// waits forever.
+const Stalling = struct {
+    server: std.Io.net.Server,
+    answer: []const u8,
+    task: std.Io.Future(void),
+
+    fn start(s: *Stalling, answer: []const u8) !void {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{ .server = try address.listen(io, .{}), .answer = answer, .task = undefined };
+        errdefer s.server.deinit(io);
+        s.task = try io.concurrent(serve, .{s});
+    }
+
+    fn serve(s: *Stalling) void {
+        const stream = s.server.accept(io) catch return;
+        defer stream.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = stream.reader(io, &buffer);
+        while (true) {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+            if (line.len <= 2) break;
+        }
+        var writer = stream.writer(io, &.{});
+        writer.interface.writeAll(s.answer) catch return;
+        io.sleep(.fromSeconds(5), .awake) catch return;
+    }
+
+    fn stop(s: *Stalling) void {
+        s.task.cancel(io);
+        s.server.deinit(io);
+    }
+
+    fn port(s: *const Stalling) u16 {
+        return s.server.socket.address.getPort();
+    }
+};
+
+test "a download whose body stops coming fails with error.Timeout" {
+    var stalling: Stalling = undefined;
+    try stalling.start("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 1000\r\n\r\nabc");
+    defer stalling.stop();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}", .{stalling.port()});
+    var c = try matrix.Client.init(gpa, io, .{ .homeserver = url, .request_timeout_ms = 200 });
+    defer c.deinit();
+    // The old media routes take no access token, so no login is needed.
+    c.has_legacy_media = true;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try std.testing.expectError(error.Timeout, c.download("mxc://fake.local/stalled", &out.writer));
+    try expectEqualStrings("no answer from the server within 200 ms", c.diagnostics.getMessage());
+}
+
+test "a sync waits its long poll on top of the request's timeout" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{ .request_timeout_ms = 100 });
+    defer c.deinit();
+    // The server holds this sync for 300 ms, with nothing to send.
+    const changes = try c.sync(.{ .timeout_ms = 300 });
+    try expectEqual(@as(usize, 0), changes.rooms.items.len);
+}
+
 test "login, whoami and logout" {
     const s = try Server.start();
     defer s.stop();

@@ -48,7 +48,9 @@ const Handle = struct {
             .unauthorized, .forbidden, .not_found, .rate_limited, .server, .bad_request, .room_in_use, .invalid_room_state, .unsupported_room_version => d.status != 0,
             else => false,
         };
-        (if (from_server) w.print("{f}", .{d}) else w.writeAll(@errorName(err))) catch {};
+        // A timeout's diagnostics say what waited, and the server said
+        // nothing.
+        (if (from_server) w.print("{f}", .{d}) else if (status == .timeout) w.writeAll(d.getMessage()) else w.writeAll(@errorName(err))) catch {};
         return status;
     }
 };
@@ -78,6 +80,7 @@ pub const Status = enum(c_int) {
     room_in_use = 21,
     invalid_room_state = 22,
     unsupported_room_version = 23,
+    timeout = 24,
 };
 
 fn statusOf(err: anyerror) Status {
@@ -93,6 +96,7 @@ fn statusOf(err: anyerror) Status {
         error.RoomInUse => .room_in_use,
         error.InvalidRoomState => .invalid_room_state,
         error.UnsupportedRoomVersion => .unsupported_room_version,
+        error.Timeout => .timeout,
         error.ServerError, error.BadResponse, error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken => .server,
         error.InvalidUrl => .invalid_argument,
         error.EncryptionUnavailable => .no_encryption,
@@ -152,6 +156,7 @@ pub const ClientOptions = extern struct {
     relaxed_durability: bool,
     pickle_key: ?[*]const u8,
     pickle_key_len: usize,
+    request_timeout_ms: u32,
 };
 
 fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Status {
@@ -178,6 +183,7 @@ fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Sta
         .durability = if (o.relaxed_durability) .normal else .full,
         .pickle_key = if (o.pickle_key) |p| p[0..o.pickle_key_len] else null,
         .media_cache_path = media_cache_path,
+        .request_timeout_ms = if (o.request_timeout_ms == 0) 30_000 else o.request_timeout_ms,
     }) catch |err| {
         if (media_cache_path) |p| gpa.free(p);
         h.threaded.deinit();

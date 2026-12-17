@@ -55,6 +55,7 @@ const PowerLevels = @import("room/PowerLevels.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 const push = @import("push/root.zig");
 const media = @import("media/root.zig");
+const TimedIo = @import("TimedIo.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const log = std.log.scoped(.matrix);
@@ -62,6 +63,10 @@ const log = std.log.scoped(.matrix);
 gpa: Allocator,
 io: Io,
 http: std.http.Client,
+/// The `Io` of `http`, which gives each read and write of a request its
+/// timeout. It lives on the heap, since the connections `http` keeps hold
+/// its address.
+timed: *TimedIo,
 store: Store,
 options: Options,
 /// The base URL of the client-server API, such as
@@ -201,6 +206,11 @@ pub const Options = struct {
     media_cache_path: ?[]const u8 = null,
     /// How many bytes the media cache may take; 0 keeps nothing.
     media_cache_max_bytes: u64 = 256 * 1024 * 1024,
+    /// How long a request waits for the server, at each read of what it
+    /// answers and each write of what it sends, before it fails with
+    /// `error.Timeout`: so long a download goes on while its bytes come.
+    /// A sync waits its own `timeout_ms` more. Null waits forever.
+    request_timeout_ms: ?u32 = 30_000,
 };
 
 /// What the server answered to a request that failed.
@@ -256,6 +266,11 @@ pub const ApiError = error{
     /// The server failed, or answered in a way the client cannot read.
     ServerError,
     BadResponse,
+    /// The server sent or took nothing for `Options.request_timeout_ms`:
+    /// it is down or slow, or a server on plain HTTP was asked over https
+    /// and waits for the rest of a TLS handshake it reads as a request.
+    /// The diagnostics say which.
+    Timeout,
     InvalidUrl,
     UnknownRoom,
     /// The room is encrypted and the client was made with no pickle key.
@@ -280,10 +295,14 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
     errdefer gpa.free(filter);
     const decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
     errdefer gpa.free(decompress_buffer);
+    const timed = try gpa.create(TimedIo);
+    errdefer gpa.destroy(timed);
+    timed.* = .{ .inner = io, .timeout = requestTimeout(options, 0) };
     var client: Client = .{
         .gpa = gpa,
         .io = io,
-        .http = .{ .allocator = gpa, .io = io },
+        .http = .{ .allocator = gpa, .io = timed.io() },
+        .timed = timed,
         .store = store,
         .options = options,
         .url = .init(gpa),
@@ -315,8 +334,17 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
 
 pub fn deinit(client: *Client) void {
     client.deinitMemory();
+    // After `http`, whose connections close through it.
+    client.gpa.destroy(client.timed);
     client.store.close();
     client.* = undefined;
+}
+
+/// The timeout of each read and write of a request, `wait_ms` more for a
+/// long poll that the server holds as long.
+fn requestTimeout(options: Options, wait_ms: u32) Io.Timeout {
+    const ms = options.request_timeout_ms orelse return .none;
+    return .{ .duration = .{ .raw = .fromMilliseconds(@as(i64, ms) + wait_ms), .clock = .awake } };
 }
 
 fn deinitMemory(client: *Client) void {
@@ -616,7 +644,8 @@ pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth
         .none => .omit,
         .token => .{ .override = client.authorization orelse return error.NotLoggedIn },
     };
-    const result = try client.http.fetch(.{
+    client.timed.has_timed_out = false;
+    const result = client.http.fetch(.{
         .location = .{ .uri = uri },
         .method = method,
         .payload = payload,
@@ -627,7 +656,7 @@ pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth
             .authorization = authorization,
             .content_type = if (payload != null) .{ .override = "application/json" } else .default,
         },
-    });
+    }) catch |err| return client.failOrTimeout(err);
     if (result.status.class() == .success) return;
     return client.fail(@backingInt(result.status), client.body.written());
 }
@@ -676,6 +705,11 @@ pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth:
 /// `std.http.Client.fetch` does, since `fetch` lets go of the connection
 /// before it returns.
 fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
+    client.timed.has_timed_out = false;
+    return client.requestZeroing(method, payload, auth) catch |err| return client.failOrTimeout(err);
+}
+
+fn requestZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
     client.body.clearRetainingCapacity();
     const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
     const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
@@ -715,7 +749,7 @@ fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, au
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
     _ = reader.streamRemaining(&client.body.writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
+        error.ReadFailed => return bodyFailure(&response),
         else => |e| return e,
     };
     const status = response.head.status;
@@ -765,6 +799,37 @@ fn fail(client: *Client, status: u16, body: []const u8) ApiError {
     // fault of the request's, and the media calls read it as such.
     if (status == 400 and !std.mem.eql(u8, errcode, "M_UNRECOGNIZED")) return error.BadRequest;
     return error.BadResponse;
+}
+
+/// Returns `err`, the failure of a request, or `error.Timeout` when one of
+/// its reads or writes waited past its timeout, which `diagnostics` then
+/// tells, with whether the TLS handshake got no answer.
+fn failOrTimeout(client: *Client, err: anytype) (@TypeOf(err) || error{Timeout}) {
+    if (!client.timed.has_timed_out) return err;
+    client.timed.has_timed_out = false;
+    const ms: i96 = switch (client.timed.timeout) {
+        .duration => |d| @divTrunc(d.raw.nanoseconds, std.time.ns_per_ms),
+        .none, .deadline => 0,
+    };
+    const d = &client.diagnostics;
+    d.* = .{};
+    var w: Io.Writer = .fixed(&d.message);
+    if (@as(anyerror, err) == error.TlsInitializationFailed) {
+        w.print("no answer to the TLS handshake within {d} ms: the server may speak plain HTTP", .{ms}) catch {};
+    } else {
+        w.print("no answer from the server within {d} ms", .{ms}) catch {};
+    }
+    d.message_len = @intCast(w.end);
+    return error.Timeout;
+}
+
+/// Why reading the body of `response` failed: the body's own fault, such
+/// as a bad chunk, or the connection's, such as a read that timed out,
+/// which `std.http.Client.Response.bodyErr` does not report.
+fn bodyFailure(response: *const std.http.Client.Response) (std.http.Reader.BodyError || Io.net.Stream.Reader.Error || error{ReadFailed}) {
+    if (response.bodyErr()) |err| return err;
+    const connection = response.request.connection orelse return error.ReadFailed;
+    return connection.stream_reader.err orelse error.ReadFailed;
 }
 
 fn readError(r: *json.Reader, d: *Diagnostics) !void {
@@ -1064,6 +1129,7 @@ pub const fetchProfile = profile_.fetchProfile;
 test {
     _ = membership_;
     _ = profile_;
+    _ = TimedIo;
 }
 
 // Sync.
@@ -1084,7 +1150,12 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
         w.writeAll("&since=") catch return error.OutOfMemory;
         writeQueryValue(w, client.next_batch.items) catch return error.OutOfMemory;
     }
-    try client.send(.GET, null, .token);
+    {
+        // The server holds a long poll as long before it answers.
+        client.timed.timeout = requestTimeout(client.options, options.timeout_ms);
+        defer client.timed.timeout = requestTimeout(client.options, 0);
+        try client.send(.GET, null, .token);
+    }
     const changes = try client.processSync();
     client.releaseBody();
     if (client.crypto) |*m| {
@@ -3203,8 +3274,9 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
         }
     }
 
+    client.timed.has_timed_out = false;
     var request: std.http.Client.Request = undefined;
-    var response = try client.openMedia(&request, server, media_id, thumbnail);
+    var response = client.openMedia(&request, server, media_id, thumbnail) catch |err| return client.failOrTimeout(err);
     defer request.deinit();
     const content_type = client.keepContentType(response.head.content_type orelse "application/octet-stream");
     var transfer: [64]u8 = undefined;
@@ -3212,7 +3284,7 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
     const fits = if (response.head.content_length) |n| n + media.Cache.magic.len + 1 + content_type.len <= cache.max_bytes else true;
     if (sink == .plain and !(may_keep and fits)) {
         const size = body.streamRemaining(sink.plain) catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            error.ReadFailed => return client.failOrTimeout(bodyFailure(&response)),
             error.WriteFailed => return error.WriteFailed,
         };
         return .{ .content_type = content_type, .size = size };
@@ -3228,7 +3300,7 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
     const file_writer = &pending.writer.interface;
     switch (sink) {
         .plain => _ = body.streamRemaining(file_writer) catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            error.ReadFailed => return client.failOrTimeout(bodyFailure(&response)),
             error.WriteFailed => return pending.writer.err.?,
         },
         .encrypted => |e| {
@@ -3236,7 +3308,7 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
             var hash_buffer: [4096]u8 = undefined;
             var hashed: Io.Writer.Hashed(Sha256) = .initHasher(file_writer, .init(.{}), &hash_buffer);
             _ = body.streamRemaining(&hashed.writer) catch |err| switch (err) {
-                error.ReadFailed => return response.bodyErr().?,
+                error.ReadFailed => return client.failOrTimeout(bodyFailure(&response)),
                 error.WriteFailed => return pending.writer.err.?,
             };
             try hashed.writer.flush();
@@ -3388,6 +3460,11 @@ const UploadEncryption = struct {
 };
 
 fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
+    client.timed.has_timed_out = false;
+    return client.requestUpload(reader, size, options, encryption) catch |err| return client.failOrTimeout(err);
+}
+
+fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
     const w = try client.beginUrl("/_matrix/media/v3/upload");
     if (options.filename) |f| {
         w.writeAll("?filename=") catch return error.OutOfMemory;
@@ -3421,7 +3498,7 @@ fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOpti
     client.body.clearRetainingCapacity();
     var transfer: [64]u8 = undefined;
     _ = response.reader(&transfer).streamRemaining(&client.body.writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
+        error.ReadFailed => return bodyFailure(&response),
         error.WriteFailed => return error.OutOfMemory,
     };
     if (response.head.status.class() != .success) return client.fail(@backingInt(response.head.status), client.body.written());

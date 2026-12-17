@@ -39,6 +39,13 @@ while (true) {
 
 A client must not move once it has made a request.
 
+Each read and each write of a request waits at most `request_timeout_ms`,
+30 seconds unless the options say otherwise, and a sync waits its own
+`timeout_ms` more, as matrix-rust-sdk times its requests. A request that
+waits longer fails with `error.Timeout` (`MATRIX_ERROR_TIMEOUT` in C), and
+the diagnostics say what waited: a server on plain HTTP asked over https
+leaves the TLS handshake with no answer.
+
 ## From C
 
 ```c
