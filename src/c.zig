@@ -1087,6 +1087,33 @@ fn userTrust(h: *Handle, user_id: [*:0]const u8, result: ?*UserTrust) callconv(.
     return .ok;
 }
 
+pub const KeyStatus = extern struct {
+    has_master: bool,
+    has_self_signing: bool,
+    has_user_signing: bool,
+    has_backup_key: bool,
+    is_backing_up: bool,
+};
+
+fn keyStatus(h: *Handle, result: ?*KeyStatus) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const s = h.client.getKeyStatus() catch |err| return h.fail(err);
+    out.* = .{
+        .has_master = s.has_master,
+        .has_self_signing = s.has_self_signing,
+        .has_user_signing = s.has_user_signing,
+        .has_backup_key = s.has_backup_key,
+        .is_backing_up = s.is_backing_up,
+    };
+    return .ok;
+}
+
+fn countUnbackedKeys(h: *Handle, result: ?*u64) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    out.* = h.client.countUnbackedKeys() catch |err| return h.fail(err);
+    return .ok;
+}
+
 fn eventTrust(h: *Handle, room: *const Room, index: usize, result: ?*Trust, has_trust: ?*bool) callconv(.c) Status {
     if (index >= room.timeline.len()) return .invalid_argument;
     const t = h.client.eventTrust(room, index) catch |err| return h.fail(err);
@@ -1280,6 +1307,8 @@ comptime {
         .{ &enableBackup, "matrix_client_enable_backup" },
         .{ &uploadBackup, "matrix_client_upload_backup" },
         .{ &restoreBackup, "matrix_client_restore_backup" },
+        .{ &keyStatus, "matrix_client_key_status" },
+        .{ &countUnbackedKeys, "matrix_client_count_unbacked_keys" },
     }) |entry| @export(entry[0], .{ .name = entry[1] });
 }
 

@@ -236,6 +236,7 @@ pub const Query = enum {
     put_tracked_user,
     get_tracked_user,
     load_unbacked,
+    count_unbacked,
     put_backed_up,
     delete_backed_up,
     delete_every_backed_up,
@@ -424,6 +425,10 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .load_unbacked =
     \\SELECT session_id, room_id, sender_key, signing_key, is_imported, pickle FROM inbound_group_session
     \\WHERE NOT EXISTS (SELECT 1 FROM value WHERE key = 'backed_up:' || session_id) ORDER BY room_id LIMIT ?1
+    ,
+    .count_unbacked =
+    \\SELECT count(*) FROM inbound_group_session
+    \\WHERE NOT EXISTS (SELECT 1 FROM value WHERE key = 'backed_up:' || session_id)
     ,
     .put_backed_up = "INSERT OR REPLACE INTO value (key, value) VALUES ('backed_up:' || ?1, '1')",
     .delete_backed_up = "DELETE FROM value WHERE key = 'backed_up:' || ?1",
@@ -1035,6 +1040,14 @@ pub fn loadUnbacked(store: *Store, limit: usize, visitor: anytype) !void {
             .pickle = try s.getColumn([]const u8, 5),
         });
     }
+}
+
+/// How many room keys have not gone to the key backup.
+pub fn countUnbacked(store: *Store) Error!u64 {
+    const s = try store.statement(.count_unbacked);
+    defer s.reset();
+    if (!try s.step(&store.diagnostics)) return 0;
+    return @intCast(try s.getColumn(i64, 0));
 }
 
 /// Records that the room key `session_id` went to the key backup.

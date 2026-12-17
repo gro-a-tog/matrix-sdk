@@ -529,6 +529,9 @@ test "a backup that no trusted key signed is refused" {
     _ = try b.sendText(b.getRoom(vault_id).?, "a key the backup must not get", .{});
     _ = try a2.sync(.{});
     try a2.uploadBackup();
+    const status = try a2.getKeyStatus();
+    try expect(status.has_backup_key and !status.is_backing_up);
+    try expectEqual(@as(u64, 1), try a2.countUnbackedKeys());
     const world = s.hs.lock();
     defer s.hs.unlock();
     try expectEqual(@as(usize, 0), world.trust.backups.items[0].keys.items.len);
@@ -694,6 +697,49 @@ test "a device that holds the backup key and uses no backup, as one before this 
         try expectEqual(i + 2, after.len);
         if (i == 0) try expectEqualStrings(before[0], after[0]);
     }
+}
+
+test "the client says which private keys this device holds, whether it backs up, and how many room keys the backup lacks" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    const none: Client.KeyStatus = .{ .has_master = false, .has_self_signing = false, .has_user_signing = false, .has_backup_key = false, .is_backing_up = false };
+    try expectEqual(none, try a1.getKeyStatus());
+    try expectEqual(@as(u64, 0), try a1.countUnbackedKeys());
+    try a1.bootstrapCrossSigning(.{});
+    var status = try a1.getKeyStatus();
+    try expect(status.has_master and status.has_self_signing and status.has_user_signing);
+    try expect(!status.has_backup_key and !status.is_backing_up);
+
+    // A room key with no backup is one the backup lacks.
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "a key for alice", .{});
+    _ = try a1.sync(.{});
+    try expectEqual(@as(u64, 1), try a1.countUnbackedKeys());
+    _ = try a1.enableBackup();
+    status = try a1.getKeyStatus();
+    try expect(status.has_backup_key and status.is_backing_up);
+    try expectEqual(@as(u64, 1), try a1.countUnbackedKeys());
+    try a1.uploadBackup();
+    try expectEqual(@as(u64, 0), try a1.countUnbackedKeys());
+    // A key of its own is lacking until the sync after it.
+    _ = try a1.sendText(a1.getRoom(vault_id).?, "a key of alice's own", .{});
+    try expectEqual(@as(u64, 1), try a1.countUnbackedKeys());
+    _ = try a1.sync(.{});
+    try expectEqual(@as(u64, 0), try a1.countUnbackedKeys());
+    const recovery = try a1.enableSecretStorage(.{});
+
+    // A new device holds nothing until it opens secret storage.
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    try expectEqual(none, try a2.getKeyStatus());
+    try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+    try expectEqual(Client.KeyStatus{ .has_master = true, .has_self_signing = true, .has_user_signing = true, .has_backup_key = true, .is_backing_up = true }, try a2.getKeyStatus());
 }
 
 test "the fake reads the backup version of an upload larger than its buffer" {

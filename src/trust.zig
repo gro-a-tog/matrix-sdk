@@ -346,6 +346,47 @@ pub fn masterKey(client: *Client, user_id: []const u8) !?[32]u8 {
     return identity.master;
 }
 
+/// What this device holds of its user's private keys, and whether it adds
+/// its room keys to the server's key backup, which decide what it can do
+/// for its user. As matrix-rust-sdk's `CrossSigningStatus`, with the
+/// backup beside it.
+pub const KeyStatus = struct {
+    /// The private master key, which signs the user's other keys.
+    has_master: bool,
+    /// The private self-signing key, which signs the user's devices.
+    has_self_signing: bool,
+    /// The private user-signing key, which signs the users the user
+    /// verified.
+    has_user_signing: bool,
+    /// The backup's private key, which reads the room keys in it.
+    has_backup_key: bool,
+    /// Whether the device adds its room keys to a backup: one it made,
+    /// restored from, or took the key of, which this user's keys vouch for
+    /// as far as the client has checked.
+    is_backing_up: bool,
+};
+
+pub fn getKeyStatus(client: *Client) !KeyStatus {
+    const m = try machine(client);
+    const private = try Trust.privateKeys(m, &client.store);
+    const b = try Trust.loadBackup(m, &client.store);
+    return .{
+        .has_master = private.has(.master),
+        .has_self_signing = private.has(.self_signing),
+        .has_user_signing = private.has(.user_signing),
+        .has_backup_key = b.decryption != null,
+        .is_backing_up = b.version != null and (!b.is_checked or b.is_trusted),
+    };
+}
+
+/// How many of the room keys the device holds have not gone to the key
+/// backup: every one, when it adds to no backup. A device that signs out
+/// loses those that no other device holds.
+pub fn countUnbackedKeys(client: *Client) !u64 {
+    _ = try machine(client);
+    return client.store.countUnbacked();
+}
+
 /// Calls `visitor.device(device_id, curve25519, ed25519)` for each device
 /// of `user_id` that the client knows, with its keys in base64.
 pub fn loadDevices(client: *Client, user_id: []const u8, visitor: anytype) !void {

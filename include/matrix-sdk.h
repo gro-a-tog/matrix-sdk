@@ -892,6 +892,25 @@ matrix_status matrix_client_upload_backup(matrix_client *client);
  * the user's keys do not vouch for fails with MATRIX_ERROR_UNTRUSTED. */
 matrix_status matrix_client_restore_backup(matrix_client *client);
 
+/* What this device holds of the user's private keys, and whether it adds
+ * its room keys to the key backup, which decide what it can do: sign the
+ * user's devices and other users, make a new recovery key, and read and
+ * add to the backup. */
+typedef struct matrix_key_status {
+    bool has_master;
+    bool has_self_signing;
+    bool has_user_signing;
+    bool has_backup_key;
+    /* The device adds its room keys to a backup that it made, restored
+     * from or took the key of, which the user's keys vouch for. */
+    bool is_backing_up;
+} matrix_key_status;
+matrix_status matrix_client_key_status(matrix_client *client, matrix_key_status *status);
+/* How many of the room keys the device holds have not gone to the key
+ * backup: every one, when it adds to no backup. A device that signs out
+ * loses those that no other device holds, so a sign-out warns of them. */
+matrix_status matrix_client_count_unbacked_keys(matrix_client *client, uint64_t *count);
+
 #ifdef __cplusplus
 }
 #endif
