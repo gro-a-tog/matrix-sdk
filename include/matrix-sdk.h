@@ -272,9 +272,10 @@ matrix_status matrix_room_member_at(const matrix_room *room, size_t index, matri
 /* MATRIX_ERROR_NOT_FOUND when the room holds no such member. */
 matrix_status matrix_room_get_member(const matrix_room *room, const char *user_id, matrix_member *member);
 
-/* Who invited the user to a room they are invited to.
- * MATRIX_ERROR_NOT_FOUND when the user is not invited, or the invite did
- * not say. */
+/* Who invited the user to a room they are invited to, as the invite's
+ * member event says. A room read from the store knows it once
+ * matrix_client_load_room read its members. MATRIX_ERROR_NOT_FOUND when
+ * the user is not invited, or the invite did not say. */
 matrix_status matrix_client_room_inviter(matrix_client *client, const matrix_room *room, matrix_string *inviter);
 
 /* The level of a creator of a room of version 12 or later, who outranks
