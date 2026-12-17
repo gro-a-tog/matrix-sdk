@@ -271,6 +271,7 @@ comptime {
     std.lang.assert(@as(u16, @bitCast(What{ .decrypted = true })) == 1 << 11);
     std.lang.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
     std.lang.assert(@as(u16, @bitCast(What{ .checked = true })) == 1 << 13);
+    std.lang.assert(@as(u16, @bitCast(What{ .power_levels = true })) == 1 << 14);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
@@ -337,13 +338,7 @@ fn roomGetInfo(room: *const Room, result: ?*RoomInfo) callconv(.c) Status {
         .topic = .ofOptional(room.topic),
         .avatar_url = .ofOptional(room.avatar_url),
         .canonical_alias = .ofOptional(room.canonical_alias),
-        .membership = switch (room.membership) {
-            .join => .join,
-            .invite => .invite,
-            .leave => .leave,
-            .knock => .knock,
-            .ban => .ban,
-        },
+        .membership = membershipOf(room.membership),
         .is_encrypted = room.isEncrypted(),
         .joined_member_count = room.joined_member_count,
         .invited_member_count = room.invited_member_count,
@@ -366,6 +361,162 @@ fn roomDisplayName(h: *Handle, room: *const Room, result: ?*String) callconv(.c)
 fn loadRoom(h: *Handle, room: *Room) callconv(.c) Status {
     h.client.load(room) catch |err| return h.fail(err);
     return .ok;
+}
+
+fn membershipOf(m: Room.Membership) Membership {
+    return switch (m) {
+        .join => .join,
+        .invite => .invite,
+        .leave => .leave,
+        .knock => .knock,
+        .ban => .ban,
+    };
+}
+
+pub const Member = extern struct {
+    size: usize = @sizeOf(Member),
+    user_id: String,
+    display_name: String,
+    avatar_url: String,
+    membership: Membership,
+    sender: String,
+};
+
+fn writeMember(out: *Member, user_id: []const u8, member: Room.Member) Status {
+    return writeSized(Member, out, .{
+        .user_id = .of(user_id),
+        .display_name = .ofOptional(member.display_name),
+        .avatar_url = .ofOptional(member.avatar_url),
+        .membership = membershipOf(member.membership),
+        .sender = .ofOptional(member.sender),
+    });
+}
+
+fn memberCount(room: *const Room) callconv(.c) usize {
+    return room.members.count();
+}
+
+fn memberAt(room: *const Room, index: usize, result: ?*Member) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    if (index >= room.members.count()) return .invalid_argument;
+    return writeMember(out, room.members.keys()[index], room.members.values()[index]);
+}
+
+fn getMember(room: *const Room, user_id: [*:0]const u8, result: ?*Member) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const i = room.members.getIndex(std.mem.span(user_id)) orelse return .not_found;
+    return writeMember(out, room.members.keys()[i], room.members.values()[i]);
+}
+
+fn roomInviter(h: *Handle, room: *const Room, result: ?*String) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const inviter = h.client.getInviter(room) orelse return .not_found;
+    out.* = .of(inviter);
+    return .ok;
+}
+
+pub const Action = enum(c_int) {
+    ban = 0,
+    unban = 1,
+    kick = 2,
+    invite = 3,
+    redact_own = 4,
+    redact_other = 5,
+    send_message = 6,
+    send_state = 7,
+    notify = 8,
+    _,
+};
+
+/// The action of the header's enum, with its argument: the user it is
+/// done to, which may be NULL, or the event type or notification key it
+/// needs.
+fn actionOf(action: Action, argument: ?[*:0]const u8) ?matrix.room.PowerLevels.Action {
+    const arg = optionalSpan(argument);
+    return switch (action) {
+        .ban => .{ .ban = arg },
+        .unban => .{ .unban = arg },
+        .kick => .{ .kick = arg },
+        .invite => .invite,
+        .redact_own => .redact_own,
+        .redact_other => .redact_other,
+        .send_message => .{ .send_message = arg orelse return null },
+        .send_state => .{ .send_state = arg orelse return null },
+        .notify => .{ .notify = arg orelse return null },
+        _ => null,
+    };
+}
+
+pub const PowerLevels = extern struct {
+    size: usize = @sizeOf(PowerLevels),
+    users_default: i64,
+    events_default: i64,
+    state_default: i64,
+    invite: i64,
+    kick: i64,
+    ban: i64,
+    redact: i64,
+    has_event: bool,
+    has_privileged_creators: bool,
+};
+
+fn roomPowerLevels(h: *Handle, room: *Room, result: ?*PowerLevels) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const levels = h.client.getPowerLevels(room) catch |err| return h.fail(err);
+    return writeSized(PowerLevels, out, .{
+        .users_default = levels.users_default,
+        .events_default = levels.events_default,
+        .state_default = levels.state_default,
+        .invite = levels.invite,
+        .kick = levels.kick,
+        .ban = levels.ban,
+        .redact = levels.redact,
+        .has_event = levels.has_event,
+        .has_privileged_creators = levels.has_privileged_creators,
+    });
+}
+
+fn roomPowerLevel(h: *Handle, room: *Room, user_id: [*:0]const u8, result: ?*i64) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const levels = h.client.getPowerLevels(room) catch |err| return h.fail(err);
+    out.* = levels.getUserLevel(std.mem.span(user_id));
+    return .ok;
+}
+
+fn roomAllows(h: *Handle, room: *Room, user_id: [*:0]const u8, action: Action, argument: ?[*:0]const u8, result: ?*bool) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const a = actionOf(action, argument) orelse return .invalid_argument;
+    const levels = h.client.getPowerLevels(room) catch |err| return h.fail(err);
+    out.* = levels.allows(std.mem.span(user_id), a);
+    return .ok;
+}
+
+pub const Profile = extern struct {
+    size: usize = @sizeOf(Profile),
+    display_name: String,
+    avatar_url: String,
+};
+
+fn fetchProfile(h: *Handle, user_id: [*:0]const u8, result: ?*Profile) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const profile = h.client.fetchProfile(std.mem.span(user_id)) catch |err| return h.fail(err);
+    return writeSized(Profile, out, .{
+        .display_name = .ofOptional(profile.display_name),
+        .avatar_url = .ofOptional(profile.avatar_url),
+    });
+}
+
+fn getProfile(h: *const Handle, result: ?*Profile) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const profile = h.client.profile.profile;
+    return writeSized(Profile, out, .{
+        .display_name = .ofOptional(profile.display_name),
+        .avatar_url = .ofOptional(profile.avatar_url),
+    });
+}
+
+fn hasProfileChange(h: *const Handle) callconv(.c) bool {
+    return h.client.changes.has_profile;
 }
 
 pub const SendState = enum(c_int) { remote = 0, sending = 1, sent = 2, failed = 3 };
@@ -1146,6 +1297,16 @@ comptime {
         .{ &roomGetInfo, "matrix_room_get_info" },
         .{ &roomDisplayName, "matrix_client_room_display_name" },
         .{ &loadRoom, "matrix_client_load_room" },
+        .{ &memberCount, "matrix_room_member_count" },
+        .{ &memberAt, "matrix_room_member_at" },
+        .{ &getMember, "matrix_room_get_member" },
+        .{ &roomInviter, "matrix_client_room_inviter" },
+        .{ &roomPowerLevels, "matrix_client_room_power_levels" },
+        .{ &roomPowerLevel, "matrix_client_room_power_level" },
+        .{ &roomAllows, "matrix_client_room_allows" },
+        .{ &fetchProfile, "matrix_client_fetch_profile" },
+        .{ &getProfile, "matrix_client_get_profile" },
+        .{ &hasProfileChange, "matrix_client_has_profile_change" },
         .{ &timelineLen, "matrix_room_timeline_len" },
         .{ &timelineItem, "matrix_room_timeline_item" },
         .{ &paginateBack, "matrix_client_paginate_back" },
