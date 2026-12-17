@@ -597,7 +597,11 @@ test "a device answers a request for a room key from its user's verified devices
     const b_device = b.device_id.?;
 
     // A device of alice that a1 has not verified, and a device of bob,
-    // ask a1 for the session it holds, and hear nothing.
+    // which a1 verified, ask a1 for the session it holds, and hear
+    // nothing.
+    const vb = try a1.requestVerification(bob, .{});
+    _ = try walk(&a1, vb, &b);
+    try expectEqual(DeviceTrust.verified, try a1.deviceTrust(bob, b_device));
     try requestKey(s, alice, a3_device, a1_device, session_id, "fromA3");
     try requestKey(s, bob, b_device, a1_device, session_id, "fromBob");
     _ = try a1.sync(.{});
