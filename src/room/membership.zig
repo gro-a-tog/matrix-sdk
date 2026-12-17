@@ -64,6 +64,7 @@ pub fn join(client: *Client, id_or_alias: []const u8, options: JoinOptions) !*Ro
     const room_id = (try client.bodyString("room_id")) orelse return error.BadResponse;
     const r, _ = try client.getOrAddRoom(room_id);
     r.membership = .join;
+    try setOwnMember(client, r, .join);
     client.noteUnsynced(r);
     try writeRoom(client, r);
     if (invited) |room| if (try readInvite(client, room)) |inviter| {
@@ -84,6 +85,7 @@ pub fn leave(client: *Client, r: *Room, reason: ?[]const u8) !void {
     try client.unsynced_rooms.ensureUnusedCapacity(client.gpa, 1);
     try client.send(.POST, client.payload.written(), .token);
     r.membership = .leave;
+    try setOwnMember(client, r, .leave);
     client.noteUnsynced(r);
     try client.begin();
     errdefer client.rollback();
@@ -109,9 +111,23 @@ pub fn invite(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u
     }
     p.writeByte('}') catch return error.OutOfMemory;
     try client.send(.POST, client.payload.written(), .token);
-    if (r.members.getPtr(user_id)) |member| {
-        if (member.membership != .join) member.membership = .invite;
-    } else _ = try r.setMember(client.gpa, user_id, .invite, null, null);
+    const me = client.user_id orelse return;
+    const member = r.members.get(user_id);
+    if (member) |m| if (m.membership == .join) return;
+    const display_name = if (member) |m| m.display_name else null;
+    const avatar_url = if (member) |m| m.avatar_url else null;
+    _ = try r.setMember(client.gpa, user_id, me, .invite, display_name, avatar_url);
+}
+
+/// Records the user's own `membership` of `r`, which they changed
+/// themself, before the sync that brings their member event, with the
+/// profile the room knew them by, or their own.
+fn setOwnMember(client: *Client, r: *Room, membership: Room.Membership) !void {
+    const me = client.user_id orelse return;
+    const member = r.members.get(me);
+    const display_name = if (member) |m| m.display_name else client.profile.profile.display_name;
+    const avatar_url = if (member) |m| m.avatar_url else client.profile.profile.avatar_url;
+    _ = try r.setMember(client.gpa, me, me, membership, display_name, avatar_url);
 }
 
 /// Forgets `r`, which the user left: the server sends it no more, and the
@@ -222,8 +238,10 @@ pub fn createRoom(client: *Client, options: CreateOptions) !*Room {
             megolm_algorithm;
         _ = try Room.setString(gpa, &r.encryption, algorithm);
     }
-    for (options.invite) |user_id| _ = try r.setMember(gpa, user_id, .invite, null, null);
-    if (client.user_id) |me| _ = try r.setMember(gpa, me, .join, null, null);
+    if (client.user_id) |me| {
+        for (options.invite) |user_id| _ = try r.setMember(gpa, user_id, me, .invite, null, null);
+    }
+    try setOwnMember(client, r, .join);
     {
         try client.begin();
         errdefer client.rollback();

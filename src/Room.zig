@@ -122,10 +122,15 @@ pub const Member = struct {
     membership: Membership = .join,
     display_name: ?[]const u8 = null,
     avatar_url: ?[]const u8 = null,
+    /// Who changed the membership, the sender of the member event, when
+    /// it was not the member: who invited them, kicked them, banned them or
+    /// lifted their ban. Null when the member changed it themself.
+    sender: ?[]const u8 = null,
 
     fn deinit(member: *Member, gpa: Allocator) void {
-        if (member.display_name) |s| gpa.free(s);
-        if (member.avatar_url) |s| gpa.free(s);
+        for ([_]?[]const u8{ member.display_name, member.avatar_url, member.sender }) |field| {
+            if (field) |s| gpa.free(s);
+        }
         member.* = undefined;
     }
 };
@@ -191,8 +196,9 @@ pub fn setString(gpa: Allocator, field: *?[]const u8, value: ?[]const u8) Alloca
     return true;
 }
 
-/// Records `member` for `user_id`. Returns whether it changed.
-pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, membership: Membership, display_name: ?[]const u8, avatar_url: ?[]const u8) Allocator.Error!bool {
+/// Records the member event of `user_id`, which `sender` sent. Returns
+/// whether it changed.
+pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, sender: []const u8, membership: Membership, display_name: ?[]const u8, avatar_url: ?[]const u8) Allocator.Error!bool {
     const gop = try room.members.getOrPut(gpa, user_id);
     if (!gop.found_existing) {
         gop.key_ptr.* = gpa.dupe(u8, user_id) catch |err| {
@@ -206,6 +212,8 @@ pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, membership: M
     member.membership = membership;
     if (try setString(gpa, &member.display_name, display_name)) changed = true;
     if (try setString(gpa, &member.avatar_url, avatar_url)) changed = true;
+    const by_other = if (std.mem.eql(u8, sender, user_id)) null else sender;
+    if (try setString(gpa, &member.sender, by_other)) changed = true;
     return changed;
 }
 
@@ -320,13 +328,27 @@ test writeDisplayName {
     defer room.deinit(gpa);
     try std.testing.expectFmt("Empty Room", "{f}", .{room});
     _ = try room.setHeroes(gpa, &.{ "@bob:x", "@carol:x" });
-    _ = try room.setMember(gpa, "@bob:x", .join, "Bob", null);
+    _ = try room.setMember(gpa, "@bob:x", "@bob:x", .join, "Bob", null);
     room.joined_member_count = 3;
     try std.testing.expectFmt("Bob and @carol:x", "{f}", .{room});
     room.joined_member_count = 5;
     try std.testing.expectFmt("Bob and @carol:x and 2 others", "{f}", .{room});
     _ = try setString(gpa, &room.name, "Garden");
     try std.testing.expectFmt("Garden", "{f}", .{room});
+}
+
+test setMember {
+    const gpa = std.testing.allocator;
+    const room = try Room.init(gpa, "!r:x");
+    defer room.deinit(gpa);
+    try std.testing.expect(try room.setMember(gpa, "@bob:x", "@alice:x", .invite, "Bob", null));
+    try std.testing.expectEqualStrings("@alice:x", room.members.get("@bob:x").?.sender.?);
+    try std.testing.expect(!try room.setMember(gpa, "@bob:x", "@alice:x", .invite, "Bob", null));
+    // Bob joins by himself.
+    try std.testing.expect(try room.setMember(gpa, "@bob:x", "@bob:x", .join, "Bob", null));
+    try std.testing.expectEqual(null, room.members.get("@bob:x").?.sender);
+    try std.testing.expect(try room.setMember(gpa, "@bob:x", "@mod:x", .ban, null, null));
+    try std.testing.expectEqualStrings("@mod:x", room.members.get("@bob:x").?.sender.?);
 }
 
 test setReceipt {

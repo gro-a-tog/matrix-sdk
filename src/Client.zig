@@ -476,7 +476,7 @@ pub fn load(client: *Client, room: *Room) !void {
             var r: json.Reader = .init(c.gpa, raw, c.json_stack, arena);
             defer c.json_stack = r.finish();
             const e = try Event.read(&r);
-            _ = try c.applyMember(v.room, user_id, e.content);
+            _ = try c.applyMember(v.room, user_id, e.sender, e.content);
         }
         pub fn receipt(v: @This(), user_id: []const u8, receipt_type: []const u8, event_id: []const u8, ts: i64) !void {
             _ = try v.room.setReceipt(v.client.gpa, user_id, event_id, ts, std.mem.eql(u8, receipt_type, "m.read.private"));
@@ -1656,7 +1656,7 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     const t = e.type;
     if (std.mem.eql(u8, t, "m.room.member")) {
         const fields = try client.readStateFields(e.content);
-        if (try client.applyMemberFields(r, state_key, fields)) what.members = true;
+        if (try client.applyMemberFields(r, state_key, e.sender, fields)) what.members = true;
         if (client.user_id) |me| if (std.mem.eql(u8, me, state_key)) {
             if (fields.membership) |m| if (Room.Membership.parse(m)) |membership| {
                 if (membership != r.membership and r.membership != .join) what.joined = membership == .join;
@@ -1692,15 +1692,26 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     try client.store.putState(r.store_id, t, state_key, e.raw);
 }
 
-/// Files the member event of `user_id` with `content`. Returns whether
-/// the member changed.
-fn applyMember(client: *Client, r: *Room, user_id: []const u8, content: []const u8) !bool {
-    return client.applyMemberFields(r, user_id, try client.readStateFields(content));
+/// Files the member event of `user_id`, which `sender` sent, with
+/// `content`. Returns whether the member changed.
+fn applyMember(client: *Client, r: *Room, user_id: []const u8, sender: []const u8, content: []const u8) !bool {
+    return client.applyMemberFields(r, user_id, sender, try client.readStateFields(content));
 }
 
-fn applyMemberFields(client: *Client, r: *Room, user_id: []const u8, fields: StateFields) !bool {
+fn applyMemberFields(client: *Client, r: *Room, user_id: []const u8, sender: []const u8, fields: StateFields) !bool {
     const membership = if (fields.membership) |m| Room.Membership.parse(m) orelse .leave else .leave;
-    return r.setMember(client.gpa, user_id, membership, fields.displayname, fields.avatar_url);
+    return r.setMember(client.gpa, user_id, sender, membership, fields.displayname, fields.avatar_url);
+}
+
+/// The user who invited the user to `r`, while the user is invited: the
+/// sender of their own member event, as the stripped state of the sync's
+/// `invite` section gives it. Null for a room the user is not invited to,
+/// and for a room read from the store until `load` read its members.
+pub fn getInviter(client: *const Client, r: *const Room) ?[]const u8 {
+    if (r.membership != .invite) return null;
+    const me = client.user_id orelse return null;
+    const member = r.members.get(me) orelse return null;
+    return member.sender;
 }
 
 /// The power levels of `r`, from its `m.room.power_levels` and
@@ -2356,7 +2367,7 @@ fn fetchMembers(client: *Client, r: *Room) !void {
         const key = e.state_key orelse continue;
         if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
         try client.store.putState(r.store_id, e.type, key, e.raw);
-        _ = try client.applyMember(r, key, e.content);
+        _ = try client.applyMember(r, key, e.sender, e.content);
     }
     try client.commit();
     r.has_all_members = true;
@@ -2699,7 +2710,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         const key = e.state_key orelse continue;
         if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
         try client.store.addState(r.store_id, e.type, key, e.raw);
-        if (r.members.get(key) == null) _ = try client.applyMember(r, key, e.content);
+        if (r.members.get(key) == null) _ = try client.applyMember(r, key, e.sender, e.content);
     }
     try client.commit();
     try client.buildClears();
