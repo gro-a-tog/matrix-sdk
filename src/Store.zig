@@ -134,6 +134,7 @@ const schema =
     \\) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS told_no_olm (curve25519 TEXT PRIMARY KEY) WITHOUT ROWID;
     \\CREATE TABLE IF NOT EXISTS olm_unwedged (sender_key TEXT PRIMARY KEY, at INTEGER NOT NULL) WITHOUT ROWID;
+    \\CREATE TABLE IF NOT EXISTS olm_account (id INTEGER PRIMARY KEY CHECK (id = 0), pickle TEXT NOT NULL);
 ;
 
 /// The version of the schema in `PRAGMA user_version`, and the steps that
@@ -141,7 +142,7 @@ const schema =
 /// that has an event table was written before encryption; a new one gets
 /// every table from `schema` and needs no step. The steps run after
 /// `schema`, so the tables it adds are there for them.
-const schema_version = 2;
+const schema_version = 3;
 const migrations = [schema_version][:0]const u8{
     // 0 to 1: what an encrypted event decrypted to, or the session it
     // waits for.
@@ -159,6 +160,11 @@ const migrations = [schema_version][:0]const u8{
     \\  WHERE missing_session IS NOT NULL GROUP BY room, missing_session;
     \\ALTER TABLE event DROP COLUMN decrypted;
     \\ALTER TABLE event DROP COLUMN missing_session;
+    ,
+    // 2 to 3: the pickled Olm account leaves the value table for one of
+    // its own, as `getOlmAccount` says why.
+    \\INSERT INTO olm_account (id, pickle) SELECT 0, value FROM value WHERE key = 'olm_account';
+    \\DELETE FROM value WHERE key = 'olm_account';
     ,
 };
 
@@ -212,6 +218,8 @@ pub const Query = enum {
     put_told_no_olm,
     get_unwedged,
     put_unwedged,
+    get_olm_account,
+    put_olm_account,
     put_olm_session,
     load_olm_sessions,
     put_inbound_group_session,
@@ -371,6 +379,8 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .put_told_no_olm = "INSERT INTO told_no_olm (curve25519) VALUES (?1) ON CONFLICT DO NOTHING",
     .get_unwedged = "SELECT at FROM olm_unwedged WHERE sender_key = ?1",
     .put_unwedged = "INSERT INTO olm_unwedged (sender_key, at) VALUES (?1, ?2) ON CONFLICT (sender_key) DO UPDATE SET at = excluded.at",
+    .get_olm_account = "SELECT pickle FROM olm_account WHERE id = 0",
+    .put_olm_account = "INSERT INTO olm_account (id, pickle) VALUES (0, ?1) ON CONFLICT (id) DO UPDATE SET pickle = excluded.pickle",
     .put_olm_session =
     \\INSERT INTO olm_session (sender_key, session_id, pickle, last_used) VALUES (?1, ?2, ?3, ?4)
     \\ON CONFLICT (sender_key, session_id) DO UPDATE SET pickle = excluded.pickle, last_used = excluded.last_used
@@ -894,6 +904,22 @@ pub fn getState(store: *Store, room: i64, event_type: []const u8, state_key: []c
 
 /// Writes the pickle of the Olm session `session_id` with the device whose
 /// identity key is `sender_key`.
+/// Copies the pickled Olm account into memory from `gpa` and returns it,
+/// or null when the store has none. It has a table of its own: at near
+/// 5 KiB it runs onto overflow pages, and in the value table, which keeps
+/// each row in the tree its lookups search, SQLite read all of it whenever
+/// a lookup of another key compared against it, as SQLite's page on
+/// tables without a rowid warns of large rows.
+pub fn getOlmAccount(store: *Store, gpa: std.mem.Allocator) (Error || std.mem.Allocator.Error)!?[]u8 {
+    const s = (try store.first(.get_olm_account, .{})) orelse return null;
+    defer s.reset();
+    return try gpa.dupe(u8, try s.getColumn([]const u8, 0));
+}
+
+pub fn putOlmAccount(store: *Store, pickle: []const u8) Error!void {
+    return store.run(.put_olm_account, .{pickle});
+}
+
 pub fn putOlmSession(store: *Store, sender_key: []const u8, session_id: []const u8, pickle: []const u8, last_used: i64) Error!void {
     return store.run(.put_olm_session, .{ sender_key, session_id, pickle, last_used });
 }
@@ -1360,5 +1386,32 @@ test "a store of version 1 moves what events decrypted to out of the event table
     try store.loadEvents(1, 10, 10, Visitor{});
     // The columns are gone, and with them their cost to each event.
     try std.testing.expectError(error.SqlLogic, store.db.exec("SELECT missing_session FROM event", null));
+    try std.testing.expectEqual(@as(i32, schema_version), try store.db.getUserVersion(&store.diagnostics));
+}
+
+test "a store of version 2 moves the Olm account out of the value table" {
+    const gpa = std.testing.allocator;
+    var store: Store = try .open(":memory:", .{});
+    defer store.close();
+    // What version 2 wrote: the account among the values, too large for a
+    // page of them.
+    try store.db.exec(
+        \\DROP TABLE olm_account;
+        \\INSERT INTO value VALUES ('next_batch', 's1'), ('olm_account', printf('%.5000c', 'a'));
+        \\PRAGMA user_version = 2;
+    , &store.diagnostics);
+    try store.migrate();
+    const account = try store.getOlmAccount(gpa);
+    defer if (account) |a| gpa.free(a);
+    try std.testing.expectEqual(@as(?usize, 5000), if (account) |a| a.len else null);
+    try std.testing.expectEqual(null, try store.getValue(gpa, "olm_account"));
+    const next_batch = (try store.getValue(gpa, "next_batch")).?;
+    defer gpa.free(next_batch);
+    try std.testing.expectEqualStrings("s1", next_batch);
+    // A new pickle takes the old one's place.
+    try store.putOlmAccount("b");
+    const replaced = (try store.getOlmAccount(gpa)).?;
+    defer gpa.free(replaced);
+    try std.testing.expectEqualStrings("b", replaced);
     try std.testing.expectEqual(@as(i32, schema_version), try store.db.getUserVersion(&store.diagnostics));
 }
