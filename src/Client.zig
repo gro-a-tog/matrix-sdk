@@ -50,6 +50,8 @@ const Machine = @import("crypto/Machine.zig");
 const Trust = @import("crypto/Trust.zig");
 const trust = @import("trust.zig");
 const membership_ = @import("room/membership.zig");
+const profile_ = @import("profile.zig");
+const PowerLevels = @import("room/PowerLevels.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 const push = @import("push/root.zig");
 const media = @import("media/root.zig");
@@ -89,8 +91,12 @@ push_rules: ?push.Ruleset = null,
 /// `m.push_rules` changed after it did, so that it evaluates them again.
 has_evaluated: bool = false,
 must_reevaluate: bool = false,
-/// The power levels of the room being evaluated, as the store keeps them.
-power_levels: std.ArrayList(u8) = .empty,
+/// The JSON of the state events that `getPowerLevels` reads from the
+/// store, apart from `stored_json`, which a sync may be using.
+levels_json: std.ArrayList(u8) = .empty,
+/// The user's own display name and avatar, from the newest of a profile
+/// call and the user's own joins, kept in the store.
+profile: profile_.OwnProfile = .{},
 /// The files downloaded, on disk.
 media_cache: media.Cache,
 /// Whether the server lacks the authenticated media API of v1.11, as a
@@ -354,7 +360,8 @@ fn deinitMemory(client: *Client) void {
     client.encrypted.deinit();
     if (client.crypto) |*m| m.deinit();
     if (client.push_rules) |*rules| rules.deinit();
-    client.power_levels.deinit(gpa);
+    client.levels_json.deinit(gpa);
+    client.profile.deinit(gpa);
     client.media_cache.deinit();
     gpa.free(client.filter);
     gpa.free(client.decompress_buffer);
@@ -409,6 +416,7 @@ fn loadSession(client: *Client) InitError!void {
             _ = try Room.putAccountData(v.client.gpa, &v.client.account_data, event_type, content);
         }
     }{ .client = client });
+    try profile_.loadOwnProfile(client);
 }
 
 fn loadRooms(client: *Client) InitError!void {
@@ -468,7 +476,7 @@ pub fn load(client: *Client, room: *Room) !void {
             var r: json.Reader = .init(c.gpa, raw, c.json_stack, arena);
             defer c.json_stack = r.finish();
             const e = try Event.read(&r);
-            _ = try c.applyMember(v.room, user_id, e.content);
+            _ = try c.applyMember(v.room, user_id, e.sender, e.content);
         }
         pub fn receipt(v: @This(), user_id: []const u8, receipt_type: []const u8, event_id: []const u8, ts: i64) !void {
             _ = try v.room.setReceipt(v.client.gpa, user_id, event_id, ts, std.mem.eql(u8, receipt_type, "m.read.private"));
@@ -951,6 +959,7 @@ pub fn logout(client: *Client) !void {
     errdefer client.rollback();
     try client.store.deleteValue("access_token");
     try client.store.deleteValue("device_id");
+    try profile_.forgetOwnProfile(client);
     try client.commit();
     client.clearSession();
 }
@@ -1000,8 +1009,14 @@ pub const invite = membership_.invite;
 pub const forget = membership_.forget;
 pub const createRoom = membership_.createRoom;
 
+// Profiles, whose request is in `profile.zig`.
+
+pub const Profile = profile_.Profile;
+pub const fetchProfile = profile_.fetchProfile;
+
 test {
     _ = membership_;
+    _ = profile_;
 }
 
 // Sync.
@@ -1039,10 +1054,11 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
 fn processSync(client: *Client) !*const Changes {
     const gpa = client.gpa;
     defer _ = client.arena.reset(.retain_capacity);
-    for (client.changes.rooms.items) |change| change.room.change_index = null;
+    for (client.changes.rooms.items) |change| change.room.change_index = Room.no_change;
     client.changes.rooms.clearRetainingCapacity();
     client.changes.has_account_data = false;
     client.changes.has_verifications = false;
+    client.changes.has_profile = false;
     client.changes.is_initial = !client.has_next_batch;
     if (client.crypto) |*m| m.trust.sync_now_ms = Trust.nowMs(m);
     client.has_evaluated = false;
@@ -1057,6 +1073,7 @@ fn processSync(client: *Client) !*const Changes {
     if (client.unsynced_rooms.items.len != 0) client.reportUnsynced();
     if (client.must_reevaluate) try client.reevaluateSync();
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
+    try profile_.saveOwnProfile(client);
     try client.store.putValue("next_batch", next_batch);
     try client.commit();
     client.next_batch.clearRetainingCapacity();
@@ -1079,11 +1096,12 @@ pub fn noteUnsynced(client: *Client, r: *Room) void {
 fn reportUnsynced(client: *Client) void {
     var kept: usize = 0;
     for (client.unsynced_rooms.items) |r| {
-        const i = r.change_index orelse {
+        const i = r.change_index;
+        if (i == Room.no_change) {
             client.unsynced_rooms.items[kept] = r;
             kept += 1;
             continue;
-        };
+        }
         const what = &client.changes.rooms.items[i].what;
         switch (r.membership) {
             .join => what.joined = true,
@@ -1098,8 +1116,8 @@ fn reportUnsynced(client: *Client) void {
 /// Records that `room` changed in the sync being processed.
 fn noteChange(client: *Client, room: *Room, what: Changes.What, new_events: u32) Allocator.Error!void {
     if (what.isEmpty()) return;
-    if (room.change_index) |i| {
-        const change = &client.changes.rooms.items[i];
+    if (room.change_index != Room.no_change) {
+        const change = &client.changes.rooms.items[room.change_index];
         change.what = change.what.merge(what);
         change.new_events += new_events;
         return;
@@ -1112,14 +1130,14 @@ fn noteChange(client: *Client, room: *Room, what: Changes.What, new_events: u32)
 /// being processed, in its timeline or in the store alone.
 fn noteDecrypted(client: *Client, room: *Room, count: u32) Allocator.Error!void {
     try client.noteChange(room, .{ .decrypted = true }, 0);
-    client.changes.rooms.items[room.change_index.?].decrypted_events += count;
+    client.changes.rooms.items[room.change_index].decrypted_events += count;
 }
 
 /// Records that `count` decrypted events of `room` had their sender's
 /// device checked after the sync.
 fn noteChecked(client: *Client, room: *Room, count: u32) Allocator.Error!void {
     try client.noteChange(room, .{ .checked = true }, 0);
-    client.changes.rooms.items[room.change_index.?].checked_events += count;
+    client.changes.rooms.items[room.change_index].checked_events += count;
 }
 
 /// Where the parser hands what it reads of a sync.
@@ -1638,13 +1656,27 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     const state_key = e.state_key orelse return;
     const t = e.type;
     if (std.mem.eql(u8, t, "m.room.member")) {
-        if (try client.applyMember(r, state_key, e.content)) what.members = true;
+        const fields = try client.readStateFields(e.content);
+        if (try client.applyMemberFields(r, state_key, e.sender, fields)) what.members = true;
         if (client.user_id) |me| if (std.mem.eql(u8, me, state_key)) {
-            const fields = try client.readStateFields(e.content);
             if (fields.membership) |m| if (Room.Membership.parse(m)) |membership| {
                 if (membership != r.membership and r.membership != .join) what.joined = membership == .join;
+                // A join of the user's own carries their profile, as the
+                // server sends one to every room the user is in when the
+                // profile changes.
+                if (membership == .join and std.mem.eql(u8, e.sender, me)) {
+                    const own: Profile = .{ .display_name = fields.displayname, .avatar_url = fields.avatar_url };
+                    if (try profile_.keepOwnProfile(client, own, e.origin_server_ts)) client.changes.has_profile = true;
+                }
             };
         };
+    } else if (std.mem.eql(u8, t, "m.room.power_levels") or std.mem.eql(u8, t, "m.room.create")) {
+        // Only these change the levels, which the next `getPowerLevels`
+        // reads again.
+        if (state_key.len == 0) {
+            r.clearPowerLevels(gpa);
+            what.power_levels = true;
+        }
     } else if (std.mem.eql(u8, t, "m.room.name")) {
         if (try Room.setString(gpa, &r.name, (try client.readStateFields(e.content)).name)) what.state = true;
     } else if (std.mem.eql(u8, t, "m.room.topic")) {
@@ -1661,10 +1693,55 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     try client.store.putState(r.store_id, t, state_key, e.raw);
 }
 
-fn applyMember(client: *Client, r: *Room, user_id: []const u8, content: []const u8) !bool {
-    const fields = try client.readStateFields(content);
+/// Files the member event of `user_id`, which `sender` sent, with
+/// `content`. Returns whether the member changed.
+fn applyMember(client: *Client, r: *Room, user_id: []const u8, sender: []const u8, content: []const u8) !bool {
+    return client.applyMemberFields(r, user_id, sender, try client.readStateFields(content));
+}
+
+fn applyMemberFields(client: *Client, r: *Room, user_id: []const u8, sender: []const u8, fields: StateFields) !bool {
     const membership = if (fields.membership) |m| Room.Membership.parse(m) orelse .leave else .leave;
-    return r.setMember(client.gpa, user_id, membership, fields.displayname, fields.avatar_url);
+    return r.setMember(client.gpa, user_id, sender, membership, fields.displayname, fields.avatar_url);
+}
+
+/// The user who invited the user to `r`, while the user is invited: the
+/// sender of their own member event, as the stripped state of the sync's
+/// `invite` section gives it. Null for a room the user is not invited to,
+/// and for a room read from the store until `load` read its members.
+pub fn getInviter(client: *const Client, r: *const Room) ?[]const u8 {
+    if (r.membership != .invite) return null;
+    const me = client.user_id orelse return null;
+    const member = r.members.get(me) orelse return null;
+    return member.sender;
+}
+
+/// The power levels of `r`, from its `m.room.power_levels` and
+/// `m.room.create` as the store keeps them. The first call reads them, and
+/// the room keeps them until a sync brings either event anew, when its
+/// change has `power_levels` set. A room of which the store has neither
+/// gets the specification's defaults. The levels stay valid until then.
+pub fn getPowerLevels(client: *Client, r: *Room) !*const PowerLevels {
+    if (r.power_levels) |levels| return levels;
+    const arena = client.arena.allocator();
+    var source: PowerLevels.Source = .{};
+    if (try client.readRoomState(r, "m.room.create")) |e| {
+        source.create = try arena.dupe(u8, e.content);
+        source.creator = try arena.dupe(u8, e.sender);
+    }
+    if (try client.readRoomState(r, "m.room.power_levels")) |e| source.power_levels = e.content;
+    const levels = try PowerLevels.parse(client.gpa, arena, source);
+    r.power_levels = levels;
+    return levels;
+}
+
+/// The state event of `event_type` with an empty state key of `r`, as the
+/// store keeps it in `levels_json`, valid until the next call. Null when
+/// the store has none, or one that does not read.
+fn readRoomState(client: *Client, r: *const Room, event_type: []const u8) !?Event {
+    if (!try client.store.getState(r.store_id, event_type, "", client.gpa, &client.levels_json)) return null;
+    var nesting: json.Nesting = .{};
+    var reader = nesting.reader(client.levels_json.items, client.arena.allocator());
+    return Event.read(&reader) catch null;
 }
 
 /// Appends a sync's timeline to `r`, in memory and in the store. Returns
@@ -2291,7 +2368,7 @@ fn fetchMembers(client: *Client, r: *Room) !void {
         const key = e.state_key orelse continue;
         if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
         try client.store.putState(r.store_id, e.type, key, e.raw);
-        _ = try client.applyMember(r, key, e.content);
+        _ = try client.applyMember(r, key, e.sender, e.content);
     }
     try client.commit();
     r.has_all_members = true;
@@ -2634,7 +2711,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
         const key = e.state_key orelse continue;
         if (!std.mem.eql(u8, e.type, "m.room.member")) continue;
         try client.store.addState(r.store_id, e.type, key, e.raw);
-        if (r.members.get(key) == null) _ = try client.applyMember(r, key, e.content);
+        if (r.members.get(key) == null) _ = try client.applyMember(r, key, e.sender, e.content);
     }
     try client.commit();
     try client.buildClears();
@@ -2697,19 +2774,17 @@ fn replacePushRules(client: *Client, content: []const u8) !void {
 
 /// What the push rules ask of a room while its events are evaluated: the
 /// user's name in it and its member count, as matrix-rust-sdk takes them,
-/// and its power levels, which are read from the store only when a rule
-/// asks, as only a mention of the whole room does.
+/// and its power levels, which `getPowerLevels` reads only when a rule
+/// asks, as only a mention of the whole room does, and the room keeps.
 const PushContext = struct {
     client: *Client,
-    room: *const Room,
+    room: *Room,
     room_id: []const u8,
     user_id: []const u8,
     display_name: []const u8,
     member_count: u64,
-    power_levels: ?[]const u8 = null,
-    has_read_power_levels: bool = false,
 
-    fn init(client: *Client, r: *const Room) ?PushContext {
+    fn init(client: *Client, r: *Room) ?PushContext {
         const user_id = client.user_id orelse return null;
         const member = r.members.get(user_id);
         const name = if (member) |m| m.display_name orelse push.localpart(user_id) else push.localpart(user_id);
@@ -2724,41 +2799,24 @@ const PushContext = struct {
     }
 
     pub fn allowsNotification(context: *PushContext, sender: []const u8, key: []const u8) bool {
-        if (!context.has_read_power_levels) {
-            context.has_read_power_levels = true;
-            context.power_levels = context.client.readPowerLevels(context.room);
-        }
-        const content = context.power_levels orelse return false;
-        const levels: push.PowerLevels = .{ .content = content };
-        return levels.allows(sender, key, context.client.arena.allocator());
+        const levels = context.client.getPowerLevels(context.room) catch return false;
+        return levels.allows(sender, .{ .notify = key });
     }
 };
 
-/// The context the push rules evaluate the events of `r` in, with its
-/// power levels copied into `arena`, for a caller that evaluates events
-/// itself with `Ruleset.evaluate`.
-pub fn pushContext(client: *Client, r: *const Room, arena: Allocator) !?push.Context {
+/// The context the push rules evaluate the events of `r` in, for a caller
+/// that evaluates events itself with `Ruleset.evaluate`. Its power levels
+/// are the room's, from `getPowerLevels`, and stay valid until a sync
+/// brings new ones.
+pub fn pushContext(client: *Client, r: *Room) !?push.Context {
     const context = PushContext.init(client, r) orelse return null;
-    const levels = if (client.readPowerLevels(r)) |content| try arena.dupe(u8, content) else null;
     return .{
         .room_id = context.room_id,
         .user_id = context.user_id,
         .display_name = context.display_name,
         .member_count = context.member_count,
-        .power_levels = if (levels) |l| .{ .content = l } else null,
-        .arena = arena,
+        .power_levels = try client.getPowerLevels(r),
     };
-}
-
-/// The content of the room's `m.room.power_levels`, as the store keeps it,
-/// valid until the next call. A store that fails gives none.
-fn readPowerLevels(client: *Client, r: *const Room) ?[]const u8 {
-    const found = client.store.getState(r.store_id, "m.room.power_levels", "", client.gpa, &client.power_levels) catch return null;
-    if (!found) return null;
-    var nesting: json.Nesting = .{};
-    var reader = nesting.reader(client.power_levels.items, client.arena.allocator());
-    const e = Event.read(&reader) catch return null;
-    return e.content;
 }
 
 /// Evaluates `e`, which the sync just appended to the timeline of `r`, with

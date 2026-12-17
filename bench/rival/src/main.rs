@@ -32,9 +32,13 @@
 //!     rival interop-rooms URL DIR
 //!                          bob, a step for each line on stdin: a direct chat
 //!                          made and an invite taken, messages, a leave
+//!     rival interop-info URL DIR
+//!                          bob, a step for each line on stdin: a room made
+//!                          with power levels, an invite taken, and the
+//!                          inviter, levels and rights read
 //!
 //! `interop`, `interop-late`, `push-decisions`, the `interop-media` modes,
-//! `interop-trust` and `interop-rooms` are no measure. They show that matrix-rust-sdk and
+//! `interop-trust`, `interop-rooms` and `interop-info` are no measure. They show that matrix-rust-sdk and
 //! ours speak the same encryption and decide the same notifications:
 //! `.audit/probes/sdk-e2ee/interop.sh`,
 //! `.audit/probes/sdk-harden/interop.sh`,
@@ -490,6 +494,108 @@ async fn interop_rooms(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Bob, a step for each line on stdin, beside
+/// `.audit/probes/sdk-room-info/interop.sh`, which drives alice through
+/// `matrix-bench interop-info`: `create` makes a room with power levels of
+/// bob's and invites alice; `accept ROOM` waits for alice's invite to ROOM,
+/// says who sent it, as `Room::invite_details` tells, joins, and reads the
+/// room's levels; `levels ROOM` syncs and reads them again; `quit` ends.
+async fn interop_info(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
+    use matrix_sdk::ruma::api::client::room::create_room;
+    let client = Client::builder().homeserver_url(url).sqlite_store(dir.join("rust"), None).build().await.unwrap();
+    client.matrix_auth().login_username("bob", "builder").send().await?;
+    let settings = SyncSettings::default().timeout(Duration::ZERO);
+    client.sync_once(settings.clone()).await?;
+    say("bob logged in");
+    let alice = UserId::parse("@alice:fake.local").unwrap();
+    for line in std::io::stdin().lines() {
+        let line = line.unwrap();
+        let (step, text) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+        match step {
+            "create" => {
+                let mut request = create_room::v3::Request::new();
+                request.name = Some("Levels by matrix-rust-sdk".to_string());
+                request.invite = vec![alice.clone()];
+                request.preset = Some(create_room::v3::RoomPreset::PrivateChat);
+                let levels = serde_json::json!({
+                    "type": "m.room.power_levels",
+                    "state_key": "",
+                    "content": {
+                        "users": {"@bob:fake.local": 100, "@alice:fake.local": 50},
+                        "users_default": 10, "kick": 60, "invite": 20,
+                        "events": {"m.room.name": 80},
+                    },
+                });
+                request.initial_state = vec![Raw::from_json(serde_json::value::to_raw_value(&levels).unwrap())];
+                let room = client.create_room(request).await?;
+                say(&format!("bob made {} and invited {alice}", room.room_id()));
+            }
+            "accept" => {
+                let id = RoomId::parse(text).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while client.get_room(&id).map(|r| r.state()) != Some(matrix_sdk::RoomState::Invited) && Instant::now() < deadline {
+                    client.sync_once(settings.clone().timeout(Duration::from_secs(5))).await?;
+                }
+                let room = client.get_room(&id).expect("alice's invite came");
+                let invite = room.invite_details().await?;
+                say(&format!("bob was invited to {id} by {}", invite.inviter_id));
+                room.join().await?;
+                client.sync_once(settings.clone()).await?;
+                print_levels("bob", &id, &client.get_room(&id).unwrap().power_levels().await?);
+                say(&format!("bob joined {id}"));
+            }
+            "levels" => {
+                let id = RoomId::parse(text).unwrap();
+                client.sync_once(settings.clone()).await?;
+                print_levels("bob", &id, &client.get_room(&id).unwrap().power_levels().await?);
+                say(&format!("bob read the levels of {id}"));
+            }
+            "quit" => break,
+            other => {
+                eprintln!("unknown step {other}");
+                std::process::exit(2);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes the levels of alice, bob and carol in a room, and what each may
+/// do there, by ruma's `RoomPowerLevels`, as `matrix-bench interop-info`
+/// writes them.
+fn print_levels(who: &str, room_id: &RoomId, levels: &matrix_sdk::ruma::events::room::power_levels::RoomPowerLevels) {
+    use matrix_sdk::ruma::events::room::power_levels::UserPowerLevel;
+    use matrix_sdk::ruma::events::{MessageLikeEventType, StateEventType};
+    let alice = UserId::parse("@alice:fake.local").unwrap();
+    let bob = UserId::parse("@bob:fake.local").unwrap();
+    let carol = UserId::parse("@carol:fake.local").unwrap();
+    let level = |user: &UserId| match levels.for_user(user) {
+        UserPowerLevel::Infinite => "infinite".to_string(),
+        UserPowerLevel::Int(i) => i.to_string(),
+        _ => "unknown".to_string(),
+    };
+    say(&format!("{who} levels {room_id}: alice {}, bob {}, carol {}", level(&alice), level(&bob), level(&carol)));
+    let rights = [
+        ("alice invite", levels.user_can_invite(&alice)),
+        ("bob invite", levels.user_can_invite(&bob)),
+        ("alice kick bob", levels.user_can_kick_user(&alice, &bob)),
+        ("bob kick alice", levels.user_can_kick_user(&bob, &alice)),
+        ("alice ban carol", levels.user_can_ban_user(&alice, &carol)),
+        ("bob ban carol", levels.user_can_ban_user(&bob, &carol)),
+        ("alice name", levels.user_can_send_state(&alice, StateEventType::RoomName)),
+        ("bob name", levels.user_can_send_state(&bob, StateEventType::RoomName)),
+        ("alice topic", levels.user_can_send_state(&alice, StateEventType::RoomTopic)),
+        ("bob topic", levels.user_can_send_state(&bob, StateEventType::RoomTopic)),
+        ("carol message", levels.user_can_send_message(&carol, MessageLikeEventType::RoomMessage)),
+        ("alice redact", levels.user_can_redact_event_of_other(&alice)),
+        ("bob redact", levels.user_can_redact_event_of_other(&bob)),
+        ("alice notify", levels.user_can_trigger_room_notification(&alice)),
+        ("bob notify", levels.user_can_trigger_room_notification(&bob)),
+    ];
+    let text: Vec<String> = rights.iter().map(|(name, allowed)| format!("{name} {allowed}")).collect();
+    say(&format!("{who} rights {room_id}: {}", text.join(", ")));
 }
 
 /// The rooms benchmark, as `bench/main.zig` runs it: an encrypted room
@@ -1175,11 +1281,12 @@ fn main() {
             Some("interop-media-read") if args.len() == 4 => interop_media_read(&args[2], Path::new(&args[3])).await,
             Some("interop-trust") if args.len() == 6 => interop_trust(&args[2], Path::new(&args[3]), &args[4], &args[5]).await,
             Some("interop-rooms") if args.len() == 4 => interop_rooms(&args[2], Path::new(&args[3])).await,
+            Some("interop-info") if args.len() == 4 => interop_info(&args[2], Path::new(&args[3])).await,
             _ => {
                 eprintln!(
                     "usage: {} sync URL DIR | open DIR | e2ee URL DIR | e2ee-open DIR | trust URL DIR | rooms URL DIR | interop URL DIR | interop-late URL DIR \
                      | push URL DIR | media URL DIR | push-decisions URL DIR | interop-media-send URL DIR | interop-media-read URL DIR \
-                     | interop-trust URL DIR USER PASSWORD | interop-rooms URL DIR",
+                     | interop-trust URL DIR USER PASSWORD | interop-rooms URL DIR | interop-info URL DIR",
                     args[0]
                 );
                 std::process::exit(2);

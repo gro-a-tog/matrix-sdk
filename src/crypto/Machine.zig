@@ -546,7 +546,7 @@ pub fn load(m: *Machine, store: *Store, user_id: []const u8, device_id: []const 
     const stored_device = (try store.getValue(gpa, "olm_device")) orelse return;
     defer gpa.free(stored_device);
     if (!std.mem.eql(u8, stored_device, device_id)) return;
-    const pickled = (try store.getValue(gpa, "olm_account")) orelse return;
+    const pickled = (try store.getOlmAccount(gpa)) orelse return;
     defer {
         std.crypto.secureZero(u8, pickled);
         gpa.free(pickled);
@@ -608,7 +608,7 @@ fn saveAccount(m: *Machine, store: *Store) !void {
     const account = m.account.?;
     try m.pickle_buffer.resize(m.gpa, account.pickledLength());
     const pickled = try account.pickle(m.pickle_key, m.pickle_buffer.items);
-    try store.putValue("olm_account", pickled);
+    try store.putOlmAccount(pickled);
 }
 
 /// Records what a sync said of the device's keys on the server.

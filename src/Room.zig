@@ -8,6 +8,7 @@ const Room = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Timeline = @import("room/Timeline.zig");
+const PowerLevels = @import("room/PowerLevels.zig");
 const RoomSettings = @import("crypto/Machine.zig").RoomSettings;
 
 /// The room's id, such as `!abc:example.org`.
@@ -68,8 +69,11 @@ is_loaded: bool = false,
 /// before it first shares an encrypted room's key, which goes to every
 /// device of every joined member. Syncs keep the list current after.
 has_all_members: bool = false,
-/// Where the room's entry is in the changes of the sync being processed.
-change_index: ?u32 = null,
+/// Where the room's entry is in the changes of the sync being processed,
+/// or `no_change`. No optional, whose flag would grow every room by eight
+/// bytes, as for `typing_notice_until`; those eight bytes hold
+/// `power_levels`.
+change_index: u32 = no_change,
 /// When the server's notice that the user types in the room lapses, in
 /// milliseconds of `std.Io.Clock.awake`, or 0 when the client has not said
 /// the user types, or said last that the user stopped. No optional, whose
@@ -81,6 +85,14 @@ typing_notice_until: i64 = 0,
 /// those events, so that a sync of many waiting events writes one row for
 /// each session.
 waiting_sessions: std.ArrayList(WaitingSession) = .empty,
+/// The room's power levels as `Client.getPowerLevels` read them from the
+/// store, kept until a sync brings a new `m.room.power_levels` or
+/// `m.room.create`, or null until asked. A room no one asks about costs
+/// no more than a pointer.
+power_levels: ?*PowerLevels = null,
+
+/// The `change_index` of a room the sync being processed has not changed.
+pub const no_change = std.math.maxInt(u32);
 
 /// A Megolm session that events of a room wait for.
 pub const WaitingSession = struct {
@@ -110,10 +122,15 @@ pub const Member = struct {
     membership: Membership = .join,
     display_name: ?[]const u8 = null,
     avatar_url: ?[]const u8 = null,
+    /// Who changed the membership, the sender of the member event, when
+    /// it was not the member: who invited them, kicked them, banned them or
+    /// lifted their ban. Null when the member changed it themself.
+    sender: ?[]const u8 = null,
 
     fn deinit(member: *Member, gpa: Allocator) void {
-        if (member.display_name) |s| gpa.free(s);
-        if (member.avatar_url) |s| gpa.free(s);
+        for ([_]?[]const u8{ member.display_name, member.avatar_url, member.sender }) |field| {
+            if (field) |s| gpa.free(s);
+        }
         member.* = undefined;
     }
 };
@@ -159,6 +176,7 @@ pub fn deinit(room: *Room, gpa: Allocator) void {
     room.account_data.deinit(gpa);
     room.timeline.deinit(gpa);
     room.waiting_sessions.deinit(gpa);
+    room.clearPowerLevels(gpa);
     gpa.destroy(room);
 }
 
@@ -178,8 +196,9 @@ pub fn setString(gpa: Allocator, field: *?[]const u8, value: ?[]const u8) Alloca
     return true;
 }
 
-/// Records `member` for `user_id`. Returns whether it changed.
-pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, membership: Membership, display_name: ?[]const u8, avatar_url: ?[]const u8) Allocator.Error!bool {
+/// Records the member event of `user_id`, which `sender` sent. Returns
+/// whether it changed.
+pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, sender: []const u8, membership: Membership, display_name: ?[]const u8, avatar_url: ?[]const u8) Allocator.Error!bool {
     const gop = try room.members.getOrPut(gpa, user_id);
     if (!gop.found_existing) {
         gop.key_ptr.* = gpa.dupe(u8, user_id) catch |err| {
@@ -193,7 +212,17 @@ pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, membership: M
     member.membership = membership;
     if (try setString(gpa, &member.display_name, display_name)) changed = true;
     if (try setString(gpa, &member.avatar_url, avatar_url)) changed = true;
+    const by_other = if (std.mem.eql(u8, sender, user_id)) null else sender;
+    if (try setString(gpa, &member.sender, by_other)) changed = true;
     return changed;
+}
+
+/// Forgets the power levels `Client.getPowerLevels` read, which the next
+/// call reads again.
+pub fn clearPowerLevels(room: *Room, gpa: Allocator) void {
+    const levels = room.power_levels orelse return;
+    levels.deinit(gpa);
+    room.power_levels = null;
 }
 
 /// Records the read receipt of `user_id`, unless it has a newer one.
@@ -299,13 +328,27 @@ test writeDisplayName {
     defer room.deinit(gpa);
     try std.testing.expectFmt("Empty Room", "{f}", .{room});
     _ = try room.setHeroes(gpa, &.{ "@bob:x", "@carol:x" });
-    _ = try room.setMember(gpa, "@bob:x", .join, "Bob", null);
+    _ = try room.setMember(gpa, "@bob:x", "@bob:x", .join, "Bob", null);
     room.joined_member_count = 3;
     try std.testing.expectFmt("Bob and @carol:x", "{f}", .{room});
     room.joined_member_count = 5;
     try std.testing.expectFmt("Bob and @carol:x and 2 others", "{f}", .{room});
     _ = try setString(gpa, &room.name, "Garden");
     try std.testing.expectFmt("Garden", "{f}", .{room});
+}
+
+test setMember {
+    const gpa = std.testing.allocator;
+    const room = try Room.init(gpa, "!r:x");
+    defer room.deinit(gpa);
+    try std.testing.expect(try room.setMember(gpa, "@bob:x", "@alice:x", .invite, "Bob", null));
+    try std.testing.expectEqualStrings("@alice:x", room.members.get("@bob:x").?.sender.?);
+    try std.testing.expect(!try room.setMember(gpa, "@bob:x", "@alice:x", .invite, "Bob", null));
+    // Bob joins by himself.
+    try std.testing.expect(try room.setMember(gpa, "@bob:x", "@bob:x", .join, "Bob", null));
+    try std.testing.expectEqual(null, room.members.get("@bob:x").?.sender);
+    try std.testing.expect(try room.setMember(gpa, "@bob:x", "@mod:x", .ban, null, null));
+    try std.testing.expectEqualStrings("@mod:x", room.members.get("@bob:x").?.sender.?);
 }
 
 test setReceipt {

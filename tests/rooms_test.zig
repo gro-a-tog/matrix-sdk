@@ -591,7 +591,7 @@ test "a forgotten room leaves the store and does not come back" {
         // where they say.
         for (c.changes.rooms.items, 0..) |change, i| {
             try expect(!std.mem.eql(u8, change.room.id, garden_id));
-            try expectEqual(@as(?u32, @intCast(i)), change.room.change_index);
+            try expectEqual(@as(u32, @intCast(i)), change.room.change_index);
         }
         try s.say(garden_id, bob, "after alice forgot");
         _ = try c.sync(.{});

@@ -139,66 +139,11 @@ pub const Content = struct {
     }
 };
 
-/// The power levels of a room as `sender_notification_permission` reads
-/// them, from the content of its `m.room.power_levels`.
-pub const PowerLevels = struct {
-    content: []const u8,
-
-    /// Whether `sender` may notify the room for `key`, such as "room":
-    /// whether their level, from `users` or else `users_default`, reaches
-    /// the one `notifications` names, which is 50 for "room" when it names
-    /// none. A key with no level is never allowed, as in ruma.
-    pub fn allows(levels: PowerLevels, sender: []const u8, key: []const u8, arena: std.mem.Allocator) bool {
-        var nesting: json.Nesting = .{};
-        var r = nesting.reader(levels.content, arena);
-        return allowsIn(&r, sender, key) catch false;
-    }
-
-    fn allowsIn(r: *json.Reader, sender: []const u8, key: []const u8) json.Error!bool {
-        var user: ?i64 = null;
-        var users_default: i64 = 0;
-        var needed: ?i64 = if (std.mem.eql(u8, key, "room")) 50 else null;
-        if (try r.peek() != .object_begin) return false;
-        try r.beginObject();
-        while (try r.nextKey()) |k| {
-            if (std.mem.eql(u8, k, "users")) {
-                if (try r.peek() != .object_begin) {
-                    try r.skip();
-                    continue;
-                }
-                try r.beginObject();
-                while (try r.nextKey()) |id| {
-                    if (std.mem.eql(u8, id, sender)) user = try readLevel(r) else try r.skip();
-                }
-            } else if (std.mem.eql(u8, k, "users_default")) {
-                users_default = (try readLevel(r)) orelse 0;
-            } else if (std.mem.eql(u8, k, "notifications")) {
-                if (try r.peek() != .object_begin) {
-                    try r.skip();
-                    continue;
-                }
-                try r.beginObject();
-                while (try r.nextKey()) |n| {
-                    if (std.mem.eql(u8, n, key)) needed = (try readLevel(r)) orelse needed else try r.skip();
-                }
-            } else try r.skip();
-        }
-        const level = needed orelse return false;
-        return (user orelse users_default) >= level;
-    }
-
-    /// A level, which rooms before version 10 may give as a string.
-    fn readLevel(r: *json.Reader) json.Error!?i64 {
-        return switch (try r.peek()) {
-            .number => try r.optionalInt(i64),
-            .string => std.fmt.parseInt(i64, std.mem.trim(u8, try r.string(), " "), 10) catch null,
-            else => blk: {
-                try r.skip();
-                break :blk null;
-            },
-        };
-    }
-};
+/// The power levels of a room, which `sender_notification_permission`
+/// asks: whether the sender's level reaches the one `notifications` names
+/// for a key, 50 for "room" when it names none, and no level for any other
+/// key, as in ruma.
+pub const PowerLevels = @import("../room/PowerLevels.zig");
 
 /// What an evaluation knows of the room, for the conditions that ask: a
 /// plain context with the power levels at hand. A caller that loads the
@@ -211,12 +156,11 @@ pub const Context = struct {
     display_name: []const u8,
     /// The joined and invited members, as matrix-rust-sdk counts them.
     member_count: u64,
-    power_levels: ?PowerLevels = null,
-    arena: std.mem.Allocator = .failing,
+    power_levels: ?*const PowerLevels = null,
 
     pub fn allowsNotification(context: *const Context, sender: []const u8, key: []const u8) bool {
         const levels = context.power_levels orelse return false;
-        return levels.allows(sender, key, context.arena);
+        return levels.allows(sender, .{ .notify = key });
     }
 };
 
@@ -243,19 +187,6 @@ test Content {
     try std.testing.expectEqual(@as(?bool, true), c.mentions_room);
     try std.testing.expectEqualStrings("[\"@a:x\"]", c.mentioned_user_ids.?);
     try std.testing.expectEqualStrings("m.replace", c.rel_type.?);
-}
-
-test PowerLevels {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const levels: PowerLevels = .{ .content = "{\"users\":{\"@mod:x\":50,\"@old:x\":\"75\"},\"users_default\":0}" };
-    try std.testing.expect(levels.allows("@mod:x", "room", a));
-    try std.testing.expect(levels.allows("@old:x", "room", a));
-    try std.testing.expect(!levels.allows("@any:x", "room", a));
-    try std.testing.expect(!levels.allows("@mod:x", "other", a));
-    const strict: PowerLevels = .{ .content = "{\"users\":{\"@mod:x\":50},\"notifications\":{\"room\":60}}" };
-    try std.testing.expect(!strict.allows("@mod:x", "room", a));
 }
 
 test localpart {

@@ -31,6 +31,8 @@ pub const Changes = struct {
     identities: []const IdentityChange = &.{},
     /// Whether a verification by emoji came, moved or ended.
     has_verifications: bool = false,
+    /// Whether the user's own profile, `Client.profile`, changed.
+    has_profile: bool = false,
 
     pub const IdentityChange = struct {
         user_id: []const u8,
@@ -94,7 +96,10 @@ pub const Changes = struct {
         /// failed as `mismatched` when its keys were not those the room
         /// key claimed.
         checked: bool = false,
-        _: u2 = 0,
+        /// The room's `m.room.power_levels` or `m.room.create` came anew:
+        /// `Client.getPowerLevels` reads the levels again.
+        power_levels: bool = false,
+        _: u1 = 0,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;

@@ -28,6 +28,13 @@
 //!                                       alice, a step for each line on stdin: a room
 //!                                       made and an invite taken, messages, a leave
 //!
+//! and of `.audit/probes/sdk-room-info/interop.sh`:
+//!
+//!     matrix-bench interop-info URL DIR
+//!                                       alice, a step for each line on stdin: a room
+//!                                       made with power levels, an invite taken, and
+//!                                       the inviter, levels and rights read
+//!
 //! Both sides run with end-to-end encryption on, in every mode: the rival
 //! is built with matrix-sdk's `e2e-encryption`, and this side's client has
 //! a pickle key. `e2ee-open` is `open` under the name the run script gives
@@ -104,8 +111,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-login")) return bench.interopLogin(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-media")) return bench.interopMedia(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-rooms")) return bench.interopRooms(args[2], args[3]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "interop-info")) return bench.interopInfo(args[2], args[3]);
     std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | rooms URL DIR | push URL DIR | media URL DIR" ++
-        " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR | interop-rooms URL DIR", .{args[0]});
+        " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR | interop-rooms URL DIR | interop-info URL DIR", .{args[0]});
 }
 
 /// The size of the encrypted attachment that `media` sends and fetches.
@@ -415,7 +423,7 @@ const Bench = struct {
         const arena = arena_state.allocator();
         const rooms = client.rooms.values();
         const contexts = try arena.alloc(matrix.push.Context, rooms.len);
-        for (rooms, contexts) |room, *context| context.* = (try client.pushContext(room, arena)) orelse return error.NoPushContext;
+        for (rooms, contexts) |room, *context| context.* = (try client.pushContext(room)) orelse return error.NoPushContext;
         var scratch: std.heap.ArenaAllocator = .init(b.gpa);
         defer scratch.deinit();
 
@@ -641,6 +649,102 @@ const Bench = struct {
     /// bob's it sees; `leave` leaves the room; `check TEXT` syncs and says
     /// whether bob's TEXT decrypted; `quit` ends. Each step prints a line
     /// that starts with "alice" when it is done.
+    /// Alice, a step for each line on stdin, beside
+    /// `.audit/probes/sdk-room-info/interop.sh`, which drives bob through
+    /// `rival interop-info`: `create` makes a room with power levels of
+    /// alice's and invites bob; `accept ROOM` waits for bob's invite to
+    /// ROOM, says who sent it, joins, and reads the room's levels; `levels
+    /// ROOM` syncs and reads them again; `quit` ends. The levels and rights
+    /// come out as `printLevels` writes them, which the rival writes the
+    /// same way.
+    fn interopInfo(b: Bench, url: []const u8, dir: []const u8) !void {
+        const bob = "@bob:fake.local";
+        var path_buffer: [512]u8 = undefined;
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = try interopStore(dir, &path_buffer), .homeserver = url });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+        try b.out.print("alice logged in as device {s}\n", .{client.device_id.?});
+        try b.out.flush();
+        var room_buffer: [256]u8 = undefined;
+        var line_buffer: [1024]u8 = undefined;
+        var stdin = Io.File.stdin().readerStreaming(b.io, &line_buffer);
+        while (try stdin.interface.takeDelimiter('\n')) |line| {
+            const step, const text = std.mem.cutScalar(u8, line, ' ') orelse .{ line, "" };
+            if (std.mem.eql(u8, step, "create")) {
+                const room = try client.createRoom(.{
+                    .name = "Levels by matrix-sdk",
+                    .invite = &.{bob},
+                    .is_encrypted = false,
+                    .initial_state = &.{.{
+                        .type = "m.room.power_levels",
+                        .content = "{\"users\":{\"@alice:fake.local\":100,\"@bob:fake.local\":40},\"users_default\":5," ++
+                            "\"ban\":30,\"invite\":50,\"state_default\":45,\"events\":{\"m.room.topic\":20}}",
+                    }},
+                });
+                try b.out.print("alice made {s} and invited {s}\n", .{ room.id, bob });
+            } else if (std.mem.eql(u8, step, "accept")) {
+                const room_id = try std.mem.print(&room_buffer, "{s}", .{text});
+                const invited = while (true) {
+                    if (client.getRoom(room_id)) |room| if (room.membership == .invite) break room;
+                    _ = try client.sync(.{ .timeout_ms = 5000 });
+                };
+                try client.load(invited);
+                try b.out.print("alice was invited to {s} by {s}\n", .{ room_id, client.getInviter(invited) orelse "no one" });
+                const room = try client.join(room_id, .{});
+                _ = try client.sync(.{});
+                try b.printLevels("alice", room_id, try client.getPowerLevels(room));
+                try b.out.print("alice joined {s}\n", .{room_id});
+            } else if (std.mem.eql(u8, step, "levels")) {
+                _ = try client.sync(.{});
+                const room = client.getRoom(text) orelse return error.NoRoom;
+                try b.printLevels("alice", room.id, try client.getPowerLevels(room));
+                try b.out.print("alice read the levels of {s}\n", .{room.id});
+            } else if (std.mem.eql(u8, step, "quit")) {
+                break;
+            } else {
+                std.process.fatal("unknown step {s}", .{step});
+            }
+            try b.out.flush();
+        }
+    }
+
+    /// Writes the levels of alice, bob and carol in a room, and what each
+    /// may do there, as `rival interop-info` writes them, for
+    /// `.audit/probes/sdk-room-info/interop.sh` to compare.
+    fn printLevels(b: Bench, who: []const u8, room_id: []const u8, levels: *const matrix.room.PowerLevels) !void {
+        const alice = "@alice:fake.local";
+        const bob = "@bob:fake.local";
+        const carol = "@carol:fake.local";
+        try b.out.print("{s} levels {s}:", .{ who, room_id });
+        for ([_][]const u8{ alice, bob, carol }, 0..) |user_id, i| {
+            const level = levels.getUserLevel(user_id);
+            const name = user_id[1..std.mem.findScalar(u8, user_id, ':').?];
+            try b.out.print("{s} {s} ", .{ if (i == 0) "" else ",", name });
+            if (level == matrix.room.PowerLevels.infinite) try b.out.writeAll("infinite") else try b.out.print("{d}", .{level});
+        }
+        const rights = [_]struct { []const u8, []const u8, matrix.room.PowerLevels.Action }{
+            .{ "alice invite", alice, .invite },
+            .{ "bob invite", bob, .invite },
+            .{ "alice kick bob", alice, .{ .kick = bob } },
+            .{ "bob kick alice", bob, .{ .kick = alice } },
+            .{ "alice ban carol", alice, .{ .ban = carol } },
+            .{ "bob ban carol", bob, .{ .ban = carol } },
+            .{ "alice name", alice, .{ .send_state = "m.room.name" } },
+            .{ "bob name", bob, .{ .send_state = "m.room.name" } },
+            .{ "alice topic", alice, .{ .send_state = "m.room.topic" } },
+            .{ "bob topic", bob, .{ .send_state = "m.room.topic" } },
+            .{ "carol message", carol, .{ .send_message = "m.room.message" } },
+            .{ "alice redact", alice, .redact_other },
+            .{ "bob redact", bob, .redact_other },
+            .{ "alice notify", alice, .{ .notify = "room" } },
+            .{ "bob notify", bob, .{ .notify = "room" } },
+        };
+        try b.out.print("\n{s} rights {s}:", .{ who, room_id });
+        for (rights, 0..) |r, i| try b.out.print("{s} {s} {}", .{ if (i == 0) "" else ",", r[0], levels.allows(r[1], r[2]) });
+        try b.out.writeByte('\n');
+    }
+
     fn interopRooms(b: Bench, url: []const u8, dir: []const u8) !void {
         const bob = "@bob:fake.local";
         var path_buffer: [512]u8 = undefined;

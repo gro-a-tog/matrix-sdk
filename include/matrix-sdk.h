@@ -174,7 +174,10 @@ enum {
      * not know had the device checked once its keys came: each names its
      * sender_device now, or failed as MATRIX_FAILURE_MISMATCHED when the
      * device's keys showed the key forged. */
-    MATRIX_CHANGE_CHECKED = 1u << 13
+    MATRIX_CHANGE_CHECKED = 1u << 13,
+    /* The room's power levels or its create event came anew: ask
+     * matrix_client_room_power_levels again. */
+    MATRIX_CHANGE_POWER_LEVELS = 1u << 14
 };
 
 typedef struct matrix_change {
@@ -246,6 +249,108 @@ matrix_status matrix_client_room_display_name(matrix_client *client, const matri
 
 /* Reads a room's members and receipts from the store, once. */
 matrix_status matrix_client_load_room(matrix_client *client, matrix_room *room);
+
+/* A member of a room, as its latest m.room.member event says. A room
+ * holds the members a sync brought, or, after matrix_client_load_room,
+ * all it stored. */
+typedef struct matrix_member {
+    size_t size;
+    matrix_string user_id;
+    /* Empty when the member has none. */
+    matrix_string display_name;
+    matrix_string avatar_url;
+    matrix_membership membership;
+    /* Who changed the membership: who invited, kicked or banned the
+     * member, or lifted the ban. Empty when the member changed it
+     * themself. */
+    matrix_string sender;
+} matrix_member;
+
+size_t matrix_room_member_count(const matrix_room *room);
+/* MATRIX_ERROR_INVALID_ARGUMENT when index is past the last member. */
+matrix_status matrix_room_member_at(const matrix_room *room, size_t index, matrix_member *member);
+/* MATRIX_ERROR_NOT_FOUND when the room holds no such member. */
+matrix_status matrix_room_get_member(const matrix_room *room, const char *user_id, matrix_member *member);
+
+/* Who invited the user to a room they are invited to, as the invite's
+ * member event says. A room read from the store knows it once
+ * matrix_client_load_room read its members. MATRIX_ERROR_NOT_FOUND when
+ * the user is not invited, or the invite did not say. */
+matrix_status matrix_client_room_inviter(matrix_client *client, const matrix_room *room, matrix_string *inviter);
+
+/* The level of a creator of a room of version 12 or later, who outranks
+ * every level. */
+#define MATRIX_POWER_LEVEL_INFINITE INT64_MAX
+
+/* A room's m.room.power_levels, with the specification's defaults for
+ * what it leaves out, or for a room without one. */
+typedef struct matrix_power_levels {
+    size_t size;
+    /* The level of a user the event does not name. */
+    int64_t users_default;
+    /* The level an event needs that the event does not name, and a state
+     * event. */
+    int64_t events_default;
+    int64_t state_default;
+    /* The levels the actions need. */
+    int64_t invite;
+    int64_t kick;
+    int64_t ban;
+    int64_t redact;
+    /* The room has an m.room.power_levels event. Without one, a creator
+     * has level 100 and everyone else 0. */
+    bool has_event;
+    /* The room's version gives its creators MATRIX_POWER_LEVEL_INFINITE. */
+    bool has_privileged_creators;
+} matrix_power_levels;
+
+typedef enum matrix_action {
+    /* Ban the user named, or anyone for a NULL argument. */
+    MATRIX_ACTION_BAN = 0,
+    MATRIX_ACTION_UNBAN = 1,
+    MATRIX_ACTION_KICK = 2,
+    MATRIX_ACTION_INVITE = 3,
+    /* Redact an event of one's own. */
+    MATRIX_ACTION_REDACT_OWN = 4,
+    /* Redact another user's event. */
+    MATRIX_ACTION_REDACT_OTHER = 5,
+    /* Send a message event of the type named. */
+    MATRIX_ACTION_SEND_MESSAGE = 6,
+    /* Send a state event of the type named. */
+    MATRIX_ACTION_SEND_STATE = 7,
+    /* Notify the room with the key named, such as "room" for @room. */
+    MATRIX_ACTION_NOTIFY = 8
+} matrix_action;
+
+/* The power levels read from the store once, and again after a sync
+ * changed them. */
+matrix_status matrix_client_room_power_levels(matrix_client *client, matrix_room *room, matrix_power_levels *levels);
+matrix_status matrix_client_room_power_level(matrix_client *client, matrix_room *room, const char *user_id, int64_t *level);
+/* Whether user_id may do action in the room, by the specification's
+ * rules: kicking, banning or lifting a ban also needs a level above the
+ * target's. The argument names the target user, which may be NULL, or the
+ * event type or notification key the action needs, which may not.
+ * MATRIX_ERROR_INVALID_ARGUMENT when it is missing. */
+matrix_status matrix_client_room_allows(matrix_client *client, matrix_room *room, const char *user_id,
+    matrix_action action, const char *argument, bool *allowed);
+
+/* A user's profile. Its strings are empty when the user set none. */
+typedef struct matrix_profile {
+    size_t size;
+    matrix_string display_name;
+    /* An mxc:// URI. */
+    matrix_string avatar_url;
+} matrix_profile;
+
+/* Asks the server for the profile of user_id. MATRIX_ERROR_NOT_FOUND when
+ * it knows none, and MATRIX_ERROR_FORBIDDEN when it will not tell. A call
+ * for the user's own profile also keeps it. */
+matrix_status matrix_client_fetch_profile(matrix_client *client, const char *user_id, matrix_profile *profile);
+/* The user's own profile, as the newest of their joins and profile calls
+ * said, kept in the store. */
+matrix_status matrix_client_get_profile(const matrix_client *client, matrix_profile *profile);
+/* Whether the last sync changed the user's own profile. */
+bool matrix_client_has_profile_change(const matrix_client *client);
 
 typedef enum matrix_send_state {
     /* An event from the server. */

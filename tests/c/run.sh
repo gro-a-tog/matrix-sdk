@@ -9,8 +9,9 @@
 # devices verify each other by emoji and print the emoji they show, and
 # runs it; then builds tests/c/rooms.c, in which alice makes an
 # encrypted room, invites bob, who joins, reads her, leaves and forgets
-# it, and runs it. Run it from
-# the repository's root; any arguments go to `zig build`. The binaries go
+# it, and runs it; then builds tests/c/room_info.c, in which bob reads who
+# invited him, the members, the power levels and profiles, and runs it.
+# Run it from the repository's root; any arguments go to `zig build`. The binaries go
 # to .zig-cache/c-smoke.
 set -eu
 zig build "$@"
@@ -32,6 +33,8 @@ zig cc -o "$out/media" tests/c/media.c $(pkg-config --cflags --libs "$pc") -Wl,-
 zig cc -o "$out/verify" tests/c/verify.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 # shellcheck disable=SC2046
 zig cc -o "$out/rooms" tests/c/rooms.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
+# shellcheck disable=SC2046
+zig cc -o "$out/room_info" tests/c/room_info.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 
 fifo="$out/fake.out"
 rm -f "$fifo"
@@ -57,3 +60,5 @@ echo "== verify: two devices verify each other by emoji"
 "$out/verify" "$url"
 echo "== rooms: a room made, an invite taken, a message read, a leave and a forget"
 "$out/rooms" "$url"
+echo "== room info: an inviter, the members, the power levels and profiles"
+"$out/room_info" "$url"

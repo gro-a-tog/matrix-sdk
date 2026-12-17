@@ -1125,7 +1125,7 @@ pub fn restoreBackup(client: *Client) !*const Changes {
     const body = try gpa.dupe(u8, client.body.written());
     defer gpa.free(body);
 
-    for (client.changes.rooms.items) |change| change.room.change_index = null;
+    for (client.changes.rooms.items) |change| change.room.change_index = Room.no_change;
     client.changes.rooms.clearRetainingCapacity();
     client.changes.has_account_data = false;
     client.changes.is_initial = false;
