@@ -461,6 +461,31 @@ const TrustsUser = struct {
     }
 };
 
+/// Holds once the client's latest sync names `user_id` as one whose trust
+/// changed.
+const NamesTrustChange = struct {
+    user_id: []const u8,
+
+    fn holds(h: NamesTrustChange, c: *Client) !bool {
+        for (c.changes.identities) |i| {
+            if (i.kind == .trust_changed and eql(i.user_id, h.user_id)) return true;
+        }
+        return false;
+    }
+};
+
+/// Holds once the message `body` came back from the server and decrypted.
+const HasEcho = struct {
+    room_id: []const u8,
+    body: []const u8,
+
+    fn holds(h: HasEcho, c: *Client) !bool {
+        const r = c.getRoom(h.room_id) orelse return false;
+        const e = r.timeline.get(findBody(r, h.body) orelse return false);
+        return e.send_state == .remote and e.encryption == .decrypted;
+    }
+};
+
 const TrustsDevice = struct {
     user_id: []const u8,
     device_id: []const u8,
@@ -1046,11 +1071,25 @@ fn trustPart(d: *Driver) !void {
     const room_id = try roomWith(d, a1, b, .{ .name = "sdk trust", .invite = &.{d.bob}, .is_encrypted = true, .is_direct = true });
     _ = try a1.queryKeys(&.{d.bob});
     try d.want(try a1.userTrust(d.bob) == .unverified, "bob unverified before", .{});
+    _ = try a2.queryKeys(&.{d.bob});
+    try d.want(try a2.userTrust(d.bob) == .unverified, "bob unverified on a2 before", .{});
     const va = try a1.requestVerification(d.bob, .{ .room = a1.getRoom(room_id).? });
     try walk(d, a1, va, b, d.alice);
     try d.want(try a1.userTrust(d.bob) == .verified, "alice to trust bob, not {t}", .{try a1.userTrust(d.bob)});
     try d.want(try b.userTrust(d.alice) == .verified, "bob to trust alice, not {t}", .{try b.userTrust(d.alice)});
     try d.want(try a1.deviceTrust(d.bob, b.device_id.?) == .verified, "alice to trust bob's device", .{});
+
+    try d.step("alice's other device hears from its syncs alone that she verified bob");
+    try d.syncUntil(a2, NamesTrustChange{ .user_id = d.bob });
+    try d.want(try a2.userTrust(d.bob) == .verified, "a2 to trust bob, not {t}", .{try a2.userTrust(d.bob)});
+
+    try d.step("a message of this device's own session names the device, which is verified");
+    const ar = a1.getRoom(room_id).?;
+    _ = try a1.sendText(ar, "from a1's own session", .{});
+    try d.syncUntil(a1, HasEcho{ .room_id = room_id, .body = "from a1's own session" });
+    const own = ar.timeline.get(findBody(ar, "from a1's own session").?);
+    try d.want(eql(own.sender_device orelse "", a1.device_id.?), "a1's message from a1, not {?s}", .{own.sender_device});
+    try d.want(try a1.eventTrust(ar, findBody(ar, "from a1's own session").?) == .verified, "a1's message from a verified device", .{});
 
     try d.step("secret storage with a passphrase, opened by a new device with the recovery key, which is verified and holds every key only after");
     const key = try a1.enableSecretStorage(.{ .passphrase = passphrase });
@@ -1103,9 +1142,8 @@ fn trustPart(d: *Driver) !void {
     try d.want(try a1.eventTrust(room, index) == .verified, "a5's message from a verified device, not {?t}", .{try a1.eventTrust(room, index)});
     try a5.logout();
     // Synapse deletes the device and names alice among the users whose
-    // devices changed, which a1 asks for again.
-    _ = try a1.sync(.{ .timeout_ms = 0 });
-    _ = try a1.queryKeys(&.{d.alice});
+    // devices changed, whose keys a1's sync asks for again.
+    try d.syncUntil(a1, NamesTrustChange{ .user_id = d.alice });
     try d.want(try a1.deviceTrust(d.alice, a5_device) == .unknown, "a5 unknown, not {t}", .{try a1.deviceTrust(d.alice, a5_device)});
     try d.want(try a1.eventTrust(room, index) == .unknown, "a5's message from an unknown device, not {?t}", .{try a1.eventTrust(room, index)});
 }
