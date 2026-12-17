@@ -176,7 +176,7 @@ pub const Encrypted = struct {
 
 /// Why a device sent no room key, as the `code` of an
 /// `m.room_key.withheld` notice says.
-pub const Withheld = enum(u8) {
+pub const Withheld = enum(u3) {
     /// No notice came.
     none,
     /// `m.blacklisted`: the sender refuses the device.

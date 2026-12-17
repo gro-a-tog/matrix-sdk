@@ -8,7 +8,9 @@
  * next sync checks the message against them and names her device, a
  * change flagged MATRIX_CHANGE_CHECKED. Bob answers, and alice's client,
  * which asked for bob's devices when it sent, names the device the answer
- * came from. Each client has a pickle key, and so a device for end-to-end
+ * came from. A second device of bob, made after every message, holds no
+ * key of them and says why: they were sent before it was made, as the
+ * fake dates its events in the past. Each client has a pickle key, and so a device for end-to-end
  * encryption. tests/c/run.sh builds it against the installed header and
  * library and runs it against the fake homeserver, whose
  * "!vault:fake.local" is encrypted and holds alice and bob, whose POST
@@ -187,8 +189,19 @@ int main(int argc, char **argv) {
     check(alice, matrix_client_sync(alice, 0), "sync");
     expect_decrypted(alice, newest(alice), "alice", "and one back", true);
 
+    matrix_client *bob2 = start(argv[1], "bob", "builder");
+    matrix_timeline_item waiting = {.size = sizeof waiting};
+    check(bob2, matrix_room_timeline_item(matrix_client_get_room(bob2, vault_id), newest(bob2), &waiting), "timeline item");
+    printf("bob's second device sees %.*s with encryption %d, missing %d\n", (int)waiting.event_id.len, waiting.event_id.ptr,
+           (int)waiting.encryption, (int)waiting.missing);
+    if (waiting.encryption != MATRIX_ENCRYPTION_MISSING_SESSION || waiting.missing != MATRIX_MISSING_SENT_BEFORE_DEVICE) {
+        fprintf(stderr, "bob's second device did not say the message came before it\n");
+        return 1;
+    }
+
     matrix_client_free(alice);
     matrix_client_free(bob);
-    printf("both decrypted, bob refused the replay and checked alice's device later, and alice named bob's device\n");
+    matrix_client_free(bob2);
+    printf("both decrypted, bob refused the replay and checked alice's device later, alice named bob's device, and bob's new device said why it could not\n");
     return 0;
 }

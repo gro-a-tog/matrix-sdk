@@ -116,6 +116,27 @@ pub const Failure = enum(u8) {
     replayed,
 };
 
+/// Why an event waits for its Megolm session, which tells what may yet
+/// bring it. A sender who withheld the session says so in `withheld`
+/// beside it.
+pub const Missing = enum(u2) {
+    /// The event does not wait.
+    none,
+    /// No key of the session came, though the event was sent after this
+    /// device was made, or the client does not decrypt. The sender may
+    /// send the key late, or another device of the user may forward it.
+    unknown_session,
+    /// No key of the session came, and the event was sent before this
+    /// device was made, as its clock read, so its sender had no reason to
+    /// share the key with it. The key backup or another device of the
+    /// user can give it.
+    sent_before_device,
+    /// The device holds the session only from a later message on, and an
+    /// older copy of the key, from the backup or another device of the
+    /// user, decrypts this one.
+    unknown_message_index,
+};
+
 /// What an encrypted event came to, as `append` and `prepend` take it.
 pub const Clear = struct {
     encryption: Encryption = .none,
@@ -131,6 +152,8 @@ pub const Clear = struct {
     failure: Failure = .none,
     /// Why the sender withheld the session a waiting event waits for.
     withheld: Withheld = .none,
+    /// Why a waiting event waits.
+    missing: Missing = .none,
 };
 
 /// Where a device's id is in `devices`, or `unknown`.
@@ -155,6 +178,14 @@ pub const Flags = bitpack struct(u8) {
     sound: u4 = 0,
 };
 
+/// Why an event waits for its Megolm session, in the byte an item has for
+/// it.
+pub const Waiting = bitpack struct(u8) {
+    withheld: Withheld = .none,
+    missing: Missing = .none,
+    _: u3 = 0,
+};
+
 /// An event in the timeline, as spans of `bytes`. Every event the client
 /// holds takes one, so its fields are packed into 112 bytes.
 pub const Item = struct {
@@ -177,7 +208,7 @@ pub const Item = struct {
     send_state: SendState,
     encryption: Encryption,
     failure: Failure,
-    withheld: Withheld,
+    waiting: Waiting,
     flags: Flags,
 
     comptime {
@@ -211,6 +242,8 @@ pub const Entry = struct {
     failure: Failure,
     /// Why the sender withheld the session a waiting event waits for.
     withheld: Withheld,
+    /// Why a waiting event waits.
+    missing: Missing,
     /// What the push rules decided for the event, or null before they
     /// were asked: `Client.pushActions` asks for an event read back from
     /// the store or paged back.
@@ -271,7 +304,8 @@ pub fn entry(timeline: *const Timeline, item: Item) Entry {
         .plaintext = item.plaintext.slice(b),
         .sender_device = if (item.sender_device.unwrap()) |i| timeline.devices.items[i].slice(b) else null,
         .failure = item.failure,
-        .withheld = item.withheld,
+        .withheld = item.waiting.withheld,
+        .missing = item.waiting.missing,
         .push = if (item.flags.is_evaluated) .{
             .notify = item.flags.notifies,
             .highlight = item.flags.highlights,
@@ -322,7 +356,7 @@ pub fn setDecrypted(timeline: *Timeline, gpa: Allocator, index: usize, decryptio
     item.plaintext = .{ .start = @intCast(base), .len = @intCast(decryption.plaintext.len) };
     item.sender_device = device;
     item.failure = .none;
-    item.withheld = .none;
+    item.waiting = .{};
     item.type = try timeline.spanOf(gpa, base, decryption.plaintext, decryption.type);
     item.content = try timeline.spanOf(gpa, base, decryption.plaintext, decryption.content);
     if (relation) |rel| {
@@ -360,7 +394,12 @@ fn internSound(timeline: *Timeline, gpa: Allocator, name: []const u8) Allocator.
 /// Records why the sender withheld the session that the waiting event at
 /// `index` waits for.
 pub fn setWithheld(timeline: *Timeline, index: usize, withheld: Withheld) void {
-    timeline.items.items[index].withheld = withheld;
+    timeline.items.items[index].waiting.withheld = withheld;
+}
+
+/// Records anew why the waiting event at `index` waits.
+pub fn setMissing(timeline: *Timeline, index: usize, missing: Missing) void {
+    timeline.items.items[index].waiting.missing = missing;
 }
 
 /// Records that the decrypted event at `index` came from the device
@@ -388,6 +427,7 @@ pub fn setFailed(timeline: *Timeline, gpa: Allocator, index: usize, failure: Fai
     item.sender_device = .unknown;
     item.encryption = .failed;
     item.failure = failure;
+    item.waiting = .{};
 }
 
 /// Where `field` starts in `raw`, when it is a slice of it.
@@ -446,7 +486,7 @@ pub fn appendLocal(timeline: *Timeline, gpa: Allocator, transaction_id: []const 
         .send_state = .sending,
         .encryption = .none,
         .failure = .none,
-        .withheld = .none,
+        .waiting = .{},
         .flags = .{},
     });
 }
@@ -518,7 +558,7 @@ pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted: Event
     item.sender_device = .unknown;
     item.encryption = .none;
     item.failure = .none;
-    item.withheld = .none;
+    item.waiting = .{};
     item.flags.is_redacted = true;
 }
 
@@ -546,7 +586,7 @@ fn store(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation, posi
         .send_state = .remote,
         .encryption = decryption.encryption,
         .failure = decryption.failure,
-        .withheld = decryption.withheld,
+        .waiting = .{ .withheld = decryption.withheld, .missing = decryption.missing },
         .flags = .{ .is_redacted = e.is_redacted },
     };
     if (decryption.encryption == .decrypted) {

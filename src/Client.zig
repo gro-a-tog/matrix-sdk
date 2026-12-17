@@ -1668,13 +1668,20 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     var count: u32 = 0;
     var still_waiting = false;
     var has_decrypted_shown = false;
+    var has_new_reason = false;
     for (client.batch_events.items, client.batch_rows.items, 0..) |e, row, i| {
         const event_id = e.id;
         const d = switch ((try m.decryptAt(&client.store, i)).?) {
             .decrypted => |d| d,
-            .missing_session => {
-                // The key reaches only from a later message on.
+            .missing_session => |missing| {
+                // The key reaches only from a later message on, which the
+                // event shown says from now on.
                 still_waiting = true;
+                const index = r.timeline.find(event_id, r.timeline.len()) orelse continue;
+                const reason = whyMissing(m, missing, e.origin_server_ts);
+                if (r.timeline.items.items[index].waiting.missing == reason) continue;
+                r.timeline.setMissing(index, reason);
+                has_new_reason = true;
                 continue;
             },
             .failed => |failure| {
@@ -1715,6 +1722,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
         };
     }
     if (count != 0) try client.noteDecrypted(r, count);
+    if (has_new_reason) try client.noteChange(r, .{ .missing = true }, 0);
 }
 
 /// Files the global account data of a sync.
@@ -2086,6 +2094,14 @@ const Decrypting = struct {
     }
 };
 
+/// Why an event sent at `sent_ms` waits for the session that `missing`
+/// names.
+fn whyMissing(m: *const Machine, missing: Machine.Missing, sent_ms: i64) Timeline.Missing {
+    if (missing.has_session) return .unknown_message_index;
+    const since = m.account_since_ms orelse return .unknown_session;
+    return if (sent_ms < since) .sent_before_device else .unknown_session;
+}
+
 /// The timeline's name for why an event will never decrypt.
 fn timelineFailure(failure: Machine.Failure) Timeline.Failure {
     return switch (failure) {
@@ -2107,7 +2123,7 @@ fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decryptin
     std.lang.assert(e.hasCiphertext());
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
-        var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };
+        var d: Decrypting = .{ .clear = .{ .encryption = .missing_session, .missing = .unknown_session } };
         const id = e.encrypted.session_id;
         if (id.len == @sizeOf(EncodedKey)) d.missing_session = id[0..@sizeOf(EncodedKey)].*;
         return d;
@@ -2121,7 +2137,7 @@ fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decryptin
             .sender_device = d.sender_device,
         }, .is_unchecked = d.is_unchecked },
         .missing_session => |missing| .{
-            .clear = .{ .encryption = .missing_session, .withheld = missing.withheld },
+            .clear = .{ .encryption = .missing_session, .withheld = missing.withheld, .missing = whyMissing(m, missing, e.origin_server_ts) },
             .missing_session = missing.session_id,
         },
         .failed => |failure| failed: {
@@ -2151,12 +2167,13 @@ const PendingClear = struct {
     sender_device: Timeline.Span = .{},
     failure: Timeline.Failure = .none,
     withheld: Machine.Withheld = .none,
+    missing: Timeline.Missing = .none,
 };
 
 /// Keeps what an event of a page decrypted to until the page is read.
 fn addPending(client: *Client, clear: Timeline.Clear) !void {
     const gpa = client.gpa;
-    var p: PendingClear = .{ .encryption = clear.encryption, .failure = clear.failure, .withheld = clear.withheld };
+    var p: PendingClear = .{ .encryption = clear.encryption, .failure = clear.failure, .withheld = clear.withheld, .missing = clear.missing };
     if (clear.encryption == .decrypted) {
         const base = client.plain_bytes.items.len;
         try client.plain_bytes.appendSlice(gpa, clear.plaintext);
@@ -2197,6 +2214,7 @@ fn buildClears(client: *Client) Allocator.Error!void {
         .sender_device = if (p.sender_device.len != 0) p.sender_device.slice(b) else null,
         .failure = p.failure,
         .withheld = p.withheld,
+        .missing = p.missing,
     });
 }
 

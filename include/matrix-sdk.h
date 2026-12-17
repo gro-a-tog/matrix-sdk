@@ -187,7 +187,11 @@ enum {
     MATRIX_CHANGE_CHECKED = 1u << 13,
     /* The room's power levels or its create event came anew: ask
      * matrix_client_room_power_levels again. */
-    MATRIX_CHANGE_POWER_LEVELS = 1u << 14
+    MATRIX_CHANGE_POWER_LEVELS = 1u << 14,
+    /* Events that wait for their room key learnt anew why: a key came
+     * that reaches only later messages, and their item's missing says
+     * MATRIX_MISSING_UNKNOWN_MESSAGE_INDEX. */
+    MATRIX_CHANGE_MISSING = 1u << 15
 };
 
 typedef struct matrix_change {
@@ -421,6 +425,26 @@ typedef enum matrix_withheld {
     MATRIX_WITHHELD_OTHER = 6
 } matrix_withheld;
 
+/* Why an event of MATRIX_ENCRYPTION_MISSING_SESSION waits, which tells
+ * what may yet bring its room key. A sender who withheld the key says so
+ * in withheld beside it. */
+typedef enum matrix_missing {
+    /* The event does not wait. */
+    MATRIX_MISSING_NONE = 0,
+    /* No key of the session came, though the event was sent after this
+     * device was made, or the client does not decrypt. The sender may
+     * send the key late, or another device of the user may forward it. */
+    MATRIX_MISSING_UNKNOWN_SESSION = 1,
+    /* No key of the session came, and the event was sent before this
+     * device was made, as its clock read. The key backup or another
+     * device of the user can give it. */
+    MATRIX_MISSING_SENT_BEFORE_DEVICE = 2,
+    /* The device holds the room key only from a later message on, and an
+     * older copy of it, from the backup or another device of the user,
+     * decrypts this one. */
+    MATRIX_MISSING_UNKNOWN_MESSAGE_INDEX = 3
+} matrix_missing;
+
 typedef enum matrix_relation {
     MATRIX_RELATION_NONE = 0,
     /* A reaction. */
@@ -469,6 +493,9 @@ typedef struct matrix_timeline_item {
      * change with MATRIX_CHANGE_CHECKED reports what their keys said. */
     matrix_string sender_device;
     bool has_sender_device;
+    /* Why a waiting event waits. A key that comes later decrypts it, and
+     * the sync's change says MATRIX_CHANGE_DECRYPTED. */
+    matrix_missing missing;
 } matrix_timeline_item;
 
 /* The items of a room's timeline, oldest first. */

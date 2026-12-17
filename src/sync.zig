@@ -104,7 +104,9 @@ pub const Changes = struct {
         /// The room's `m.room.power_levels` or `m.room.create` came anew:
         /// `Client.getPowerLevels` reads the levels again.
         power_levels: bool = false,
-        _: u1 = 0,
+        /// Events that wait for their room key learnt anew why it is
+        /// missing: a key came that reaches only later messages.
+        missing: bool = false,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;

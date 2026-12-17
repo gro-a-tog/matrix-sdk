@@ -72,6 +72,11 @@ curve25519: EncodedKey = undefined,
 ed25519: EncodedKey = undefined,
 /// Whether the server has the device's keys.
 has_uploaded: bool = false,
+/// When the account was made, in milliseconds since the epoch as this
+/// machine's clock read, or null for an account a store kept from before
+/// stores noted it. An event sent before then found no device to share
+/// its room key with.
+account_since_ms: ?i64 = null,
 /// How many one-time keys the server holds for the device, as the latest
 /// sync or upload said, or null before either.
 server_one_time_keys: ?u32 = null,
@@ -420,6 +425,7 @@ fn dropAccount(m: *Machine) void {
     m.user_id = &.{};
     m.device_id = &.{};
     m.has_uploaded = false;
+    m.account_since_ms = null;
 }
 
 /// Frees the Olm sessions and the sessions for sending, which belong to
@@ -562,6 +568,10 @@ pub fn load(m: *Machine, store: *Store, user_id: []const u8, device_id: []const 
         gpa.free(v);
         m.has_uploaded = true;
     }
+    if (try store.getValue(gpa, "olm_since")) |v| {
+        defer gpa.free(v);
+        m.account_since_ms = std.fmt.parseInt(i64, v, 10) catch null;
+    }
 }
 
 fn setAccount(m: *Machine, account: *olm.Account, user_id: []const u8, device_id: []const u8) Allocator.Error!void {
@@ -594,12 +604,16 @@ pub fn ensureAccount(m: *Machine, store: *Store, user_id: []const u8, device_id:
         return err;
     };
     m.clearSessions();
+    const now_ms = Io.Clock.real.now(m.io).toMilliseconds();
+    m.account_since_ms = now_ms;
     // The account belongs to the machine now, and a rollback drops it.
     try store.begin();
     errdefer m.rollback(store);
     try store.deleteCryptoSessions();
     try store.deleteValue("olm_uploaded");
     try store.putValue("olm_device", device_id);
+    var since: [20]u8 = undefined;
+    try store.putValue("olm_since", std.fmt.bufPrint(&since, "{d}", .{now_ms}) catch unreachable);
     try m.saveAccount(store);
     try m.commit(store);
 }
@@ -1386,6 +1400,9 @@ pub const Missing = struct {
     session_id: EncodedKey,
     /// Why the sender withheld it, when a notice said.
     withheld: Withheld = .none,
+    /// Whether the device holds the session, from a later message index
+    /// than the event's.
+    has_session: bool = false,
 };
 
 pub const Decryption = union(enum) {
@@ -1576,7 +1593,7 @@ fn readEvent(m: *Machine, store: *Store, e: *const Event, recent: *?Recent) !Bat
 fn finishItem(m: *Machine, store: *Store, e: *const Event, g: *GroupSession, decrypted_item: olm.megolm.InboundSession.DecryptError!olm.megolm.InboundSession.Decrypted) !Decryption {
     const room_id = m.batch.room_id;
     const result = decrypted_item catch |err| switch (err) {
-        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).? } },
+        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).?, .has_session = true } },
         else => return .{ .failed = .bad_message },
     };
     var decrypted: Decrypted = .{ .plaintext = result.plaintext, .type = "", .content = "{}", .sender_device = null };

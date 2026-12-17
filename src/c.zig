@@ -278,6 +278,7 @@ comptime {
     std.lang.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
     std.lang.assert(@as(u16, @bitCast(What{ .checked = true })) == 1 << 13);
     std.lang.assert(@as(u16, @bitCast(What{ .power_levels = true })) == 1 << 14);
+    std.lang.assert(@as(u16, @bitCast(What{ .missing = true })) == 1 << 15);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
@@ -529,6 +530,7 @@ pub const SendState = enum(c_int) { remote = 0, sending = 1, sent = 2, failed = 
 pub const Encryption = enum(c_int) { none = 0, decrypted = 1, missing_session = 2, failed = 3 };
 pub const Failure = enum(c_int) { none = 0, unsupported_algorithm = 1, bad_event = 2, mismatched = 3, bad_message = 4, replayed = 5 };
 pub const Withheld = enum(c_int) { none = 0, blacklisted = 1, unverified = 2, unauthorised = 3, unavailable = 4, no_olm = 5, other = 6 };
+pub const Missing = enum(c_int) { none = 0, unknown_session = 1, sent_before_device = 2, unknown_message_index = 3 };
 pub const Relation = enum(c_int) { none = 0, annotation = 1, replace = 2, thread = 3, reply = 4, other = 5 };
 
 pub const TimelineItem = extern struct {
@@ -553,6 +555,7 @@ pub const TimelineItem = extern struct {
     withheld: Withheld,
     sender_device: String,
     has_sender_device: bool,
+    missing: Missing,
 };
 
 fn timelineLen(room: *const Room) callconv(.c) usize {
@@ -616,6 +619,9 @@ fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callcon
         },
         .sender_device = .ofOptional(e.sender_device),
         .has_sender_device = e.sender_device != null,
+        .missing = switch (e.missing) {
+            inline else => |tag| @field(Missing, @tagName(tag)),
+        },
     });
 }
 

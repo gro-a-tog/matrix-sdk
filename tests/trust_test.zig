@@ -427,6 +427,62 @@ test "a device that signed out reads as unknown, and so does the message it sent
     try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, "NEVERSEEN"));
 }
 
+test "a waiting event says why its key is missing, and decrypts or says anew when a key comes" {
+    const s = try Server.start();
+    defer s.stop();
+    const Missing = matrix.room.Timeline.Missing;
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b1: Client = undefined;
+    try s.device(&b1, "bob", "builder");
+    defer b1.deinit();
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.holdToDevice(bob);
+    }
+    _ = try a.sendText(a.getRoom(vault_id).?, "before the second device", .{});
+    // b1 was there when the message went, and its key is late.
+    _ = try b1.sync(.{});
+    const vault1 = b1.getRoom(vault_id).?;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault1.timeline.last().?.encryption);
+    try expectEqual(Missing.unknown_session, vault1.timeline.last().?.missing);
+
+    // b2 was made after the message went, which no key was sent for.
+    try io.sleep(.fromMilliseconds(2), .awake);
+    var b2: Client = undefined;
+    try s.device(&b2, "bob", "builder");
+    defer b2.deinit();
+    const vault2 = b2.getRoom(vault_id).?;
+    const before = vault2.timeline.len() - 1;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault2.timeline.get(before).encryption);
+    try expectEqual(Missing.sent_before_device, vault2.timeline.get(before).missing);
+
+    // The late key decrypts b1's event, and the sync says so.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        _ = try world.releaseToDevice();
+    }
+    var changes = try b1.sync(.{});
+    try expect(changes.get(vault1).?.what.decrypted);
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault1.timeline.last().?.encryption);
+    try expectEqual(Missing.none, vault1.timeline.last().?.missing);
+
+    // alice shares the same session with b2 from her next message on:
+    // b2's older event now waits for an older copy of a key it holds.
+    _ = try a.sync(.{});
+    _ = try a.sendText(a.getRoom(vault_id).?, "after the second device", .{});
+    changes = try b2.sync(.{});
+    const change = changes.get(vault2).?;
+    try expect(change.what.missing and !change.what.decrypted);
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault2.timeline.get(before).encryption);
+    try expectEqual(Missing.unknown_message_index, vault2.timeline.get(before).missing);
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault2.timeline.last().?.encryption);
+    try expectEqual(Missing.none, vault2.timeline.last().?.missing);
+}
+
 /// Whether `identities` names `user_id` as one whose trust changed.
 fn hasTrustChange(identities: []const matrix.Changes.IdentityChange, user_id: []const u8) bool {
     for (identities) |c| if (c.kind == .trust_changed and std.mem.eql(u8, c.user_id, user_id)) return true;
