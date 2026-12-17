@@ -482,6 +482,168 @@ test "a backup that no trusted key signed is refused" {
     try expectEqual(@as(usize, 0), world.trust.backups.items[0].keys.items.len);
 }
 
+/// A copy of what alice's newest backup on the fake holds for each room
+/// key, in the order it took them. An upload encrypts a key afresh, so a
+/// key that went up again holds other bytes.
+fn backupData(s: *Server, arena: std.mem.Allocator) ![]const []const u8 {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    const b = &world.trust.backups.items[world.trust.backups.items.len - 1];
+    const data = try arena.alloc([]const u8, b.keys.items.len);
+    for (b.keys.items, data) |k, *d| d.* = try arena.dupe(u8, k.data);
+    return data;
+}
+
+fn backupOf(c: *Client) !*matrix.crypto.Trust.KeyBackup {
+    return matrix.crypto.Trust.loadBackup(&c.crypto.?, &c.store);
+}
+
+/// The body of the newest event of `r` that holds one, as it decrypted.
+fn lastBody(r: *matrix.Room, arena: std.mem.Allocator) !?[]const u8 {
+    const entry = r.timeline.last() orelse return null;
+    if (entry.encryption == .missing_session) return null;
+    return matrix.json.findString(entry.content, &.{"body"}, arena);
+}
+
+test "a device that opened secret storage adds its own room keys to the backup, after a restart too" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    _ = try a1.enableBackup();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "before the new device", .{});
+    _ = try a1.sync(.{});
+    const recovery = try a1.enableSecretStorage(.{});
+    const before = try backupData(s, arena.allocator());
+    try expectEqual(@as(usize, 1), before.len);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/a2.db", .{tmp.sub_path}, 0);
+    const options: Client.Options = .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "alice", .store_path = path };
+    {
+        var a2 = try Client.init(gpa, io, options);
+        defer a2.deinit();
+        try a2.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try a2.sync(.{});
+        try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+        // It uses the backup at once, before it has a key to add.
+        try expect((try backupOf(&a2)).version != null);
+        _ = try a2.restoreBackup();
+        _ = try a2.sendText(a2.getRoom(vault_id).?, "from the new device", .{});
+        _ = try a2.sync(.{});
+        const after = try backupData(s, arena.allocator());
+        try expectEqual(@as(usize, 2), after.len);
+        // The key it restored did not go up again.
+        try expectEqualStrings(before[0], after[0]);
+    }
+    // After a restart, the key of a room it makes goes up too.
+    {
+        var a2 = try Client.init(gpa, io, options);
+        defer a2.deinit();
+        const garden = try a2.createRoom(.{ .name = "garden", .is_encrypted = true });
+        _ = try a2.sendText(garden, "after a restart", .{});
+        _ = try a2.sync(.{});
+        try expectEqual(@as(usize, 3), (try backupData(s, arena.allocator())).len);
+    }
+
+    // A device that comes after reads what it sent from the backup.
+    var a3: Client = undefined;
+    try s.device(&a3, "alice", "wonderland");
+    defer a3.deinit();
+    try a3.openSecretStorage(.{ .recovery_key = recovery.text() });
+    _ = try a3.restoreBackup();
+    try expectEqualStrings("from the new device", (try lastBody(a3.getRoom(vault_id).?, arena.allocator())).?);
+}
+
+test "a device that took the backup key from another device adds its own room keys to the backup" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    _ = try a1.enableBackup();
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    _ = try a1.queryKeys(&.{alice});
+    const v2 = try a2.requestVerification(alice, .{});
+    _ = try walk(&a2, v2, &a1);
+    // a1 answers a2's requests for the secrets, which a2 takes.
+    _ = try a1.sync(.{});
+    _ = try a2.sync(.{});
+    const backup = try backupOf(&a2);
+    try expect(backup.decryption != null);
+    try expect(backup.version != null);
+
+    _ = try a2.sendText(a2.getRoom(vault_id).?, "from the verified device", .{});
+    _ = try a2.sync(.{});
+    try expectEqual(@as(usize, 1), fake.trust.backupKeyCount(s.hs.lock(), alice));
+    s.hs.unlock();
+}
+
+test "a device that holds the backup key and uses no backup, as one before this fix, uses it at a restore or the next upload" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    _ = try a1.enableBackup();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "before the new devices", .{});
+    _ = try a1.sync(.{});
+    const recovery = try a1.enableSecretStorage(.{});
+    const before = try backupData(s, arena.allocator());
+    try expectEqual(@as(usize, 1), before.len);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "restores", "uploads" }, 0..) |name, i| {
+        var path_buffer: [256]u8 = undefined;
+        const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/{s}.db", .{ tmp.sub_path, name }, 0);
+        const options: Client.Options = .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "alice", .store_path = path };
+        // The device takes the key, and then forgets the backup's version,
+        // as a device that took the key before this fix never kept it.
+        {
+            var c = try Client.init(gpa, io, options);
+            defer c.deinit();
+            try c.login(.{ .user = "alice", .password = "wonderland" });
+            _ = try c.sync(.{});
+            try c.openSecretStorage(.{ .recovery_key = recovery.text() });
+            try c.store.deleteValue("key_backup");
+        }
+        var c = try Client.init(gpa, io, options);
+        defer c.deinit();
+        try expect((try backupOf(&c)).decryption != null);
+        try expect((try backupOf(&c)).version == null);
+        if (i == 0) {
+            // A restore uses the backup before it marks the keys it brings
+            // as backed up, so that none of them goes up again.
+            _ = try c.restoreBackup();
+            try expect((try backupOf(&c)).version != null);
+        }
+        _ = try c.sendText(c.getRoom(vault_id).?, name, .{});
+        _ = try c.sync(.{});
+        const after = try backupData(s, arena.allocator());
+        try expectEqual(i + 2, after.len);
+        if (i == 0) try expectEqualStrings(before[0], after[0]);
+    }
+}
+
 test "the fake reads the backup version of an upload larger than its buffer" {
     const s = try Server.start();
     defer s.stop();

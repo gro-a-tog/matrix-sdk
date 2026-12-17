@@ -743,10 +743,12 @@ fn receiveSecret(client: *Client, m: *Machine, sender: []const u8, sender_key: [
     };
     try store.deleteValue(&request_key);
     try client.commit();
-    // A device that now holds the self-signing key vouches for itself.
+    // A device that now holds the self-signing key vouches for itself, and
+    // one that holds the backup key adds its own room keys to the backup.
     if (std.mem.eql(u8, name, cross_signing.Usage.self_signing.secretName())) {
         signOwnDevice(client, m, m.device_id) catch |err| log.warn("could not sign this device: {t}", .{err});
     }
+    if (std.mem.eql(u8, name, backup.secret_name)) _ = try useHeldBackup(client, m);
 }
 
 // Secret storage.
@@ -849,7 +851,9 @@ pub const Unlock = union(enum) {
 /// passphrase, and takes each secret it holds that fits this user's
 /// identity and backup: the private cross-signing keys and the backup
 /// key. A key that does not open it fails with `error.WrongRecoveryKey`.
-/// This device then vouches for itself with the self-signing key.
+/// This device then vouches for itself with the self-signing key, and
+/// adds its own room keys to the server's backup when it took the key of
+/// that backup.
 pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
     const m = try machine(client);
     const gpa = client.gpa;
@@ -883,6 +887,7 @@ pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
         cross_signing.Usage.user_signing.secretName(),
         backup.secret_name,
     };
+    var has_backup_key = false;
     for (names) |name| {
         const data = (try getAccountData(client, m.user_id, name)) orelse continue;
         const encrypted = (try findRaw(data, &.{ "encrypted", key_id }, arena)) orelse continue;
@@ -895,7 +900,7 @@ pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
         key.decrypt(name, ct, sealed, plaintext[0..ct.len]) catch return error.WrongRecoveryKey;
         try client.begin();
         errdefer client.rollback();
-        _ = Trust.importSecret(m, &client.store, name, plaintext[0..ct.len]) catch |err| switch (err) {
+        const is_taken = Trust.importSecret(m, &client.store, name, plaintext[0..ct.len]) catch |err| switch (err) {
             error.BadSecret, error.WrongSecret => {
                 log.warn("secret storage holds a {s} that does not fit this user's keys", .{name});
                 client.rollback();
@@ -904,9 +909,13 @@ pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
             else => return err,
         };
         try client.commit();
+        if (is_taken and std.mem.eql(u8, name, backup.secret_name)) has_backup_key = true;
     }
     try signOwnDevice(client, m, m.device_id);
     _ = try queryKeys(client, &.{m.user_id});
+    // The device adds its own room keys to the backup whose key it took,
+    // once its own keys vouch for it.
+    if (has_backup_key) _ = try useHeldBackup(client, m);
 }
 
 fn readSealed(iv_text: []const u8, mac_text: []const u8) ?secret_storage.Sealed {
@@ -999,7 +1008,10 @@ fn checkBackup(client: *Client, m: *Machine) !?*Trust.KeyBackup {
     const store = &client.store;
     const b = try Trust.loadBackup(m, store);
     if (b.is_checked) return if (b.is_trusted) b else null;
-    const version = b.version orelse return null;
+    // A device that took the key of the server's backup from secret
+    // storage or another device, and could not ask the server then, uses
+    // it now.
+    const version = b.version orelse return if (try useHeldBackup(client, m)) b else null;
     _ = try client.beginUrl("/_matrix/client/v3/room_keys/version");
     client.send(.GET, null, .token) catch |err| switch (err) {
         error.NotFound => {
@@ -1095,32 +1107,89 @@ pub fn uploadBackup(client: *Client) !void {
     }
 }
 
-/// Restores every room key of the server's current backup, which this
-/// user's keys must vouch for and whose private key the device must hold,
-/// from secret storage or another device. Events that waited for a key
-/// decrypt, and the rooms they are in are among the changes it returns,
-/// which stay valid until the next sync or restore.
-pub fn restoreBackup(client: *Client) !*const Changes {
-    const m = try machine(client);
-    const gpa = client.gpa;
-    const store = &client.store;
+/// The server's current backup, which this user's keys vouch for.
+const CurrentBackup = struct {
+    version: []const u8,
+    public_key: [32]u8,
+};
+
+/// Asks the server for its current backup, which must be of the algorithm
+/// the client knows and which this user's keys must vouch for. Fails with
+/// `error.NotFound` when there is none, and with `error.UntrustedBackup`
+/// when the user's keys do not vouch for it.
+fn readCurrentBackup(client: *Client, m: *Machine, arena: Allocator) !CurrentBackup {
     _ = try client.beginUrl("/_matrix/client/v3/room_keys/version");
     try client.send(.GET, null, .token);
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const current = try backup.readVersion(client.body.written(), arena);
     if (!std.mem.eql(u8, current.algorithm, backup.algorithm)) return error.UntrustedBackup;
     const auth_data = try arena.dupe(u8, current.auth_data);
     const version = try arena.dupe(u8, current.version);
     const public = backup.readPublicKey(auth_data, arena) catch return error.BadResponse;
-    if (!try Trust.isBackupTrusted(m, store, auth_data)) return error.UntrustedBackup;
-    const b = try Trust.loadBackup(m, store);
-    const decryption = b.decryption orelse return error.NoBackupKey;
-    if (!std.mem.eql(u8, &decryption.key_pair.public_key, &public)) return error.NoBackupKey;
+    if (!try Trust.isBackupTrusted(m, &client.store, auth_data)) return error.UntrustedBackup;
+    return .{ .version = version, .public_key = public };
+}
+
+/// Makes `current`, whose private key this device holds, the backup that
+/// the device's room keys go to after the next sync, or at
+/// `uploadBackup`, as `enableBackup` does with a new one.
+fn useBackup(client: *Client, m: *Machine, current: CurrentBackup) !void {
+    try client.begin();
+    errdefer client.rollback();
+    try Trust.setBackup(m, &client.store, current.version, current.public_key);
+    try client.commit();
+    const b = try Trust.loadBackup(m, &client.store);
+    b.is_checked = true;
+    b.is_trusted = true;
+}
+
+/// Uses the server's current backup when this device holds its private
+/// key, from secret storage or another device, and this user's keys vouch
+/// for it. Returns whether it does. Without the key it asks nothing.
+fn useHeldBackup(client: *Client, m: *Machine) !bool {
+    const b = try Trust.loadBackup(m, &client.store);
+    const held = if (b.decryption) |*d| d.key_pair.public_key else return false;
+    var arena_state: std.heap.ArenaAllocator = .init(client.gpa);
+    defer arena_state.deinit();
+    const current = readCurrentBackup(client, m, arena_state.allocator()) catch |err| switch (err) {
+        error.NotFound, error.UntrustedBackup => {
+            b.is_checked = true;
+            b.is_trusted = false;
+            return false;
+        },
+        else => return err,
+    };
+    if (!std.mem.eql(u8, &held, &current.public_key)) {
+        b.is_checked = true;
+        b.is_trusted = false;
+        return false;
+    }
+    try useBackup(client, m, current);
+    return true;
+}
+
+/// Restores every room key of the server's current backup, which this
+/// user's keys must vouch for and whose private key the device must hold,
+/// from secret storage or another device. Events that waited for a key
+/// decrypt, and the rooms they are in are among the changes it returns,
+/// which stay valid until the next sync or restore. The device adds its
+/// own room keys to that backup from then on.
+pub fn restoreBackup(client: *Client) !*const Changes {
+    const m = try machine(client);
+    const gpa = client.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const current = try readCurrentBackup(client, m, arena);
+    const b = try Trust.loadBackup(m, &client.store);
+    const decryption = if (b.decryption) |*d| d else return error.NoBackupKey;
+    if (!std.mem.eql(u8, &decryption.key_pair.public_key, &current.public_key)) return error.NoBackupKey;
+    // The device adds its own room keys to the backup it restores from.
+    // A backup new to it forgets which keys went to the one before, so it
+    // comes first, and the keys it restores count as backed up after.
+    try useBackup(client, m, current);
 
     const url = try client.beginUrl("/_matrix/client/v3/room_keys/keys?version=");
-    Client.writeSegment(url, version) catch return error.OutOfMemory;
+    Client.writeSegment(url, current.version) catch return error.OutOfMemory;
     try client.send(.GET, null, .token);
     const body = try gpa.dupe(u8, client.body.written());
     defer gpa.free(body);
@@ -1161,7 +1230,7 @@ pub fn restoreBackup(client: *Client) !*const Changes {
                 try r.beginObject();
                 while (try r.nextKey()) |session_id| {
                     const data = try r.raw();
-                    try restoreKey(client, m, room_id, session_id, data, &decryption, &ciphertext, &plaintext);
+                    try restoreKey(client, m, room_id, session_id, data, decryption, &ciphertext, &plaintext);
                 }
             }
         }

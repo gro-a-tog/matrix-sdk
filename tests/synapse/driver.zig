@@ -1074,6 +1074,15 @@ fn trustPart(d: *Driver) !void {
     try a5.openSecretStorage(.{ .recovery_key = key.text() });
     _ = try a5.restoreBackup();
     try d.want(try (HasBody{ .room_id = room_id, .body = "before the new device", .encryption = .decrypted }).holds(a5), "the message decrypted after the restore", .{});
+
+    try d.step("the device that restored adds its own room keys to the backup, from which another new device reads its message");
+    _ = try a5.sendText(a5.getRoom(room_id).?, "from the restored device", .{});
+    // The sync after the message's new room key uploads it.
+    _ = try a5.sync(.{ .timeout_ms = 0 });
+    const a6 = try d.device(d.alice, .{});
+    try a6.openSecretStorage(.{ .recovery_key = key.text() });
+    _ = try a6.restoreBackup();
+    try d.want(try (HasBody{ .room_id = room_id, .body = "from the restored device", .encryption = .decrypted }).holds(a6), "a5's message decrypted from the backup", .{});
 }
 
 fn media(d: *Driver) !void {
