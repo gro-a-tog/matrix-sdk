@@ -126,6 +126,19 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(fake_exe);
     b.step("fake", "Build the fake homeserver into zig-out/bin").dependOn(&b.addInstallArtifact(fake_exe, .{}).step);
 
+    // The driver of `tests/synapse/run.sh`, which runs the library against
+    // a real Synapse. No other step depends on it.
+    const synapse_driver = b.addExecutable(.{
+        .name = "matrix-synapse-driver",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/synapse/driver.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "matrix", .module = matrix }},
+        }),
+    });
+    b.step("synapse", "Build the driver of tests/synapse/run.sh into zig-out/bin").dependOn(&b.addInstallArtifact(synapse_driver, .{}).step);
+
     // The benchmark: the Zig harness and the fake homeserver built fast,
     // and matrix-rust-sdk's harness built by cargo in bench/rival/target.
     // No other step depends on this one, so only it builds the rival.

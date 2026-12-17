@@ -39,6 +39,13 @@ while (true) {
 
 A client must not move once it has made a request.
 
+Each read and each write of a request waits at most `request_timeout_ms`,
+30 seconds unless the options say otherwise, and a sync waits its own
+`timeout_ms` more, as matrix-rust-sdk times its requests. A request that
+waits longer fails with `error.Timeout` (`MATRIX_ERROR_TIMEOUT` in C), and
+the diagnostics say what waited: a server on plain HTTP asked over https
+leaves the TLS handshake with no answer.
+
 ## From C
 
 ```c
@@ -66,6 +73,29 @@ library uses, from a world it builds in memory, on 127.0.0.1. It prints
 `listening on http://127.0.0.1:PORT`. The small world has alice (password
 `wonderland`) in four rooms. `--world bench` builds the benchmark's 500
 rooms. The tests start it in their own process.
+
+Where Synapse answers otherwise in a way the specification allows and a
+client relies on, the fake answers as Synapse does: a state event that
+replaced another carries `unsigned.prev_content`, an invite of a user the
+server does not know goes through, `/createRoom` makes a room of version
+12 unless asked for another, and a sync brings a leave once even after
+the room was forgotten.
+
+## Against Synapse
+
+    sh tests/synapse/run.sh
+
+starts the local Synapse of `tests/synapse/synapse.sh`, registers two
+users for the run, and runs `tests/synapse/driver.zig` against it. The
+driver goes through sessions, rooms, room information, push rules,
+encryption, trust and media with two users and up to seven devices of
+one, prints a line for each step, and exits 1 when a step fails. A step
+also fails when the library logs a warning while it runs. The driver
+signs out each device it made when its part ends, and the script then
+deletes, with `synapse.sh prune 10 sdk-`, the devices of `sdk-` users
+that no request used for ten minutes. `zig build synapse` builds the
+driver alone. The server is shared, so the script never stops it, and
+each run makes users of its own.
 
 ## The command-line client
 

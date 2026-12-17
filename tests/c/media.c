@@ -58,6 +58,22 @@ static matrix_push_actions newest_actions(matrix_client *client, matrix_room *ga
     return actions;
 }
 
+/* What an upload told of how far it went. */
+typedef struct heard {
+    size_t calls;
+    uint64_t sent;
+    uint64_t total;
+    bool is_rising;
+} heard;
+
+static void hear(void *context, uint64_t sent, uint64_t total) {
+    heard *h = context;
+    if (h->calls > 0 && (sent <= h->sent || total != h->total)) h->is_rising = false;
+    h->calls++;
+    h->sent = sent;
+    h->total = total;
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) {
         fprintf(stderr, "usage: %s URL DIRECTORY\n", argv[0]);
@@ -90,9 +106,16 @@ int main(int argc, char **argv) {
     attachment.thumbnail_data = (const uint8_t *)thumbnail;
     attachment.thumbnail_len = strlen(thumbnail);
     attachment.thumbnail_content_type = "image/png";
+    heard progress = {.is_rising = true};
+    attachment.progress = hear;
+    attachment.progress_context = &progress;
     matrix_string event_id;
     check(alice, matrix_client_send_media(alice, garden, &attachment, NULL, &event_id), "send media");
     printf("sent the picture as %.*s\n", (int)event_id.len, event_id.ptr);
+    /* The thumbnail, and then the picture, against the sum of both. */
+    uint64_t both = sizeof picture + strlen(thumbnail);
+    expect(progress.calls >= 2 && progress.is_rising && progress.total == both && progress.sent == both, "the upload to tell how far it went, rising to the sum of both files");
+    printf("the upload told how far it went %zu times, to %llu bytes\n", progress.calls, (unsigned long long)progress.sent);
     check(alice, matrix_client_sync(alice, 0), "sync");
     size_t newest = matrix_room_timeline_len(garden) - 1;
     matrix_string bytes;

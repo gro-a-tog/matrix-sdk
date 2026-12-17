@@ -211,10 +211,13 @@ test "power levels a room's creator sets give each member the level and rights t
     var b: Client = undefined;
     try s.startClient(&b, "bob", "builder", ":memory:");
     defer b.deinit();
+    // A room of version 11, whose creator the levels name, as rooms made
+    // before version 12 do; a room of version 12 has a test of its own below.
     const den = try a.createRoom(.{
         .name = "Den",
         .invite = &.{ bob, carol },
         .is_encrypted = false,
+        .room_version = "11",
         .initial_state = &.{.{ .type = "m.room.power_levels", .content = den_levels }},
     });
     const den_id = try gpa.dupe(u8, den.id);
@@ -342,6 +345,14 @@ test "the creators of a room of version 12 outrank every level" {
     // A creator cannot kick another, whose level is as high.
     try expect(!levels.allows(alice, .{ .kick = bob }));
     try expect(levels.allows(bob, .{ .kick = carol }));
+
+    // A room made with no version asked for is of version 12, as Synapse
+    // makes them.
+    const plain = try a.createRoom(.{ .is_encrypted = false });
+    _ = try a.sync(.{});
+    const plain_levels = try a.getPowerLevels(plain);
+    try expect(plain_levels.has_privileged_creators);
+    try expectEqual(PowerLevels.infinite, plain_levels.getUserLevel(alice));
 }
 
 test "a profile call: a user's profile, its errors, and one with no session" {
@@ -424,4 +435,50 @@ test "the user's own profile follows their display-name change, and the store ke
     // Logging out forgets it.
     try a.logout();
     try expectEqual(@as(?[]const u8, null), a.profile.profile.display_name);
+}
+
+/// The newest member event of `user_id` in `room`'s timeline, whole.
+fn newestMember(room: *const Room, user_id: []const u8) ?[]const u8 {
+    var i = room.timeline.len();
+    while (i > 0) {
+        i -= 1;
+        const e = room.timeline.get(i);
+        if (std.mem.eql(u8, e.type, "m.room.member") and std.mem.eql(u8, e.state_key orelse continue, user_id)) return e.raw;
+    }
+    return null;
+}
+
+test "a member event that changes a name carries the content before it, as Synapse sends it" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var b: Client = undefined;
+    try s.startClient(&b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    const garden = b.getRoom(garden_id).?;
+    // A copy, since the sync frees the name it replaces.
+    const before = try arena.allocator().dupe(u8, garden.members.get(alice).?.display_name.?);
+
+    try s.setProfile(alice, "Alice Liddell", null);
+    _ = try b.sync(.{});
+    const raw = newestMember(garden, alice).?;
+    const a = arena.allocator();
+    // A field that is missing reads as empty, so that the test fails
+    // rather than stops.
+    try expectEqualStrings("join", (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "membership" }, a)) orelse "");
+    try expectEqualStrings(before, (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "displayname" }, a)) orelse "");
+    try expectEqualStrings(alice, (try matrix.json.findString(raw, &.{ "unsigned", "prev_sender" }, a)) orelse "");
+    try expect((try matrix.json.findString(raw, &.{ "unsigned", "replaces_state" }, a)) != null);
+
+    // A first join replaced nothing, and carries none.
+    try s.addUser("dave");
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.join(world.findRoom(garden_id).?, dave);
+    }
+    _ = try b.sync(.{});
+    const join = newestMember(garden, dave).?;
+    try expect((try matrix.json.findString(join, &.{ "unsigned", "replaces_state" }, a)) == null);
 }

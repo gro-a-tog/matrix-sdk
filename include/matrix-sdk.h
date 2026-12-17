@@ -94,7 +94,12 @@ typedef enum matrix_status {
     MATRIX_ERROR_INVALID_ROOM_STATE = 22,
     /* M_UNSUPPORTED_ROOM_VERSION: the server does not make rooms of the
      * version asked for. */
-    MATRIX_ERROR_UNSUPPORTED_ROOM_VERSION = 23
+    MATRIX_ERROR_UNSUPPORTED_ROOM_VERSION = 23,
+    /* The server sent or took nothing for the request timeout: it is down
+     * or slow, or a server on plain HTTP was asked over https and waits
+     * for the rest of a TLS handshake. matrix_client_last_error says
+     * which. */
+    MATRIX_ERROR_TIMEOUT = 24
 } matrix_status;
 
 typedef struct matrix_string {
@@ -125,6 +130,11 @@ typedef struct matrix_client_options {
      * The same key must open the same store each time. */
     const uint8_t *pickle_key;
     size_t pickle_key_len;
+    /* How long a request waits for the server, at each read of what it
+     * answers and each write of what it sends, before it fails with
+     * MATRIX_ERROR_TIMEOUT. A sync waits its own timeout more. 0 means
+     * 30,000. */
+    uint32_t request_timeout_ms;
 } matrix_client_options;
 
 /* Opens the store and reads the session and the rooms from it. */
@@ -177,7 +187,11 @@ enum {
     MATRIX_CHANGE_CHECKED = 1u << 13,
     /* The room's power levels or its create event came anew: ask
      * matrix_client_room_power_levels again. */
-    MATRIX_CHANGE_POWER_LEVELS = 1u << 14
+    MATRIX_CHANGE_POWER_LEVELS = 1u << 14,
+    /* Events that wait for their room key learnt anew why: a key came
+     * that reaches only later messages, and their item's missing says
+     * MATRIX_MISSING_UNKNOWN_MESSAGE_INDEX. */
+    MATRIX_CHANGE_MISSING = 1u << 15
 };
 
 typedef struct matrix_change {
@@ -361,7 +375,8 @@ typedef enum matrix_send_state {
 } matrix_send_state;
 
 typedef enum matrix_encryption {
-    /* The event came in the clear. */
+    /* The event came in the clear, or a redaction left nothing of it to
+     * decrypt. */
     MATRIX_ENCRYPTION_NONE = 0,
     /* It came encrypted, and type and content are what it decrypted to. */
     MATRIX_ENCRYPTION_DECRYPTED = 1,
@@ -410,6 +425,26 @@ typedef enum matrix_withheld {
     MATRIX_WITHHELD_OTHER = 6
 } matrix_withheld;
 
+/* Why an event of MATRIX_ENCRYPTION_MISSING_SESSION waits, which tells
+ * what may yet bring its room key. A sender who withheld the key says so
+ * in withheld beside it. */
+typedef enum matrix_missing {
+    /* The event does not wait. */
+    MATRIX_MISSING_NONE = 0,
+    /* No key of the session came, though the event was sent after this
+     * device was made, or the client does not decrypt. The sender may
+     * send the key late, or another device of the user may forward it. */
+    MATRIX_MISSING_UNKNOWN_SESSION = 1,
+    /* No key of the session came, and the event was sent before this
+     * device was made, as its clock read. The key backup or another
+     * device of the user can give it. */
+    MATRIX_MISSING_SENT_BEFORE_DEVICE = 2,
+    /* The device holds the room key only from a later message on, and an
+     * older copy of it, from the backup or another device of the user,
+     * decrypts this one. */
+    MATRIX_MISSING_UNKNOWN_MESSAGE_INDEX = 3
+} matrix_missing;
+
 typedef enum matrix_relation {
     MATRIX_RELATION_NONE = 0,
     /* A reaction. */
@@ -442,9 +477,9 @@ typedef struct matrix_timeline_item {
     matrix_string relation_key;
     matrix_send_state send_state;
     bool is_redacted;
-    /* The event came encrypted: raw is the event as the server sent it,
-     * and encryption says whether type and content are what it decrypted
-     * to. */
+    /* The event came encrypted, and a redaction left something of it to
+     * decrypt: raw is the event as the server sent it, and encryption says
+     * whether type and content are what it decrypted to. */
     bool is_encrypted;
     matrix_encryption encryption;
     /* Why a failed event failed. */
@@ -458,6 +493,9 @@ typedef struct matrix_timeline_item {
      * change with MATRIX_CHANGE_CHECKED reports what their keys said. */
     matrix_string sender_device;
     bool has_sender_device;
+    /* Why a waiting event waits. A key that comes later decrypts it, and
+     * the sync's change says MATRIX_CHANGE_DECRYPTED. */
+    matrix_missing missing;
 } matrix_timeline_item;
 
 /* The items of a room's timeline, oldest first. */
@@ -507,6 +545,25 @@ matrix_status matrix_client_leave(matrix_client *client, matrix_room *room, cons
 /* Invites user_id. reason may be NULL. In an encrypted room the user gets
  * the room's key with the next message. */
 matrix_status matrix_client_invite(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Kicks user_id out of the room, or takes back their invite. reason may be
+ * NULL. The server refuses with MATRIX_ERROR_FORBIDDEN a user whose power
+ * level is below the kick level or not above the target's, which
+ * matrix_client_room_allows with MATRIX_ACTION_KICK tells beforehand, and
+ * a target who is not in the room. In an encrypted room the next message
+ * starts a new Megolm session, which the target does not get. */
+matrix_status matrix_client_kick(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Bans user_id from the room, whether or not they are in it, so that they
+ * cannot join until unbanned. reason may be NULL. The server refuses with
+ * MATRIX_ERROR_FORBIDDEN a user whose power level is below the ban level
+ * or not above the target's, as MATRIX_ACTION_BAN tells. In an encrypted
+ * room the next message starts a new Megolm session, which the target does
+ * not get. */
+matrix_status matrix_client_ban(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Lifts the ban of user_id, who may then join again as anyone may. reason
+ * may be NULL. The server refuses with MATRIX_ERROR_FORBIDDEN a user whose
+ * power level is below the ban or the kick level or not above the
+ * target's, as MATRIX_ACTION_UNBAN tells, and a target who is not banned. */
+matrix_status matrix_client_unban(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
 /* Forgets a room the user left: the server sends it no more, and the
  * client drops it and its timeline from memory and the store. The room is
  * freed, and the indexes of the rooms after it and of the changes of the
@@ -626,6 +683,10 @@ typedef enum matrix_media_kind {
     MATRIX_MEDIA_AUDIO = 3
 } matrix_media_kind;
 
+/* Hears how far an upload went: sent of its total bytes left for the
+ * server. context is the one the caller gave with the function. */
+typedef void (*matrix_progress_fn)(void *context, uint64_t sent, uint64_t total);
+
 /* A file to send as a message. It starts with its size, as the structs
  * the library fills do, and a field past the size the caller set counts
  * as zero. Zero, or NULL, for a field means none. */
@@ -657,6 +718,14 @@ typedef struct matrix_attachment {
     const char *thumbnail_content_type;
     uint32_t thumbnail_width;
     uint32_t thumbnail_height;
+    /* Called on the calling thread as the thumbnail and then the file go
+     * up, each time more of them left for the server, against the sum of
+     * their sizes. The count is of the bytes this process handed to the
+     * system, so the system's buffers hold the last of them when the
+     * function hears total, before the server answers. NULL calls
+     * nothing. */
+    matrix_progress_fn progress;
+    void *progress_context;
 } matrix_attachment;
 
 /* Uploads the attachment, and its thumbnail first, then sends the message
@@ -717,14 +786,17 @@ matrix_status matrix_client_set_push_rule_actions(matrix_client *client, matrix_
  * it by emoji, or when its user's self-signing key signed it and this
  * device verified that user; MATRIX_TRUST_CROSS_SIGNED when its user's
  * self-signing key signed it but the user is not verified; and
- * MATRIX_TRUST_UNVERIFIED otherwise. A master key unlike the one the
- * client first saw is a change, which trusts nothing until the program
- * accepts it.
+ * MATRIX_TRUST_UNVERIFIED otherwise. This device counts as any other. A
+ * device that is not among its user's devices the client knows, one
+ * that signed out or one it never saw, is MATRIX_TRUST_UNKNOWN. A master
+ * key unlike the one the client first saw is a change, which trusts
+ * nothing until the program accepts it.
  */
 typedef enum matrix_trust {
     MATRIX_TRUST_UNVERIFIED = 0,
     MATRIX_TRUST_CROSS_SIGNED = 1,
-    MATRIX_TRUST_VERIFIED = 2
+    MATRIX_TRUST_VERIFIED = 2,
+    MATRIX_TRUST_UNKNOWN = 3
 } matrix_trust;
 
 typedef enum matrix_user_trust {
@@ -758,7 +830,11 @@ typedef enum matrix_identity_change_kind {
     MATRIX_IDENTITY_MASTER_KEY_CHANGED = 0,
     /* A signature between the user's master key and one of its keys or
      * devices does not hold. */
-    MATRIX_IDENTITY_BROKEN_CHAIN = 1
+    MATRIX_IDENTITY_BROKEN_CHAIN = 1,
+    /* The trust of the user, or of one of the user's devices, reads
+     * otherwise than before: another device verified the user, the user's
+     * self-signing key signed a device, or a device came or went. */
+    MATRIX_IDENTITY_TRUST_CHANGED = 2
 } matrix_identity_change_kind;
 
 typedef struct matrix_identity_change {
@@ -877,6 +953,25 @@ matrix_status matrix_client_upload_backup(matrix_client *client);
  * matrix_client_change_count and matrix_client_change_at read. A backup
  * the user's keys do not vouch for fails with MATRIX_ERROR_UNTRUSTED. */
 matrix_status matrix_client_restore_backup(matrix_client *client);
+
+/* What this device holds of the user's private keys, and whether it adds
+ * its room keys to the key backup, which decide what it can do: sign the
+ * user's devices and other users, make a new recovery key, and read and
+ * add to the backup. */
+typedef struct matrix_key_status {
+    bool has_master;
+    bool has_self_signing;
+    bool has_user_signing;
+    bool has_backup_key;
+    /* The device adds its room keys to a backup that it made, restored
+     * from or took the key of, which the user's keys vouch for. */
+    bool is_backing_up;
+} matrix_key_status;
+matrix_status matrix_client_key_status(matrix_client *client, matrix_key_status *status);
+/* How many of the room keys the device holds have not gone to the key
+ * backup: every one, when it adds to no backup. A device that signs out
+ * loses those that no other device holds, so a sign-out warns of them. */
+matrix_status matrix_client_count_unbacked_keys(matrix_client *client, uint64_t *count);
 
 #ifdef __cplusplus
 }

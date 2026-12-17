@@ -69,6 +69,29 @@ const Server = struct {
         defer s.hs.unlock();
         _ = try world.say(world.findRoom(room_id).?, sender, body);
     }
+
+    /// Sets one of the server's switches, `end_after_next` or `drop_next`.
+    fn set(s: *Server, comptime name: []const u8) void {
+        _ = s.hs.lock();
+        defer s.hs.unlock();
+        @field(s.hs, name) = true;
+    }
+
+    /// Waits until the server has ended `count` connections by its
+    /// switches.
+    fn waitEnded(s: *Server, count: u32) !void {
+        for (0..1000) |_| {
+            if (s.hs.ended_connections.load(.acquire) >= count) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
+    fn createdRooms(s: *Server) u32 {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        return world.created_count;
+    }
 };
 
 /// The bodies of the text messages in `room`'s timeline, oldest first.
@@ -97,6 +120,222 @@ test "discovery finds the homeserver through its well-known file" {
     try std.testing.expectError(error.NoHomeserver, c.login(.{ .user = "alice", .password = "wonderland" }));
     try c.discover(s.url());
     try expectEqualStrings(s.url(), c.homeserver.?);
+}
+
+/// A server that takes connections and never answers, as Synapse on plain
+/// HTTP waits for the end of a request line that a TLS handshake never
+/// sends. It accepts none: the kernel takes them. It closes after five
+/// seconds at most, so that a client with no timeout fails rather than
+/// waits forever.
+const Silent = struct {
+    server: std.Io.net.Server,
+    is_done: std.Io.Event = .unset,
+    closer: std.Thread,
+
+    fn start(s: *Silent) !void {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{ .server = try address.listen(io, .{}), .closer = undefined };
+        errdefer s.server.deinit(io);
+        s.closer = try std.Thread.spawn(.{}, close, .{s});
+    }
+
+    fn close(s: *Silent) void {
+        s.is_done.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+        s.server.deinit(io);
+    }
+
+    fn stop(s: *Silent) void {
+        s.is_done.set(io);
+        s.closer.join();
+    }
+
+    fn port(s: *const Silent) u16 {
+        return s.server.socket.address.getPort();
+    }
+};
+
+test "a request the server never answers fails with error.Timeout, and says whether TLS waited" {
+    var silent: Silent = undefined;
+    try silent.start();
+    defer silent.stop();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}", .{silent.port()});
+    var c = try matrix.Client.init(gpa, io, .{ .homeserver = url, .request_timeout_ms = 200 });
+    defer c.deinit();
+    // The login sends its password as no other request does.
+    try std.testing.expectError(error.Timeout, c.login(.{ .user = "alice", .password = "wonderland" }));
+    try expectEqualStrings("no answer from the server within 200 ms", c.diagnostics.getMessage());
+    try std.testing.expectError(error.Timeout, c.discover(url));
+    // A bare name is asked over https, whose handshake gets no answer.
+    var name_buffer: [32]u8 = undefined;
+    try std.testing.expectError(error.Timeout, c.discover(try std.mem.print(&name_buffer, "127.0.0.1:{d}", .{silent.port()})));
+    try expectEqualStrings("no answer to the TLS handshake within 200 ms: the server may speak plain HTTP", c.diagnostics.getMessage());
+}
+
+/// A server that answers the head of one request with `answer`, a head
+/// and the start of a body, and then sends nothing more until it stops, or
+/// five seconds pass, so that a client with no timeout fails rather than
+/// waits forever.
+const Stalling = struct {
+    server: std.Io.net.Server,
+    answer: []const u8,
+    task: std.Io.Future(void),
+
+    fn start(s: *Stalling, answer: []const u8) !void {
+        const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        s.* = .{ .server = try address.listen(io, .{}), .answer = answer, .task = undefined };
+        errdefer s.server.deinit(io);
+        s.task = try io.concurrent(serve, .{s});
+    }
+
+    fn serve(s: *Stalling) void {
+        const stream = s.server.accept(io) catch return;
+        defer stream.close(io);
+        var buffer: [4096]u8 = undefined;
+        var reader = stream.reader(io, &buffer);
+        while (true) {
+            const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+            if (line.len <= 2) break;
+        }
+        var writer = stream.writer(io, &.{});
+        writer.interface.writeAll(s.answer) catch return;
+        io.sleep(.fromSeconds(5), .awake) catch return;
+    }
+
+    fn stop(s: *Stalling) void {
+        s.task.cancel(io);
+        s.server.deinit(io);
+    }
+
+    fn port(s: *const Stalling) u16 {
+        return s.server.socket.address.getPort();
+    }
+};
+
+test "a download whose body stops coming fails with error.Timeout" {
+    var stalling: Stalling = undefined;
+    try stalling.start("HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 1000\r\n\r\nabc");
+    defer stalling.stop();
+    var url_buffer: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}", .{stalling.port()});
+    var c = try matrix.Client.init(gpa, io, .{ .homeserver = url, .request_timeout_ms = 200 });
+    defer c.deinit();
+    // The old media routes take no access token, so no login is needed.
+    c.has_legacy_media = true;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try std.testing.expectError(error.Timeout, c.download("mxc://fake.local/stalled", &out.writer));
+    try expectEqualStrings("no answer from the server within 200 ms", c.diagnostics.getMessage());
+}
+
+test "a sync waits its long poll on top of the request's timeout" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{ .request_timeout_ms = 100 });
+    defer c.deinit();
+    // The server holds this sync for 300 ms, with nothing to send.
+    const changes = try c.sync(.{ .timeout_ms = 300 });
+    try expectEqual(@as(usize, 0), changes.rooms.items.len);
+}
+
+test "a request after the server ended a kept connection goes out on a new one, whatever it asks" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    // The server ends the connection after its answer, as one ends a
+    // connection that waits too long, and says nothing of it.
+    s.set("end_after_next");
+    _ = try c.whoami();
+    try s.waitEnded(1);
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
+    // A request that the server must not take twice goes out as well,
+    // since the client saw the end before it sent.
+    s.set("end_after_next");
+    _ = try c.whoami();
+    try s.waitEnded(2);
+    const created = s.createdRooms();
+    _ = try c.createRoom(.{ .name = "after the end" });
+    try expectEqual(created + 1, s.createdRooms());
+}
+
+test "a request that the server dropped unanswered goes out again only when the server may take it twice" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    s.set("drop_next");
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
+    try expectEqual(@as(u32, 1), s.hs.ended_connections.load(.acquire));
+    // The server may have made the room before it ended the connection, so
+    // the client does not ask again.
+    s.set("drop_next");
+    const created = s.createdRooms();
+    try std.testing.expectError(error.HttpConnectionClosing, c.createRoom(.{ .name = "dropped" }));
+    try expectEqual(created, s.createdRooms());
+    // The next request goes out on a new connection.
+    _ = try c.createRoom(.{ .name = "after the drop" });
+    try expectEqual(created + 1, s.createdRooms());
+}
+
+test "a request that failed as it went out leaves its connection out of the pool" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    // A request that waits for the rest of another's body fails in a
+    // second, not thirty.
+    try s.aliceClient(&c, .{ .request_timeout_ms = 1000 });
+    defer c.deinit();
+    // An upload whose file ends before its size leaves the server waiting
+    // for the rest of the body.
+    var file: std.Io.Reader = .fixed("only the start");
+    try std.testing.expectError(error.EndOfStream, c.upload(&file, 1000, .{ .content_type = "text/plain" }));
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
+}
+
+/// Sends `body` to alice's account data, as a request that a test cancels.
+fn sendLong(c: *matrix.Client, body: []const u8) anyerror!void {
+    _ = try c.beginUrl("/_matrix/client/v3/user/@alice:fake.local/account_data/m.long");
+    try c.send(.PUT, body, .token);
+}
+
+test "a request cancelled as it went out leaves its connection out of the pool" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    // A request that waits for the rest of another's body fails in a
+    // second, not thirty.
+    try s.aliceClient(&c, .{ .request_timeout_ms = 1000 });
+    defer c.deinit();
+    // The server stops reading, and a body far larger than what the
+    // connection holds waits in its write, where the app cancels it, as it
+    // cancels a sync when the user asks for something.
+    const body = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(body);
+    @memset(body, 'a');
+    s.set("hold_next");
+    var task = try io.concurrent(sendLong, .{ &c, body });
+    for (0..1000) |_| {
+        {
+            _ = s.hs.lock();
+            defer s.hs.unlock();
+            if (s.hs.is_holding) break;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try io.sleep(.fromMilliseconds(50), .awake);
+    // The writer reports the cancelled write as failed, as the app logged
+    // it of a backup that its sync was making.
+    try std.testing.expectError(error.WriteFailed, task.cancel(io));
+    {
+        _ = s.hs.lock();
+        defer s.hs.unlock();
+        s.hs.is_holding = false;
+    }
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
 }
 
 test "login, whoami and logout" {
@@ -738,6 +977,65 @@ test "a restart keeps every session" {
     defer s.hs.unlock();
     try expectEqual(one_time_keys, world.findDevice(bob, bob_device).?.one_time_keys.items.len);
     try expectEqual(key_changes, world.key_changes.items.len);
+}
+
+/// The entry of `room` for the event `event_id`, which must be there.
+fn entryOf(room: *const matrix.Room, event_id: []const u8) !matrix.room.Timeline.Entry {
+    for (0..room.timeline.len()) |i| {
+        const entry = room.timeline.get(i);
+        if (std.mem.eql(u8, entry.id, event_id)) return entry;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Checks that `entry` reads as an encrypted event a redaction emptied:
+/// redacted, with nothing to decrypt and no failure.
+fn expectRedactedEncrypted(entry: matrix.room.Timeline.Entry) !void {
+    try expect(entry.is_redacted);
+    try expectEqual(matrix.room.Timeline.Encryption.none, entry.encryption);
+    try expectEqual(matrix.room.Timeline.Failure.none, entry.failure);
+    try expectEqualStrings("m.room.encrypted", entry.type);
+    try expectEqualStrings("{}", entry.content);
+}
+
+test "a redacted encrypted message reads as redacted, not as one that failed to decrypt" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const bob_path = try storePath(&tmp, "bob", &path_buffer);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var target_buffer: [64]u8 = undefined;
+    var target: []const u8 = undefined;
+    {
+        var b: matrix.Client = undefined;
+        try startCryptoClient(s, &b, "bob", "builder", bob_path);
+        defer b.deinit();
+        const vault = a.getRoom(vault_id).?;
+        target = try std.mem.print(&target_buffer, "{s}", .{try a.sendText(vault, "a secret", .{})});
+        _ = try b.sync(.{});
+        try expectEqual(matrix.room.Timeline.Encryption.decrypted, (try entryOf(b.getRoom(vault_id).?, target)).encryption);
+        // The redaction comes after the message: the entry in memory.
+        _ = try a.redact(vault, target, null);
+        _ = try b.sync(.{});
+        try expectRedactedEncrypted(try entryOf(b.getRoom(vault_id).?, target));
+    }
+    {
+        // A device whose first sync brings the message already redacted.
+        var c: matrix.Client = undefined;
+        try startCryptoClient(s, &c, "bob", "builder", ":memory:");
+        defer c.deinit();
+        try expectRedactedEncrypted(try entryOf(c.getRoom(vault_id).?, target));
+    }
+    // The first device again, which loads the message from its store.
+    var b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
+    defer b.deinit();
+    const vault = b.getRoom(vault_id).?;
+    _ = try b.paginateBack(vault, 5);
+    try expectRedactedEncrypted(try entryOf(vault, target));
 }
 
 test "the room's session changes after its message count" {
@@ -1554,6 +1852,81 @@ test "an upload of each kind of file message" {
     // A reader shorter than the size it claims fails the upload.
     var short: std.Io.Reader = .fixed("abc");
     try std.testing.expectError(error.EndOfStream, c.upload(&short, 10, .{}));
+}
+
+/// Keeps what an upload told its context of how far it went, as
+/// `Client.uploadContext` tells it.
+const Heard = struct {
+    buffer: [256]u64 = undefined,
+    len: usize = 0,
+    total: ?u64 = null,
+    is_total_steady: bool = true,
+
+    pub fn progress(heard: *Heard, sent: u64, total: u64) void {
+        if (heard.total) |t| heard.is_total_steady = heard.is_total_steady and t == total;
+        heard.total = total;
+        if (heard.len == heard.buffer.len) return;
+        heard.buffer[heard.len] = sent;
+        heard.len += 1;
+    }
+
+    fn told(heard: *const Heard) []const u64 {
+        return heard.buffer[0..heard.len];
+    }
+
+    /// Fails unless the upload told of `total` each time, and of more sent
+    /// each time than the last, along the way and at last of all of it.
+    fn expectRisingTo(heard: *const Heard, total: u64) !void {
+        try expect(heard.is_total_steady);
+        try expectEqual(@as(?u64, total), heard.total);
+        try expect(heard.len > 2 and heard.len < heard.buffer.len);
+        for (heard.told()[0 .. heard.len - 1], heard.told()[1..]) |before, after| try expect(before < after);
+        try expectEqual(total, heard.told()[heard.len - 1]);
+    }
+};
+
+test "an upload tells its context how far it went, from the bytes that left for the server" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try startCryptoClient(s, &c, "alice", "wonderland", ":memory:");
+    defer c.deinit();
+    var file: [301_000]u8 = undefined;
+    for (&file, 0..) |*byte, i| byte.* = @truncate((i *% 2654435761) >> 11);
+    // The file comes in pieces, as a file on disk is read, smaller than
+    // the buffer of the request's body. The first count is of more than
+    // one piece, since the buffer held the first few until it passed them
+    // on together.
+    const piece = 5000;
+    const pieces = [_]std.testing.Reader.Call{.{ .buffer = &file }};
+    var no_buffer: [0]u8 = undefined;
+
+    var reader: std.testing.Reader = .init(&no_buffer, &pieces);
+    reader.artificial_limit = .limited(piece);
+    var heard: Heard = .{};
+    _ = try c.uploadContext(&reader.interface, file.len, .{}, &heard);
+    try heard.expectRisingTo(file.len);
+    try expect(heard.told()[0] > piece);
+
+    // A message's thumbnail goes up whole before the first byte of its
+    // file, and the two count as one, in the clear and encrypted.
+    for ([_][]const u8{ garden_id, vault_id }) |room_id| {
+        var file_reader: std.testing.Reader = .init(&no_buffer, &pieces);
+        file_reader.artificial_limit = .limited(piece);
+        var thumbnail_reader: std.Io.Reader = .fixed("a small picture");
+        var heard_both: Heard = .{};
+        _ = try c.sendMediaContext(c.getRoom(room_id).?, .{
+            .kind = .image,
+            .body = "picture.png",
+            .content_type = "image/png",
+            .reader = &file_reader.interface,
+            .size = file.len,
+            .thumbnail = .{ .reader = &thumbnail_reader, .size = 15, .content_type = "image/png" },
+        }, .{}, &heard_both);
+        try heard_both.expectRisingTo(15 + file.len);
+        try expectEqual(15, heard_both.told()[0]);
+        try expect(heard_both.told()[1] > 15 + piece);
+    }
 }
 
 /// The content of the newest event of `room`, which must have decrypted.

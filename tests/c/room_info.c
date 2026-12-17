@@ -5,6 +5,8 @@
  * member's level and what the levels allow. Bob asks the server for
  * alice's profile, and for that of a user it does not know, which fails
  * as not found; alice reads her own profile, which her joins carried.
+ * Bob's kick of alice is refused, as his level is below the kick level;
+ * alice bans carol and lifts the ban, which bob may not, and kicks bob.
  * tests/c/run.sh builds it against the installed header and library and
  * runs it against the fake homeserver.
  *
@@ -73,6 +75,9 @@ int main(int argc, char **argv) {
     };
     matrix_create_room_options options = {.size = sizeof options};
     options.name = "Levels in C";
+    /* Version 11, whose creator the levels name, as Synapse's default of
+       12 would not. */
+    options.room_version = "11";
     options.encryption = MATRIX_ROOM_ENCRYPTION_OFF;
     options.invite = invite;
     options.invite_len = 1;
@@ -138,8 +143,25 @@ int main(int argc, char **argv) {
     printf("alice's own profile: %.*s\n", (int)profile.display_name.len, profile.display_name.ptr);
     expect(equals(profile.display_name, "alice") && profile.avatar_url.len == 0, "alice's own profile");
 
+    /* The server holds to the levels: bob, below the kick level, may not
+       kick alice nor lift a ban. Alice bans carol, who is not in the room,
+       lifts the ban, and kicks bob, whose sync then shows him out. */
+    expect(matrix_client_kick(bob, joined, "@alice:fake.local", NULL) == MATRIX_ERROR_FORBIDDEN, "bob's kick of alice refused");
+    check(alice, matrix_client_ban(alice, room, "@carol:fake.local", "for the test"), "ban");
+    check(bob, matrix_client_sync(bob, 0), "sync");
+    matrix_member carol = {.size = sizeof carol};
+    check(bob, matrix_room_get_member(joined, "@carol:fake.local", &carol), "carol's member");
+    expect(carol.membership == MATRIX_MEMBERSHIP_BAN && equals(carol.sender, "@alice:fake.local"), "carol banned by alice");
+    expect(matrix_client_unban(bob, joined, "@carol:fake.local", NULL) == MATRIX_ERROR_FORBIDDEN, "bob's unban refused");
+    check(alice, matrix_client_unban(alice, room, "@carol:fake.local", NULL), "unban");
+    check(alice, matrix_client_kick(alice, room, "@bob:fake.local", "enough"), "kick");
+    check(bob, matrix_client_sync(bob, 0), "sync");
+    check(bob, matrix_room_get_info(joined, &info), "room info");
+    expect(info.membership == MATRIX_MEMBERSHIP_LEAVE, "bob out of the room");
+    printf("bob may not kick alice nor unban; alice banned carol, lifted it, and kicked bob\n");
+
     matrix_client_free(alice);
     matrix_client_free(bob);
-    printf("read an inviter, the members, the levels and profiles through the C API\n");
+    printf("read an inviter, the members, the levels and profiles, and kicked and banned, through the C API\n");
     return 0;
 }

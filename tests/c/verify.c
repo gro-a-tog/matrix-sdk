@@ -5,7 +5,8 @@
  * and after the keys are exchanged each prints the seven emoji it shows,
  * which must be the same. Each confirms, and then each trusts the other
  * as verified, and the second, having asked the first for alice's
- * private keys, trusts alice's identity. tests/c/run.sh builds it against
+ * private keys and the key backup's key, trusts alice's identity, holds
+ * every key, and adds to the backup. tests/c/run.sh builds it against
  * the installed header and library and runs it against the fake
  * homeserver.
  *
@@ -79,7 +80,15 @@ int main(int argc, char **argv) {
     }
     matrix_client *first = start(argv[1]);
     check(first, matrix_client_bootstrap_cross_signing(first, NULL), "bootstrap cross-signing");
+    matrix_string version;
+    check(first, matrix_client_enable_backup(first, &version), "enable backup");
     matrix_client *second = start(argv[1]);
+    matrix_key_status status;
+    check(second, matrix_client_key_status(second, &status), "key status");
+    if (status.has_master || status.has_self_signing || status.has_user_signing || status.has_backup_key || status.is_backing_up) {
+        fprintf(stderr, "a new device holds a key before it asked for any\n");
+        return 1;
+    }
 
     matrix_verification *v2 = NULL;
     check(second, matrix_client_request_verification(second, alice, NULL, NULL, &v2), "request verification");
@@ -138,6 +147,13 @@ int main(int argc, char **argv) {
     check(second, matrix_client_user_trust(second, alice, &user), "user trust");
     printf("the second device trusts alice's identity as %d\n", (int)user);
     if (user != MATRIX_USER_TRUST_VERIFIED) return 1;
+    check(second, matrix_client_key_status(second, &status), "key status");
+    uint64_t unbacked = 0;
+    check(second, matrix_client_count_unbacked_keys(second, &unbacked), "count unbacked keys");
+    printf("the second device holds the master key %d, the self-signing key %d, the user-signing key %d and the backup key %d, backs up %d, and lacks %llu room keys in the backup\n",
+           status.has_master, status.has_self_signing, status.has_user_signing, status.has_backup_key, status.is_backing_up,
+           (unsigned long long)unbacked);
+    if (!status.has_master || !status.has_self_signing || !status.has_user_signing || !status.has_backup_key || !status.is_backing_up || unbacked != 0) return 1;
 
     matrix_client_free(first);
     matrix_client_free(second);

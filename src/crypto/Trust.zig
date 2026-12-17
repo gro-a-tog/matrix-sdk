@@ -77,9 +77,17 @@ notices: std.ArrayList(Changes.IdentityChange) = .empty,
 notice_bytes: std.ArrayList(u8) = .empty,
 reported: std.ArrayList(Changes.IdentityChange) = .empty,
 reported_bytes: std.ArrayList(u8) = .empty,
+/// The users whose keys a sync named as changed, with a digest of their
+/// trust before, which `noteTrustChanges` compares once their keys come.
+watched: std.ArrayList(Watched) = .empty,
 key_backup: KeyBackup = .{},
 /// Whether a room key came since the backup last took the new ones.
 has_new_sessions: bool = false,
+/// Counts the changes to what decides the trust of the user's own
+/// devices: their list, the user's identity, the private keys, and the
+/// verifications of the user's devices. The client asks the user's
+/// verified devices for the keys it lacks again when it moved.
+own_generation: u32 = 0,
 /// Added to the clock that the flows' timeouts read, so that a test can
 /// let a flow run out.
 now_offset_ms: i64 = 0,
@@ -88,6 +96,7 @@ now_offset_ms: i64 = 0,
 sync_now_ms: i64 = 0,
 
 const Cached = struct { generation: u64, is_verified: bool };
+const Watched = struct { user_id: []u8, digest: u64 };
 
 /// The backup the device uploads room keys to.
 pub const KeyBackup = struct {
@@ -171,6 +180,9 @@ pub const DeviceTrust = enum {
     /// verified.
     cross_signed,
     verified,
+    /// The device is not among its user's devices that the client knows:
+    /// one that signed out since, or one it never saw.
+    unknown,
 };
 
 pub const UserTrust = enum {
@@ -200,6 +212,8 @@ pub fn deinit(t: *Trust, gpa: Allocator) void {
     t.notice_bytes.deinit(gpa);
     t.reported.deinit(gpa);
     t.reported_bytes.deinit(gpa);
+    t.clearWatched(gpa);
+    t.watched.deinit(gpa);
     t.key_backup.clear(gpa);
     t.* = undefined;
 }
@@ -218,6 +232,7 @@ fn clearIdentities(t: *Trust, gpa: Allocator) void {
     while (cache.next()) |k| gpa.free(k.*);
     t.verified_cache.clearRetainingCapacity();
     t.generation += 1;
+    t.own_generation +%= 1;
 }
 
 /// Forgets what the store may no longer have after a rollback: the
@@ -235,6 +250,7 @@ pub fn forget(t: *Trust, gpa: Allocator) void {
     t.query_devices.clearRetainingCapacity();
     t.notices.clearRetainingCapacity();
     t.notice_bytes.clearRetainingCapacity();
+    t.clearWatched(gpa);
     t.key_backup.clear(gpa);
 }
 
@@ -298,6 +314,7 @@ pub fn savePrivateKey(m: *Machine, store: *Store, usage: Usage, seed: [cross_sig
     try store.putValue(privateKeyName(usage), &sealed);
     m.trust.private.seeds.set(usage, seed);
     m.trust.generation += 1;
+    m.trust.own_generation +%= 1;
 }
 
 fn deletePrivateKeys(m: *Machine, store: *Store) !void {
@@ -305,6 +322,7 @@ fn deletePrivateKeys(m: *Machine, store: *Store) !void {
     m.trust.private.deinit();
     m.trust.is_private_loaded = true;
     m.trust.generation += 1;
+    m.trust.own_generation +%= 1;
 }
 
 /// The identity of `user_id`, from memory or the store, or null when the
@@ -354,12 +372,72 @@ fn putIdentity(m: *Machine, store: *Store, user_id: []const u8, identity: *Ident
     };
     gop.value_ptr.* = identity;
     t.generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) t.own_generation +%= 1;
 }
 
 fn addNotice(t: *Trust, gpa: Allocator, user_id: []const u8, kind: Changes.IdentityChange.Kind) Allocator.Error!void {
     const start = t.notice_bytes.items.len;
     try t.notice_bytes.appendSlice(gpa, user_id);
     try t.notices.append(gpa, .{ .user_id = t.notice_bytes.items[start..], .kind = kind });
+}
+
+fn hasNotice(t: *const Trust, user_id: []const u8) bool {
+    // A user id is read from its offset, as in `reportNotices`.
+    var offset: usize = 0;
+    for (t.notices.items) |n| {
+        if (std.mem.eql(u8, t.notice_bytes.items[offset..][0..n.user_id.len], user_id)) return true;
+        offset += n.user_id.len;
+    }
+    return false;
+}
+
+/// Notes how the trust of `user_id` and of each of the user's devices
+/// reads now, before the client asks for the user's keys again, so that
+/// `noteTrustChanges` can tell whether the answer changed it. The caller
+/// notes a user once: `Machine.markChanged` notes only a user whose list
+/// was current, and puts it out of date.
+pub fn watchTrust(m: *Machine, store: *Store, user_id: []const u8) !void {
+    const gpa = m.gpa;
+    const t = &m.trust;
+    const digest = try trustDigest(m, store, user_id);
+    try t.watched.ensureUnusedCapacity(gpa, 1);
+    t.watched.appendAssumeCapacity(.{ .user_id = try gpa.dupe(u8, user_id), .digest = digest });
+}
+
+/// Notes a change for each watched user whose trust, or a device's, reads
+/// otherwise than when `watchTrust` saw it, unless a change of identity
+/// names the user already, and stops watching them all.
+pub fn noteTrustChanges(m: *Machine, store: *Store) !void {
+    const gpa = m.gpa;
+    const t = &m.trust;
+    defer t.clearWatched(gpa);
+    for (t.watched.items) |w| {
+        if (try trustDigest(m, store, w.user_id) == w.digest) continue;
+        if (t.hasNotice(w.user_id)) continue;
+        try t.addNotice(gpa, w.user_id, .trust_changed);
+    }
+}
+
+fn clearWatched(t: *Trust, gpa: Allocator) void {
+    for (t.watched.items) |w| gpa.free(w.user_id);
+    t.watched.clearRetainingCapacity();
+}
+
+/// A number that changes when the trust of `user_id`, or of one of the
+/// user's devices, reads otherwise, or a device comes or goes. Each device
+/// adds its own hash, so that their order does not count.
+fn trustDigest(m: *Machine, store: *Store, user_id: []const u8) !u64 {
+    const Hash = std.hash.Wyhash;
+    const user_trust = try userTrust(m, store, user_id);
+    var digest = Hash.hash(@intFromEnum(user_trust), user_id);
+    const user = try m.getUser(store, user_id);
+    for (user.devices.items) |d| {
+        digest +%= Hash.hash(@intFromEnum(try deviceTrust(m, store, user_id, d.device_id)), d.device_id);
+    }
+    if (std.mem.eql(u8, user_id, m.user_id)) {
+        digest +%= Hash.hash(@intFromEnum(try deviceTrust(m, store, user_id, m.device_id)), m.device_id);
+    }
+    return digest;
 }
 
 /// Moves the changes of identities noted since the latest sync into the
@@ -545,18 +623,21 @@ pub fn finishQuery(m: *Machine, store: *Store, arena: Allocator) !void {
 // Trust.
 
 /// The trust of the device `device_id` of `user_id`, as the devices and
-/// identities the device knows now say.
+/// identities the device knows now say. This device counts as any other:
+/// it is verified once its user's self-signing key signed it and the
+/// user's identity is verified.
 pub fn deviceTrust(m: *Machine, store: *Store, user_id: []const u8, device_id: []const u8) !DeviceTrust {
-    if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) return .verified;
-    const user = try m.getUser(store, user_id);
-    const device = for (user.devices.items) |*d| {
-        if (std.mem.eql(u8, d.device_id, device_id)) break d;
-    } else return .unverified;
-    if (try isDeviceVerifiedHere(m, store, user_id, device_id, device.ed25519)) return .verified;
+    const is_this = std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id);
+    const ed25519 = if (is_this) m.account.?.identityKeys().ed25519 else key: {
+        const user = try m.getUser(store, user_id);
+        for (user.devices.items) |d| if (std.mem.eql(u8, d.device_id, device_id)) break :key d.ed25519;
+        return .unknown;
+    };
+    if (!is_this and try isDeviceVerifiedHere(m, store, user_id, device_id, ed25519)) return .verified;
     const identity = (try getIdentity(m, store, user_id)) orelse return .unverified;
     if (identity.isChanged()) return .unverified;
     const signed = identity.signedDevice(device_id) orelse return .unverified;
-    if (!std.mem.eql(u8, &signed, &device.ed25519)) return .unverified;
+    if (!std.mem.eql(u8, &signed, &ed25519)) return .unverified;
     return if (try isUserVerified(m, store, user_id, identity)) .verified else .cross_signed;
 }
 
@@ -592,6 +673,7 @@ pub fn markDeviceVerified(m: *Machine, store: *Store, user_id: []const u8, devic
     defer key.deinit(gpa);
     try store.putValue(try deviceTrustKey(&key, gpa, user_id, device_id), &canonical_json.encodeKey(ed25519));
     m.trust.generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) m.trust.own_generation +%= 1;
 }
 
 /// Records that this device verified `user_id`'s master key `master`.
@@ -601,6 +683,7 @@ pub fn markMasterVerified(m: *Machine, store: *Store, user_id: []const u8, maste
     defer key.deinit(gpa);
     try store.putValue(try identityKey(&key, gpa, "trust:master:", user_id), &canonical_json.encodeKey(master));
     m.trust.generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) m.trust.own_generation +%= 1;
 }
 
 /// Pins the master key `user_id` has now, accepting its change.
@@ -672,9 +755,10 @@ fn addBytes(t: *Trust, gpa: Allocator, s: []const u8) Allocator.Error!Span {
 }
 
 /// Whether a to-device event in the clear is one the inbox takes: a step
-/// of a verification, or a request for a secret.
+/// of a verification, or a request for a secret or a room key.
 pub fn isTrustToDevice(event_type: []const u8) bool {
-    return Verification.Type.parse(event_type) != null or std.mem.eql(u8, event_type, "m.secret.request");
+    return Verification.Type.parse(event_type) != null or std.mem.eql(u8, event_type, "m.secret.request") or
+        std.mem.eql(u8, event_type, "m.room_key_request");
 }
 
 /// Keeps a to-device event in the clear for after the sync.

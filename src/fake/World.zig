@@ -109,6 +109,13 @@ pub const Event = struct {
     /// The event's JSON without its closing brace, so that a response can
     /// add `unsigned` or `room_id`.
     head: []const u8,
+    /// The content, a slice of `head`.
+    content: []const u8,
+    /// What `unsigned` says of the state event this one replaced, as
+    /// Synapse writes it: `"prev_content":…,"prev_sender":…,"replaces_state":…`,
+    /// or empty for a state event that replaced none and for a message.
+    /// A client reads it to tell a change of a member's name from a join.
+    prev: []const u8 = "",
     /// The session that sent it and the transaction id it sent it with.
     token: ?[]const u8 = null,
     transaction_id: ?[]const u8 = null,
@@ -132,9 +139,6 @@ pub const Room = struct {
     notification_count: u32 = 0,
     highlight_count: u32 = 0,
     unread_pos: u64 = 0,
-    /// The users who forgot the room after they left it, whose syncs no
-    /// longer name it, until they join or are invited again.
-    forgotten: std.ArrayList([]const u8) = .empty,
 
     /// The current state event of `event_type` and `state_key`.
     pub fn getState(room: *const Room, event_type: []const u8, state_key: []const u8) ?*const Event {
@@ -159,19 +163,55 @@ pub const Room = struct {
         return null;
     }
 
-    pub fn isForgotten(room: *const Room, user_id: []const u8) bool {
-        for (room.forgotten.items) |u| if (std.mem.eql(u8, u, user_id)) return true;
-        return false;
-    }
-
     /// Whether the room's join rule lets anyone join.
     pub fn isPublic(room: *const Room) bool {
         const e = room.getState("m.room.join_rules", "") orelse return false;
         return std.mem.find(u8, e.head, "\"join_rule\":\"public\"") != null;
     }
 
+    /// Whether `sender` may kick, ban or unban `target`, as the
+    /// specification's rules of authorization decide from the room's power
+    /// levels: the kick or the ban level, both for an unban, and a level
+    /// above the target's.
+    pub fn allowsSanction(room: *const Room, gpa: Allocator, sender: []const u8, target: []const u8, action: Sanction) Allocator.Error!bool {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const level = try room.getUserLevel(arena, sender);
+        if (try room.getUserLevel(arena, target) >= level) return false;
+        const ban = try room.getLevel(arena, "ban", 50);
+        const kick = try room.getLevel(arena, "kick", 50);
+        return switch (action) {
+            .kick => level >= kick,
+            .ban => level >= ban,
+            .unban => level >= ban and level >= kick,
+        };
+    }
+
+    /// The power level of `user_id`: a creator of a room of version 12
+    /// outranks every level, and a room with no power levels gives its
+    /// creator 100 and everyone else 0.
+    fn getUserLevel(room: *const Room, arena: Allocator, user_id: []const u8) Allocator.Error!i64 {
+        const create = room.getState("m.room.create", "");
+        if (create) |e| if (try isPrivilegedCreator(arena, e, user_id)) return std.math.maxInt(i64);
+        const levels = room.getState("m.room.power_levels", "") orelse {
+            const creator = if (create) |e| e.sender else "";
+            return if (std.mem.eql(u8, creator, user_id)) 100 else 0;
+        };
+        const object = try parseObject(arena, levels.content) orelse return 0;
+        if (object.get("users")) |users| if (users == .object) if (users.object.get(user_id)) |l| if (l == .integer) return l.integer;
+        return integerField(object, "users_default", 0);
+    }
+
+    /// The level that the field `name` of the power levels sets, or
+    /// `default` when they set none.
+    fn getLevel(room: *const Room, arena: Allocator, name: []const u8, default: i64) Allocator.Error!i64 {
+        const levels = room.getState("m.room.power_levels", "") orelse return default;
+        const object = try parseObject(arena, levels.content) orelse return default;
+        return integerField(object, name, default);
+    }
+
     fn deinit(room: *Room, gpa: Allocator) void {
-        room.forgotten.deinit(gpa);
         room.events.deinit(gpa);
         room.state.deinit(gpa);
         room.receipts.deinit(gpa);
@@ -179,6 +219,33 @@ pub const Room = struct {
         gpa.destroy(room);
     }
 };
+
+/// Whether `user_id` created the room of the creation event `create`, or
+/// is among its `additional_creators`, in a room of version 12, whose
+/// creators outrank every power level.
+fn isPrivilegedCreator(arena: Allocator, create: *const Event, user_id: []const u8) Allocator.Error!bool {
+    const object = try parseObject(arena, create.content) orelse return false;
+    const version = object.get("room_version") orelse return false;
+    if (version != .string or !std.mem.eql(u8, version.string, "12")) return false;
+    if (std.mem.eql(u8, create.sender, user_id)) return true;
+    const others = object.get("additional_creators") orelse return false;
+    if (others != .array) return false;
+    for (others.array.items) |u| if (u == .string and std.mem.eql(u8, u.string, user_id)) return true;
+    return false;
+}
+
+fn parseObject(arena: Allocator, text: []const u8) Allocator.Error!?std.json.ObjectMap {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (value == .object) value.object else null;
+}
+
+fn integerField(object: std.json.ObjectMap, name: []const u8, default: i64) i64 {
+    const value = object.get(name) orelse return default;
+    return if (value == .integer) value.integer else default;
+}
 
 pub fn init(gpa: Allocator) World {
     return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -268,11 +335,25 @@ pub fn findSession(world: *const World, token: []const u8) ?Session {
     return null;
 }
 
-pub fn logout(world: *World, token: []const u8) void {
-    for (world.sessions.items, 0..) |s, i| if (std.mem.eql(u8, s.token, token)) {
-        _ = world.sessions.swapRemove(i);
+/// Ends the session of `token` and deletes its device with the device's
+/// keys, as Synapse does, so that the device list of its user changes for
+/// those who share a room with them.
+pub fn logout(world: *World, token: []const u8) Allocator.Error!void {
+    const session = for (world.sessions.items, 0..) |s, i| {
+        if (std.mem.eql(u8, s.token, token)) break world.sessions.swapRemove(i);
+    } else return;
+    for (world.devices.items, 0..) |d, i| {
+        if (!std.mem.eql(u8, d.user_id, session.user_id) or !std.mem.eql(u8, d.device_id, session.device_id)) continue;
+        _ = world.devices.orderedRemove(i);
+        const had_keys = d.keys != null;
+        d.one_time_keys.deinit(world.gpa);
+        world.gpa.destroy(d);
+        if (had_keys) {
+            world.stream += 1;
+            try world.key_changes.append(world.gpa, .{ .pos = world.stream, .user_id = session.user_id });
+        }
         return;
-    };
+    }
 }
 
 pub fn addRoom(world: *World, local: []const u8) Allocator.Error!*Room {
@@ -309,7 +390,7 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
     const pos = world.stream;
     const id = try world.eventId(pos);
     const ts = if (world.clock) |io| std.Io.Clock.real.now(io).toMilliseconds() else world.ts_base + @as(i64, @intCast(pos)) * 1000;
-    const head = try world.renderHead(id, new.type, new.sender, new.state_key, ts, new.content, new.redacts);
+    const head, const content = try world.renderHead(id, new.type, new.sender, new.state_key, ts, new.content, new.redacts);
     try room.events.append(world.gpa, .{
         .pos = pos,
         .id = id,
@@ -317,6 +398,7 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
         .sender = try world.dupe(new.sender),
         .state_key = if (new.state_key) |k| try world.dupe(k) else null,
         .head = head,
+        .content = content,
         .token = if (new.token) |t| try world.dupe(t) else null,
         .transaction_id = if (new.transaction_id) |t| try world.dupe(t) else null,
     });
@@ -325,12 +407,27 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
         for (room.state.items) |*i| {
             const e = room.events.items[i.*];
             if (std.mem.eql(u8, e.type, new.type) and std.mem.eql(u8, e.state_key.?, key)) {
+                room.events.items[index].prev = try world.renderPrev(&e);
                 i.* = index;
                 break;
             }
         } else try room.state.append(world.gpa, index);
     }
     return &room.events.items[index];
+}
+
+/// The members of `unsigned` that name `replaced`, the state event a new
+/// one replaces.
+fn renderPrev(world: *World, replaced: *const Event) Allocator.Error![]const u8 {
+    var w: Writer.Allocating = .init(world.arena.allocator());
+    const out = &w.writer;
+    out.writeAll("\"prev_content\":") catch return error.OutOfMemory;
+    out.writeAll(replaced.content) catch return error.OutOfMemory;
+    out.writeAll(",\"prev_sender\":") catch return error.OutOfMemory;
+    writeString(out, replaced.sender) catch return error.OutOfMemory;
+    out.writeAll(",\"replaces_state\":") catch return error.OutOfMemory;
+    writeString(out, replaced.id) catch return error.OutOfMemory;
+    return w.written();
 }
 
 /// The id of the event at `pos`: `$` and 43 characters of base64, as the
@@ -344,14 +441,18 @@ fn eventId(world: *World, pos: u64) Allocator.Error![]const u8 {
     return world.dupe(&text);
 }
 
-fn renderHead(world: *World, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Allocator.Error![]const u8 {
+/// The head of an event, and its content within it.
+fn renderHead(world: *World, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Allocator.Error!struct { []const u8, []const u8 } {
     var w: Writer.Allocating = .init(world.arena.allocator());
     const out = &w.writer;
-    renderHeadTo(out, id, event_type, sender, state_key, ts, content, redacts) catch return error.OutOfMemory;
-    return w.written();
+    const start = renderHeadTo(out, id, event_type, sender, state_key, ts, content, redacts) catch return error.OutOfMemory;
+    const head = w.written();
+    return .{ head, head[start..][0..content.len] };
 }
 
-fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Writer.Error!void {
+/// Writes the head of an event, and returns where its content starts.
+fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Writer.Error!usize {
+    const start = out.end;
     try out.writeAll("{\"type\":");
     try writeString(out, event_type);
     try out.writeAll(",\"sender\":");
@@ -361,6 +462,7 @@ fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []
         try writeString(out, key);
     }
     try out.writeAll(",\"content\":");
+    const content_start = out.end - start;
     try out.writeAll(content);
     if (redacts) |target| {
         try out.writeAll(",\"redacts\":");
@@ -368,6 +470,7 @@ fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []
     }
     try out.print(",\"origin_server_ts\":{d},\"event_id\":", .{ts});
     try writeString(out, id);
+    return content_start;
 }
 
 fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
@@ -397,7 +500,7 @@ pub fn redact(world: *World, room: *Room, target: []const u8, sender: []const u8
     if (room.findEvent(target)) |i| {
         const e = &room.events.items[i];
         e.redacted_because = redaction_id;
-        e.head = try world.renderHead(e.id, e.type, e.sender, e.state_key, world.ts_base + @as(i64, @intCast(e.pos)) * 1000, "{}", null);
+        e.head, e.content = try world.renderHead(e.id, e.type, e.sender, e.state_key, world.ts_base + @as(i64, @intCast(e.pos)) * 1000, "{}", null);
     }
     return &room.events.items[room.events.items.len - 1];
 }
@@ -879,20 +982,42 @@ pub fn writeEvent(w: *Writer, e: *const Event, token: ?[]const u8, room_id: ?[]c
         try writeString(w, id);
     }
     const own = if (e.token) |t| if (token) |asking| std.mem.eql(u8, t, asking) else false else false;
-    if (own or e.redacted_because != null) {
+    if (own or e.redacted_because != null or e.prev.len != 0) {
         try w.writeAll(",\"unsigned\":{");
+        var first = true;
         if (own) {
             try w.writeAll("\"transaction_id\":");
             try writeString(w, e.transaction_id.?);
+            first = false;
         }
         if (e.redacted_because) |r| {
-            if (own) try w.writeByte(',');
+            if (!first) try w.writeByte(',');
             try w.writeAll("\"redacted_because\":{\"event_id\":");
             try writeString(w, r);
             try w.writeAll(",\"type\":\"m.room.redaction\"}");
+            first = false;
+        }
+        if (e.prev.len != 0) {
+            if (!first) try w.writeByte(',');
+            try w.writeAll(e.prev);
         }
         try w.writeByte('}');
     }
+    try w.writeByte('}');
+}
+
+/// Writes `e` as the stripped state of an invite: its type, state key,
+/// sender and content, as Synapse writes the room's state beside the
+/// invite.
+fn writeStripped(w: *Writer, e: *const Event) Writer.Error!void {
+    try w.writeAll("{\"type\":");
+    try writeString(w, e.type);
+    try w.writeAll(",\"state_key\":");
+    try writeString(w, e.state_key.?);
+    try w.writeAll(",\"sender\":");
+    try writeString(w, e.sender);
+    try w.writeAll(",\"content\":");
+    try w.writeAll(e.content);
     try w.writeByte('}');
 }
 
@@ -915,9 +1040,9 @@ pub fn hasNews(world: *const World, session: Session, since: u64) bool {
     for (world.rooms.items) |room| {
         const membership = room.membershipOf(user_id) orelse continue;
         if (!std.mem.eql(u8, membership, "join") and !std.mem.eql(u8, membership, "invite")) {
-            // A room the user left reports the leave once, unless they
-            // forgot it.
-            if (room.isForgotten(user_id)) continue;
+            // A room the user left reports the leave once, in the first
+            // sync after it, even when the user forgot the room since, as
+            // Synapse does.
             const e = room.getState("m.room.member", user_id).?;
             if (e.pos > since) return true;
             continue;
@@ -981,7 +1106,8 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
             if (!wanted) continue;
             if (!first) try w.writeByte(',');
             first = false;
-            try writeEvent(w, e, null, null);
+            // The invite itself comes whole, and the rest stripped.
+            if (e == member) try writeEvent(w, e, null, null) else try writeStripped(w, e);
         }
         try w.writeAll("]}}");
     }
@@ -991,7 +1117,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
         const membership = room.membershipOf(user_id) orelse continue;
         if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) continue;
         const member = room.getState("m.room.member", user_id).?;
-        if (member.pos <= since or room.isForgotten(user_id)) continue;
+        if (member.pos <= since) continue;
         if (!first_room) try w.writeByte(',');
         first_room = false;
         try writeString(w, room.id);
@@ -1205,7 +1331,6 @@ pub fn createRoom(world: *World, local: []const u8, creator: []const u8) Allocat
 }
 
 pub fn join(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
-    remember(room, user_id);
     _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", user_id) });
 }
 
@@ -1233,38 +1358,36 @@ pub fn inviteWith(world: *World, room: *Room, sender: []const u8, user_id: []con
         writeString(w, r) catch return error.OutOfMemory;
     }
     w.writeByte('}') catch return error.OutOfMemory;
-    remember(room, user_id);
     _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = content.written() });
 }
 
 /// Ends `user_id`'s membership of `room`: a leave, or the decline of an
 /// invite, with an optional reason.
 pub fn leave(world: *World, room: *Room, user_id: []const u8, reason: ?[]const u8) Allocator.Error!void {
+    return world.endMembership(room, user_id, user_id, "leave", reason);
+}
+
+/// What `/kick`, `/ban` and `/unban` do to a user.
+pub const Sanction = enum { kick, ban, unban };
+
+/// Records that `sender` kicked, banned or unbanned `user_id`, with an
+/// optional reason, in a member event that carries no profile, as Synapse
+/// writes it. `Room.allowsSanction` tells whether the sender may.
+pub fn sanction(world: *World, room: *Room, sender: []const u8, user_id: []const u8, action: Sanction, reason: ?[]const u8) Allocator.Error!void {
+    return world.endMembership(room, sender, user_id, if (action == .ban) "ban" else "leave", reason);
+}
+
+fn endMembership(world: *World, room: *Room, sender: []const u8, user_id: []const u8, membership: []const u8, reason: ?[]const u8) Allocator.Error!void {
     var content: Writer.Allocating = .init(world.gpa);
     defer content.deinit();
     const w = &content.writer;
-    w.writeAll("{\"membership\":\"leave\"") catch return error.OutOfMemory;
+    w.print("{{\"membership\":\"{s}\"", .{membership}) catch return error.OutOfMemory;
     if (reason) |r| {
         w.writeAll(",\"reason\":") catch return error.OutOfMemory;
         writeString(w, r) catch return error.OutOfMemory;
     }
     w.writeByte('}') catch return error.OutOfMemory;
-    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = content.written() });
-}
-
-/// Leaves `room` out of `user_id`'s syncs from now on, as `/forget` asks.
-pub fn forget(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
-    if (room.isForgotten(user_id)) return;
-    try room.forgotten.append(world.gpa, try world.dupe(user_id));
-}
-
-/// Takes `user_id` out of the users who forgot `room`, as a new membership
-/// does.
-fn remember(room: *Room, user_id: []const u8) void {
-    for (room.forgotten.items, 0..) |u, i| if (std.mem.eql(u8, u, user_id)) {
-        _ = room.forgotten.swapRemove(i);
-        return;
-    };
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = content.written() });
 }
 
 /// What `POST /createRoom` asks for, as the homeserver read it.

@@ -55,6 +55,7 @@ const PowerLevels = @import("room/PowerLevels.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 const push = @import("push/root.zig");
 const media = @import("media/root.zig");
+const TimedIo = @import("TimedIo.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
 const log = std.log.scoped(.matrix);
@@ -62,6 +63,10 @@ const log = std.log.scoped(.matrix);
 gpa: Allocator,
 io: Io,
 http: std.http.Client,
+/// The `Io` of `http`, which gives each read and write of a request its
+/// timeout. It lives on the heap, since the connections `http` keeps hold
+/// its address.
+timed: *TimedIo,
 store: Store,
 options: Options,
 /// The base URL of the client-server API, such as
@@ -150,6 +155,12 @@ user_ids: std.ArrayList([]const u8) = .empty,
 /// membership as a change though the client set it already. The list is
 /// empty but for a call's room, and a sync reads it once, not each room.
 unsynced_rooms: std.ArrayList(*Room) = .empty,
+/// The rooms the user forgot since the last sync, by id, which the store
+/// keeps too. A leave after the sync's token comes in the next sync though
+/// the user forgot the room since, as Synapse sends it, and that sync files
+/// none of these leaves. The list is empty but after a forget, and the
+/// next sync empties it.
+forgotten_rooms: std.ArrayList([]const u8) = .empty,
 recipients: std.ArrayList(Machine.Recipient) = .empty,
 unshared: std.ArrayList(Machine.Recipient) = .empty,
 sent: std.ArrayList(Machine.Recipient) = .empty,
@@ -158,6 +169,20 @@ sent: std.ArrayList(Machine.Recipient) = .empty,
 no_olm: std.ArrayList(Machine.Recipient) = .empty,
 /// The devices whose sessions the client mends after a sync.
 wedged: std.ArrayList(Machine.Wedged) = .empty,
+/// The sessions that events began to wait for since the last request,
+/// whose keys the client asks the user's verified devices for.
+key_wants: std.ArrayList(KeyWant) = .empty,
+/// The sessions whose waiting events all decrypted since the last
+/// request, whose requests the client cancels.
+key_cancels: std.ArrayList(EncodedKey) = .empty,
+/// `Trust.own_generation` when the client last asked for the keys of
+/// every waiting event, or null before the first sync of the program.
+asked_own_generation: ?u32 = null,
+/// Whether the store may hold sessions that events wait for: false only
+/// once `wantWaitingKeys` found none and none was saved since, so that a
+/// change of the user's devices costs no read of the store when no event
+/// waits.
+has_waiting_sessions: bool = true,
 /// The content of an `m.room.encrypted` event being sent.
 encrypted: Io.Writer.Allocating,
 /// The sync filter, percent-encoded for the query.
@@ -195,6 +220,11 @@ pub const Options = struct {
     media_cache_path: ?[]const u8 = null,
     /// How many bytes the media cache may take; 0 keeps nothing.
     media_cache_max_bytes: u64 = 256 * 1024 * 1024,
+    /// How long a request waits for the server, at each read of what it
+    /// answers and each write of what it sends, before it fails with
+    /// `error.Timeout`: so long a download goes on while its bytes come.
+    /// A sync waits its own `timeout_ms` more. Null waits forever.
+    request_timeout_ms: ?u32 = 30_000,
 };
 
 /// What the server answered to a request that failed.
@@ -250,6 +280,11 @@ pub const ApiError = error{
     /// The server failed, or answered in a way the client cannot read.
     ServerError,
     BadResponse,
+    /// The server sent or took nothing for `Options.request_timeout_ms`:
+    /// it is down or slow, or a server on plain HTTP was asked over https
+    /// and waits for the rest of a TLS handshake it reads as a request.
+    /// The diagnostics say which.
+    Timeout,
     InvalidUrl,
     UnknownRoom,
     /// The room is encrypted and the client was made with no pickle key.
@@ -274,10 +309,14 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
     errdefer gpa.free(filter);
     const decompress_buffer = try gpa.alloc(u8, std.compress.flate.max_window_len);
     errdefer gpa.free(decompress_buffer);
+    const timed = try gpa.create(TimedIo);
+    errdefer gpa.destroy(timed);
+    timed.* = .{ .inner = io, .timeout = requestTimeout(options, 0) };
     var client: Client = .{
         .gpa = gpa,
         .io = io,
-        .http = .{ .allocator = gpa, .io = io },
+        .http = .{ .allocator = gpa, .io = timed.io() },
+        .timed = timed,
         .store = store,
         .options = options,
         .url = .init(gpa),
@@ -309,8 +348,17 @@ pub fn init(gpa: Allocator, io: Io, options: Options) InitError!Client {
 
 pub fn deinit(client: *Client) void {
     client.deinitMemory();
+    // After `http`, whose connections close through it.
+    client.gpa.destroy(client.timed);
     client.store.close();
     client.* = undefined;
+}
+
+/// The timeout of each read and write of a request, `wait_ms` more for a
+/// long poll that the server holds as long.
+fn requestTimeout(options: Options, wait_ms: u32) Io.Timeout {
+    const ms = options.request_timeout_ms orelse return .none;
+    return .{ .duration = .{ .raw = .fromMilliseconds(@as(i64, ms) + wait_ms), .clock = .awake } };
 }
 
 fn deinitMemory(client: *Client) void {
@@ -351,12 +399,16 @@ fn deinitMemory(client: *Client) void {
     client.checks.deinit(gpa);
     client.user_ids.deinit(gpa);
     client.unsynced_rooms.deinit(gpa);
+    for (client.forgotten_rooms.items) |id| gpa.free(id);
+    client.forgotten_rooms.deinit(gpa);
     client.recipients.deinit(gpa);
     client.unshared.deinit(gpa);
     client.sent.deinit(gpa);
     client.no_olm.deinit(gpa);
     for (client.wedged.items) |w| gpa.free(w.user_id);
     client.wedged.deinit(gpa);
+    client.key_wants.deinit(gpa);
+    client.key_cancels.deinit(gpa);
     client.encrypted.deinit();
     if (client.crypto) |*m| m.deinit();
     if (client.push_rules) |*rules| rules.deinit();
@@ -410,6 +462,10 @@ fn loadSession(client: *Client) InitError!void {
         try client.next_batch.appendSlice(gpa, token);
         client.has_next_batch = true;
     }
+    if (try client.store.getValue(gpa, "forgotten_rooms")) |ids| {
+        defer gpa.free(ids);
+        try client.readForgottenRooms(ids);
+    }
     try client.store.loadAccountData(0, struct {
         client: *Client,
         pub fn accountData(v: @This(), event_type: []const u8, content: []const u8) !void {
@@ -417,6 +473,41 @@ fn loadSession(client: *Client) InitError!void {
         }
     }{ .client = client });
     try profile_.loadOwnProfile(client);
+}
+
+/// Reads the rooms forgotten since the last sync, a JSON array of their
+/// ids, as `saveForgottenRooms` writes it.
+fn readForgottenRooms(client: *Client, ids: []const u8) InitError!void {
+    const gpa = client.gpa;
+    defer _ = client.arena.reset(.retain_capacity);
+    var nesting: json.Nesting = .{};
+    var r = nesting.reader(ids, client.arena.allocator());
+    try r.beginArray();
+    while (try r.hasNextItem()) {
+        try client.forgotten_rooms.ensureUnusedCapacity(gpa, 1);
+        client.forgotten_rooms.appendAssumeCapacity(try gpa.dupe(u8, try r.string()));
+    }
+}
+
+/// Writes to the store the rooms forgotten since the last sync and the
+/// room `id`, which the caller adds to `forgotten_rooms` once the store
+/// has it.
+pub fn saveForgottenRooms(client: *Client, id: []const u8) !void {
+    client.scratch.clearRetainingCapacity();
+    const w = &client.scratch.writer;
+    w.writeByte('[') catch return error.OutOfMemory;
+    for (client.forgotten_rooms.items) |old| {
+        json.writeString(w, old) catch return error.OutOfMemory;
+        w.writeByte(',') catch return error.OutOfMemory;
+    }
+    json.writeString(w, id) catch return error.OutOfMemory;
+    w.writeByte(']') catch return error.OutOfMemory;
+    try client.store.putValue("forgotten_rooms", client.scratch.written());
+}
+
+fn isForgotten(client: *const Client, room_id: []const u8) bool {
+    for (client.forgotten_rooms.items) |id| if (std.mem.eql(u8, id, room_id)) return true;
+    return false;
 }
 
 fn loadRooms(client: *Client) InitError!void {
@@ -525,6 +616,8 @@ pub fn rollback(client: *Client) void {
     for (client.rooms.values()) |r| r.waiting_sessions.clearRetainingCapacity();
     client.unchecked.clearRetainingCapacity();
     client.unchecked_senders.clearRetainingCapacity();
+    client.key_wants.clearRetainingCapacity();
+    client.key_cancels.clearRetainingCapacity();
 }
 
 // Requests.
@@ -561,28 +654,11 @@ pub const Auth = enum { none, token };
 
 /// Sends the request whose URL is in `url`, and puts the response's body
 /// in `body`. A response that is not a success fills `diagnostics` and
-/// fails with the error its `errcode` names.
+/// fails with the error its `errcode` names. A request goes out once more,
+/// on a new connection, when the server had ended the kept connection it
+/// went out on, as `Lost` tells.
 pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth) !void {
-    client.body.clearRetainingCapacity();
-    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
-    const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
-        .none => .omit,
-        .token => .{ .override = client.authorization orelse return error.NotLoggedIn },
-    };
-    const result = try client.http.fetch(.{
-        .location = .{ .uri = uri },
-        .method = method,
-        .payload = payload,
-        .response_writer = &client.body.writer,
-        .redirect_buffer = &client.redirect_buffer,
-        .decompress_buffer = client.decompress_buffer,
-        .headers = .{
-            .authorization = authorization,
-            .content_type = if (payload != null) .{ .override = "application/json" } else .default,
-        },
-    });
-    if (result.status.class() == .success) return;
-    return client.fail(@backingInt(result.status), client.body.written());
+    return client.sendAs(method, payload, auth, .plain);
 }
 
 /// Sends a request whose body holds a secret, such as a password, as
@@ -621,14 +697,115 @@ pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth:
         error.WriteFailed => unreachable,
     };
     std.lang.assert(w.end == bytes.len);
-    try client.sendZeroing(method, bytes, auth);
+    try client.sendAs(method, bytes, auth, .secret);
 }
 
-/// Sends `payload` as `send` does, and zeroes the connection's write
-/// buffer after, on every path. It makes the request itself, as
-/// `std.http.Client.fetch` does, since `fetch` lets go of the connection
-/// before it returns.
-fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
+/// What a request's body holds, which tells what its connection may keep
+/// of it after.
+const Payload = enum {
+    plain,
+    /// A secret, which the connection's write buffer must not keep.
+    secret,
+};
+
+/// How a request's connection failed, which tells whether the request may
+/// go out again on a new connection. A server ends a kept connection that
+/// waited too long, and the end may cross a request on the way.
+const Lost = enum {
+    /// The server answered, or the request failed some other way.
+    no,
+    /// A write failed as the server had ended the connection, so that the
+    /// server took no whole request, and any request may go out again.
+    unsent,
+    /// The server ended the connection before a byte of its answer, maybe
+    /// after it took the whole request, so that only a request that the
+    /// server may take twice to the same end, as `isRepeatable` tells,
+    /// goes out again.
+    unanswered,
+
+    fn ofSend(connection: *const std.http.Client.Connection) Lost {
+        const err = connection.stream_writer.err orelse return .no;
+        return switch (err) {
+            // `std.Io.Threaded` reads `EPIPE` as `SocketUnconnected`.
+            error.ConnectionResetByPeer, error.SocketUnconnected => .unsent,
+            else => .no,
+        };
+    }
+
+    fn ofHead(connection: *std.http.Client.Connection, err: anyerror) Lost {
+        if (err == error.HttpConnectionClosing) return .unanswered;
+        if (err != error.ReadFailed) return .no;
+        const read_err = connection.stream_reader.err orelse return .no;
+        if (read_err != error.ConnectionResetByPeer) return .no;
+        return if (connection.reader().bufferedLen() == 0) .unanswered else .no;
+    }
+
+    fn allowsAgain(lost: Lost, method: std.http.Method, url: []const u8) bool {
+        return switch (lost) {
+            .no => false,
+            .unsent => true,
+            .unanswered => isRepeatable(method, url),
+        };
+    }
+};
+
+/// Whether the server may take the request to `url` twice to the same end,
+/// so that one whose answer never came may go out again. A GET reads, and
+/// each PUT the client makes sets what its path or transaction id names. Of
+/// the POSTs, those of `repeatable_posts` read keys or set again what they
+/// set, as Synapse takes a membership the user has already, while the rest
+/// make something anew, such as a room, a login, a backup version or a
+/// claim of one-time keys, or are refused a second time, as a kick, an
+/// unban and a logout are. A DELETE is refused a second time.
+fn isRepeatable(method: std.http.Method, url: []const u8) bool {
+    switch (method) {
+        .GET, .HEAD, .PUT => return true,
+        .POST => {},
+        else => return false,
+    }
+    const path = url[0 .. std.mem.findScalar(u8, url, '?') orelse url.len];
+    for (repeatable_posts) |suffix| if (std.mem.endsWith(u8, path, suffix)) return true;
+    // `/join/{roomIdOrAlias}` and `/rooms/{roomId}/receipt/{type}/{eventId}`,
+    // whose ids hold no `/` but escaped.
+    return std.mem.find(u8, path, "/v3/join/") != null or std.mem.find(u8, path, "/receipt/") != null;
+}
+
+const repeatable_posts = [_][]const u8{
+    "/keys/upload",
+    "/keys/query",
+    "/keys/signatures/upload",
+    "/keys/device_signing/upload",
+    "/join",
+    "/leave",
+    "/invite",
+    "/ban",
+    "/forget",
+};
+
+fn sendAs(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth, kind: Payload) !void {
+    client.timed.has_timed_out = false;
+    try client.dropEndedConnections();
+    const is_kept = client.http.connection_pool.free_len != 0;
+    var lost: Lost = .no;
+    client.exchange(method, payload, auth, kind, &lost) catch |err| {
+        if (!is_kept or !lost.allowsAgain(method, client.url.written())) return client.failOrTimeout(err);
+        log.debug("the server ended a kept connection before it answered: {t}; sending again on a new one", .{err});
+        // The other kept connections waited as long.
+        try client.dropKeptConnections();
+        client.timed.has_timed_out = false;
+        client.exchange(method, payload, auth, kind, &lost) catch |again| return client.failOrTimeout(again);
+    };
+}
+
+/// Makes the request whose URL is in `url` and reads the response into
+/// `body`, as `std.http.Client.fetch` does, and lets the connection go back
+/// to the pool only once the response came whole. `fetch`, through
+/// `Request.deinit`, keeps a connection whose request failed before the
+/// response's head, though the request went out in part or whole, and the
+/// next request on it would read this one's answer, or the server would
+/// read it as the rest of this one. `lost` says whether the connection
+/// failed as `Lost` tells.
+fn exchange(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth, kind: Payload, lost: *Lost) !void {
     client.body.clearRetainingCapacity();
     const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
     const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
@@ -637,28 +814,27 @@ fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, au
     };
     var req = try client.http.request(method, uri, .{
         // A request with a body follows no redirect, as in `fetch`.
-        .redirect_behavior = .unhandled,
+        .redirect_behavior = if (payload == null) @fromBackingInt(@intCast(3)) else .unhandled,
         .headers = .{
             .authorization = authorization,
-            .content_type = .{ .override = "application/json" },
+            .content_type = if (payload != null) .{ .override = "application/json" } else .default,
         },
     });
     defer req.deinit();
+    var is_whole = false;
     // This runs before `deinit` gives the connection back to the pool.
     defer if (req.connection) |connection| {
-        const w = connection.writer();
-        // Bytes that a failure left unsent would go out zeroed with the
-        // next request, so the connection closes instead.
-        if (w.end != 0) connection.closing = true;
-        std.crypto.secureZero(u8, w.buffer);
+        if (!is_whole) connection.closing = true;
+        if (kind == .secret) std.crypto.secureZero(u8, connection.writer().buffer);
     };
-    req.transfer_encoding = .{ .content_length = payload.len };
-    var body = try req.sendBodyUnflushed(&.{});
-    try body.writer.writeAll(payload);
-    try body.end();
-    try req.connection.?.flush();
-
-    var response = try req.receiveHead(&.{});
+    writeRequest(&req, payload) catch |err| {
+        lost.* = .ofSend(req.connection.?);
+        return err;
+    };
+    var response = req.receiveHead(&client.redirect_buffer) catch |err| {
+        if (req.connection) |connection| lost.* = .ofHead(connection, err);
+        return err;
+    };
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
         .zstd, .deflate, .gzip => client.decompress_buffer,
@@ -668,12 +844,63 @@ fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, au
     var decompress: std.http.Decompress = undefined;
     const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
     _ = reader.streamRemaining(&client.body.writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
+        error.ReadFailed => return bodyFailure(&response),
         else => |e| return e,
     };
+    is_whole = true;
     const status = response.head.status;
     if (status.class() == .success) return;
     return client.fail(@backingInt(status), client.body.written());
+}
+
+fn writeRequest(req: *std.http.Client.Request, payload: ?[]const u8) Io.Writer.Error!void {
+    const p = payload orelse return req.sendBodiless();
+    req.transfer_encoding = .{ .content_length = p.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(p);
+    try body.end();
+    try req.connection.?.flush();
+}
+
+/// Closes each kept connection that the server ended, or that holds bytes
+/// no request asked for, so that no request goes out on one. A kept
+/// connection of HTTP/1.1 has nothing to read while it waits: a server that
+/// ends it sends its end, or a 408 before it, which `poll` reports as
+/// readable. `std.http.Client` reuses a connection without a look, and its
+/// pool has no call for one, so this walks the pool's free list under its
+/// mutex, as `ConnectionPool.resize` does. `std.Io` offers no `poll` of a
+/// socket, so it goes through `std.posix`, as `sendAtOnce` does; Windows
+/// has only the bytes looked at.
+fn dropEndedConnections(client: *Client) Io.Cancelable!void {
+    const io = client.http.io;
+    const pool = &client.http.connection_pool;
+    if (pool.free_len == 0) return;
+    try pool.mutex.lock(io);
+    defer pool.mutex.unlock(io);
+    var next = pool.free.first;
+    while (next) |node| {
+        next = node.next;
+        const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+        if (!isEnded(connection)) continue;
+        pool.free.remove(node);
+        pool.free_len -= 1;
+        connection.destroy(io);
+    }
+}
+
+fn isEnded(connection: *std.http.Client.Connection) bool {
+    if (connection.reader().bufferedLen() != 0 or connection.stream_reader.interface.bufferedLen() != 0) return true;
+    if (@import("builtin").os.tag == .windows) return false;
+    var fds = [1]std.posix.pollfd{.{ .fd = connection.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    return (std.posix.poll(&fds, 0) catch return false) != 0;
+}
+
+/// Closes every kept connection, so that the next request makes a new one.
+fn dropKeptConnections(client: *Client) Io.Cancelable!void {
+    const pool = &client.http.connection_pool;
+    const size = pool.free_size;
+    try pool.resize(client.http.io, 0);
+    try pool.resize(client.http.io, size);
 }
 
 /// Lets go of the response body's buffer once a large response grew it,
@@ -718,6 +945,37 @@ fn fail(client: *Client, status: u16, body: []const u8) ApiError {
     // fault of the request's, and the media calls read it as such.
     if (status == 400 and !std.mem.eql(u8, errcode, "M_UNRECOGNIZED")) return error.BadRequest;
     return error.BadResponse;
+}
+
+/// Returns `err`, the failure of a request, or `error.Timeout` when one of
+/// its reads or writes waited past its timeout, which `diagnostics` then
+/// tells, with whether the TLS handshake got no answer.
+fn failOrTimeout(client: *Client, err: anytype) (@TypeOf(err) || error{Timeout}) {
+    if (!client.timed.has_timed_out) return err;
+    client.timed.has_timed_out = false;
+    const ms: i96 = switch (client.timed.timeout) {
+        .duration => |d| @divTrunc(d.raw.nanoseconds, std.time.ns_per_ms),
+        .none, .deadline => 0,
+    };
+    const d = &client.diagnostics;
+    d.* = .{};
+    var w: Io.Writer = .fixed(&d.message);
+    if (@as(anyerror, err) == error.TlsInitializationFailed) {
+        w.print("no answer to the TLS handshake within {d} ms: the server may speak plain HTTP", .{ms}) catch {};
+    } else {
+        w.print("no answer from the server within {d} ms", .{ms}) catch {};
+    }
+    d.message_len = @intCast(w.end);
+    return error.Timeout;
+}
+
+/// Why reading the body of `response` failed: the body's own fault, such
+/// as a bad chunk, or the connection's, such as a read that timed out,
+/// which `std.http.Client.Response.bodyErr` does not report.
+fn bodyFailure(response: *const std.http.Client.Response) (std.http.Reader.BodyError || Io.net.Stream.Reader.Error || error{ReadFailed}) {
+    if (response.bodyErr()) |err| return err;
+    const connection = response.request.connection orelse return error.ReadFailed;
+    return connection.stream_reader.err orelse error.ReadFailed;
 }
 
 fn readError(r: *json.Reader, d: *Diagnostics) !void {
@@ -977,6 +1235,9 @@ pub const queryKeys = trust.queryKeys;
 pub const deviceTrust = trust.deviceTrust;
 pub const userTrust = trust.userTrust;
 pub const masterKey = trust.masterKey;
+pub const KeyStatus = trust.KeyStatus;
+pub const getKeyStatus = trust.getKeyStatus;
+pub const countUnbackedKeys = trust.countUnbackedKeys;
 pub const loadDevices = trust.loadDevices;
 pub const eventTrust = trust.eventTrust;
 pub const acceptIdentityChange = trust.acceptIdentityChange;
@@ -1006,6 +1267,9 @@ pub const StateEvent = membership_.StateEvent;
 pub const join = membership_.join;
 pub const leave = membership_.leave;
 pub const invite = membership_.invite;
+pub const kick = membership_.kick;
+pub const ban = membership_.ban;
+pub const unban = membership_.unban;
 pub const forget = membership_.forget;
 pub const createRoom = membership_.createRoom;
 
@@ -1017,6 +1281,7 @@ pub const fetchProfile = profile_.fetchProfile;
 test {
     _ = membership_;
     _ = profile_;
+    _ = TimedIo;
 }
 
 // Sync.
@@ -1037,7 +1302,12 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
         w.writeAll("&since=") catch return error.OutOfMemory;
         writeQueryValue(w, client.next_batch.items) catch return error.OutOfMemory;
     }
-    try client.send(.GET, null, .token);
+    {
+        // The server holds a long poll as long before it answers.
+        client.timed.timeout = requestTimeout(client.options, options.timeout_ms);
+        defer client.timed.timeout = requestTimeout(client.options, 0);
+        try client.send(.GET, null, .token);
+    }
     const changes = try client.processSync();
     client.releaseBody();
     if (client.crypto) |*m| {
@@ -1046,6 +1316,13 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
         if (m.wedged.items.len != 0) client.unwedge() catch |err| log.warn("could not mend a wedged session: {t}", .{err});
         m.trust.reportNotices(&client.changes);
         if (m.trust.hasWork()) trust.afterSync(client) catch |err| log.warn("could not carry on with trust: {t}", .{err});
+        // The devices to ask are those the user verified, which a sync
+        // may have just verified.
+        if (client.asked_own_generation != m.trust.own_generation) {
+            client.asked_own_generation = m.trust.own_generation;
+            client.wantWaitingKeys() catch |err| log.warn("could not read the sessions that events wait for: {t}", .{err});
+        }
+        if (client.key_wants.items.len != 0 or client.key_cancels.items.len != 0) trust.sendKeyRequests(client) catch |err| log.warn("could not ask for room keys: {t}", .{err});
     }
     return changes;
 }
@@ -1075,7 +1352,13 @@ fn processSync(client: *Client) !*const Changes {
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try profile_.saveOwnProfile(client);
     try client.store.putValue("next_batch", next_batch);
+    const has_forgotten = client.forgotten_rooms.items.len != 0;
+    if (has_forgotten) try client.store.deleteValue("forgotten_rooms");
     try client.commit();
+    if (has_forgotten) {
+        for (client.forgotten_rooms.items) |id| gpa.free(id);
+        client.forgotten_rooms.clearRetainingCapacity();
+    }
     client.next_batch.clearRetainingCapacity();
     try client.next_batch.appendSlice(gpa, next_batch);
     client.has_next_batch = true;
@@ -1221,13 +1504,45 @@ fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey, row: i6
         return;
     };
     try r.waiting_sessions.append(client.gpa, .{ .session_id = session_id.*, .first_event = row, .last_event = row, .is_saved = false });
+    if (client.crypto != null) try client.key_wants.append(client.gpa, .{ .room = r.store_id, .session_id = session_id.* });
 }
+
+/// Notes every session that events wait for, as `noteWaiting` notes a new
+/// one, so that the client asks the user's verified devices for those it
+/// never asked for: the program started, or the devices it trusts
+/// changed, and a device that had none to ask may have one now. A device
+/// with none to ask reads nothing, since the devices it trusts change
+/// again before it has one.
+fn wantWaitingKeys(client: *Client) !void {
+    if (!client.has_waiting_sessions) return;
+    if (!try trust.hasDeviceToAsk(client)) return;
+    var count: usize = 0;
+    try client.store.loadWaitingSessions(struct {
+        client: *Client,
+        count: *usize,
+        pub fn session(v: @This(), room: i64, session_id: []const u8) !void {
+            v.count.* += 1;
+            if (session_id.len != @sizeOf(EncodedKey)) return;
+            try v.client.key_wants.append(v.client.gpa, .{ .room = room, .session_id = session_id[0..@sizeOf(EncodedKey)].* });
+        }
+    }{ .client = client, .count = &count });
+    client.has_waiting_sessions = count != 0;
+}
+
+/// A session that events of a room began to wait for, whose key the
+/// client asks for after the sync or page that brought them.
+pub const KeyWant = struct {
+    /// The room's id in the store.
+    room: i64,
+    session_id: EncodedKey,
+};
 
 /// Records in the store, with one row for each session, what `noteWaiting`
 /// noted of `r` since the last time.
 fn saveWaiting(client: *Client, r: *Room) !void {
     for (r.waiting_sessions.items) |*w| {
         if (w.is_saved) continue;
+        client.has_waiting_sessions = true;
         try client.store.putWaiting(r.store_id, &w.session_id, .{ .first_event = w.first_event, .last_event = w.last_event });
         w.is_saved = true;
     }
@@ -1286,11 +1601,12 @@ fn saveUnchecked(client: *Client, r: *const Room) !void {
 /// it.
 const Check = struct { session_id: EncodedKey, unchecked: Store.Unchecked };
 
-/// Asks for the devices of the users `Machine.queries` names, and checks
-/// each room key that came from a device of theirs the client did not
-/// know: the events a key decrypted take the device the answer shows
-/// holding its keys, or fail as `mismatched` when the answer shows the
-/// key forged. Both are changes of their rooms.
+/// Asks for the devices of the users `Machine.queries` names, notes those
+/// whose trust the answer changed, and checks each room key that came
+/// from a device of theirs the client did not know: the events a key
+/// decrypted take the device the answer shows holding its keys, or fail
+/// as `mismatched` when the answer shows the key forged. Both are changes
+/// of their rooms.
 fn checkDevices(client: *Client, m: *Machine) !void {
     const store = &client.store;
     client.payload.clearRetainingCapacity();
@@ -1305,6 +1621,7 @@ fn checkDevices(client: *Client, m: *Machine) !void {
     // devices names them in a later sync.
     try m.trackUsers(store, m.queries.items);
     if (is_asking) try m.receiveKeysQuery(store, client.body.written());
+    try Trust.noteTrustChanges(m, store);
     // A check may put its sender among the queries again, so the list is
     // read by index.
     var i: usize = 0;
@@ -1400,7 +1717,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
         var reader = nesting.reader(raw, arena);
         const e = Event.read(&reader) catch continue;
         // Between the rows wait the events of other sessions too.
-        if (!e.isEncrypted() or !std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
+        if (!e.hasCiphertext() or !std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
         try client.batch_events.append(gpa, e);
         try client.batch_rows.append(gpa, w.row);
     }
@@ -1408,13 +1725,20 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     var count: u32 = 0;
     var still_waiting = false;
     var has_decrypted_shown = false;
+    var has_new_reason = false;
     for (client.batch_events.items, client.batch_rows.items, 0..) |e, row, i| {
         const event_id = e.id;
         const d = switch ((try m.decryptAt(&client.store, i)).?) {
             .decrypted => |d| d,
-            .missing_session => {
-                // The key reaches only from a later message on.
+            .missing_session => |missing| {
+                // The key reaches only from a later message on, which the
+                // event shown says from now on.
                 still_waiting = true;
+                const index = r.timeline.find(event_id, r.timeline.len()) orelse continue;
+                const reason = whyMissing(m, missing, e.origin_server_ts);
+                if (r.timeline.items.items[index].waiting.missing == reason) continue;
+                r.timeline.setMissing(index, reason);
+                has_new_reason = true;
                 continue;
             },
             .failed => |failure| {
@@ -1448,6 +1772,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     }
     try client.saveUnchecked(r);
     if (!still_waiting) {
+        if (session_id.len == @sizeOf(EncodedKey)) try client.key_cancels.append(gpa, session_id[0..@sizeOf(EncodedKey)].*);
         try client.store.deleteWaiting(r.store_id, session_id);
         for (r.waiting_sessions.items, 0..) |*w, i| if (std.mem.eql(u8, &w.session_id, session_id)) {
             _ = r.waiting_sessions.swapRemove(i);
@@ -1455,6 +1780,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
         };
     }
     if (count != 0) try client.noteDecrypted(r, count);
+    if (has_new_reason) try client.noteChange(r, .{ .missing = true }, 0);
 }
 
 /// Files the global account data of a sync.
@@ -1472,6 +1798,9 @@ fn applyAccountData(client: *Client, events: []const Event) !void {
 /// Files one room of a sync.
 fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
     const gpa = client.gpa;
+    if (update.membership == .leave or update.membership == .ban) {
+        if (client.forgotten_rooms.items.len != 0 and client.rooms.get(update.id) == null and client.isForgotten(update.id)) return;
+    }
     var what: Changes.What = .{};
     const r, const is_new = try client.getOrAddRoom(update.id);
     if (is_new or r.membership != update.membership) {
@@ -1771,7 +2100,7 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         }
         if (may_repeat and r.timeline.find(e.id, 2 * update.timeline.len) != null) continue;
         const position: Timeline.Position = .{ .chunk = r.chunk, .index = r.next_index };
-        const d: Decrypting = if (e.isEncrypted()) try client.decryptAt(r, e, i) else .{};
+        const d: Decrypting = if (e.hasCiphertext()) try client.decryptAt(r, e, i) else .{};
         const row = (try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) orelse continue;
         if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         if (d.is_unchecked) try client.noteUnchecked(e, row);
@@ -1823,6 +2152,14 @@ const Decrypting = struct {
     }
 };
 
+/// Why an event sent at `sent_ms` waits for the session that `missing`
+/// names.
+fn whyMissing(m: *const Machine, missing: Machine.Missing, sent_ms: i64) Timeline.Missing {
+    if (missing.has_session) return .unknown_message_index;
+    const since = m.account_since_ms orelse return .unknown_session;
+    return if (sent_ms < since) .sent_before_device else .unknown_session;
+}
+
 /// The timeline's name for why an event will never decrypt.
 fn timelineFailure(failure: Machine.Failure) Timeline.Failure {
     return switch (failure) {
@@ -1841,10 +2178,10 @@ fn beginBatch(client: *Client, r: *const Room, events: []const Event) void {
 /// next events. A caller files an event that came in the clear, as most
 /// do, without this call, which copies the event.
 fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decrypting {
-    std.lang.assert(e.isEncrypted());
+    std.lang.assert(e.hasCiphertext());
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
-        var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };
+        var d: Decrypting = .{ .clear = .{ .encryption = .missing_session, .missing = .unknown_session } };
         const id = e.encrypted.session_id;
         if (id.len == @sizeOf(EncodedKey)) d.missing_session = id[0..@sizeOf(EncodedKey)].*;
         return d;
@@ -1858,7 +2195,7 @@ fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decryptin
             .sender_device = d.sender_device,
         }, .is_unchecked = d.is_unchecked },
         .missing_session => |missing| .{
-            .clear = .{ .encryption = .missing_session, .withheld = missing.withheld },
+            .clear = .{ .encryption = .missing_session, .withheld = missing.withheld, .missing = whyMissing(m, missing, e.origin_server_ts) },
             .missing_session = missing.session_id,
         },
         .failed => |failure| failed: {
@@ -1888,12 +2225,13 @@ const PendingClear = struct {
     sender_device: Timeline.Span = .{},
     failure: Timeline.Failure = .none,
     withheld: Machine.Withheld = .none,
+    missing: Timeline.Missing = .none,
 };
 
 /// Keeps what an event of a page decrypted to until the page is read.
 fn addPending(client: *Client, clear: Timeline.Clear) !void {
     const gpa = client.gpa;
-    var p: PendingClear = .{ .encryption = clear.encryption, .failure = clear.failure, .withheld = clear.withheld };
+    var p: PendingClear = .{ .encryption = clear.encryption, .failure = clear.failure, .withheld = clear.withheld, .missing = clear.missing };
     if (clear.encryption == .decrypted) {
         const base = client.plain_bytes.items.len;
         try client.plain_bytes.appendSlice(gpa, clear.plaintext);
@@ -1934,6 +2272,7 @@ fn buildClears(client: *Client) Allocator.Error!void {
         .sender_device = if (p.sender_device.len != 0) p.sender_device.slice(b) else null,
         .failure = p.failure,
         .withheld = p.withheld,
+        .missing = p.missing,
     });
 }
 
@@ -1998,22 +2337,21 @@ fn applyRedaction(client: *Client, r: *Room, redaction: Event) !void {
     const arena = client.arena.allocator();
     const target = (event.redactsId(redaction, arena) catch return) orelse return;
     if (r.timeline.find(target, r.timeline.len())) |index| {
-        const entry = r.timeline.get(index);
-        const original: Event = .{
-            .raw = entry.raw,
-            .id = entry.id,
-            .type = entry.type,
-            .sender = entry.sender,
-            .state_key = entry.state_key,
-            .origin_server_ts = entry.origin_server_ts,
-            .content = entry.content,
-        };
+        // The event as the server sent it, and not what it decrypted to,
+        // as the store keeps it below. The sync's reader is reading, so
+        // these keep their own nesting.
+        var nesting: json.Nesting = .{};
+        var reader = nesting.reader(r.timeline.get(index).raw, arena);
+        const original = Event.read(&reader) catch return;
         client.scratch.clearRetainingCapacity();
         event.writeRedacted(&client.scratch.writer, original, redaction.id, arena) catch |err| switch (err) {
             error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
-        try r.timeline.redact(gpa, index, client.scratch.written());
+        var redacted_nesting: json.Nesting = .{};
+        var redacted_reader = redacted_nesting.reader(client.scratch.written(), arena);
+        const redacted = Event.read(&redacted_reader) catch return;
+        try r.timeline.redact(gpa, index, redacted);
     }
     if (try client.store.findEvent(r.store_id, target, gpa, &client.stored_json) != null) {
         // The sync's reader is reading, so this one keeps its own nesting.
@@ -2524,6 +2862,7 @@ pub fn paginateBack(client: *Client, r: *Room, limit: usize) !Page {
         }
         if (fetched.count == 0 and !fetched.merged) break;
     }
+    if (client.crypto != null and client.key_wants.items.len != 0) trust.sendKeyRequests(client) catch |err| log.warn("could not ask for room keys: {t}", .{err});
     return page;
 }
 
@@ -2584,7 +2923,7 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = loaded.index });
         // An event the store holds encrypted decrypts now when its session
         // came while its room was not in memory, together with the others.
-        if (!loaded.is_decrypted and e.isEncrypted()) try client.batch_events.append(gpa, e);
+        if (!loaded.is_decrypted and e.hasCiphertext()) try client.batch_events.append(gpa, e);
     }
     client.beginBatch(r, client.batch_events.items);
     var next: usize = 0;
@@ -2597,7 +2936,7 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
             const plaintext = client.stored_json.items[loaded.start + loaded.len ..][0..loaded.plaintext_len];
             const device = client.stored_json.items[loaded.start + loaded.len + loaded.plaintext_len ..][0..loaded.device_len];
             try client.addPending(client.clearOf(plaintext, if (device.len != 0) device else null));
-        } else if (e.isEncrypted()) {
+        } else if (e.hasCiphertext()) {
             if (!is_writing and client.crypto != null) {
                 try client.begin();
                 is_writing = true;
@@ -2685,7 +3024,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
     for (client.events.items, 0..) |e, i| {
         if (e.id.len == 0) continue;
         const index = oldest.index - 1 - @as(i64, @intCast(kept));
-        const d: Decrypting = if (e.isEncrypted()) try client.decryptAt(r, e, i) else .{};
+        const d: Decrypting = if (e.hasCiphertext()) try client.decryptAt(r, e, i) else .{};
         const row = (try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) orelse {
             // The store has this event: the gap is closed. An older chunk
             // that holds it joins this one.
@@ -3148,8 +3487,9 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
         }
     }
 
+    client.timed.has_timed_out = false;
     var request: std.http.Client.Request = undefined;
-    var response = try client.openMedia(&request, server, media_id, thumbnail);
+    var response = client.openMedia(&request, server, media_id, thumbnail) catch |err| return client.failOrTimeout(err);
     defer request.deinit();
     const content_type = client.keepContentType(response.head.content_type orelse "application/octet-stream");
     var transfer: [64]u8 = undefined;
@@ -3157,7 +3497,7 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
     const fits = if (response.head.content_length) |n| n + media.Cache.magic.len + 1 + content_type.len <= cache.max_bytes else true;
     if (sink == .plain and !(may_keep and fits)) {
         const size = body.streamRemaining(sink.plain) catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            error.ReadFailed => return client.failOrTimeout(bodyFailure(&response)),
             error.WriteFailed => return error.WriteFailed,
         };
         return .{ .content_type = content_type, .size = size };
@@ -3173,7 +3513,7 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
     const file_writer = &pending.writer.interface;
     switch (sink) {
         .plain => _ = body.streamRemaining(file_writer) catch |err| switch (err) {
-            error.ReadFailed => return response.bodyErr().?,
+            error.ReadFailed => return client.failOrTimeout(bodyFailure(&response)),
             error.WriteFailed => return pending.writer.err.?,
         },
         .encrypted => |e| {
@@ -3181,7 +3521,7 @@ fn getMedia(client: *Client, uri: []const u8, thumbnail: ?ThumbnailOptions, sink
             var hash_buffer: [4096]u8 = undefined;
             var hashed: Io.Writer.Hashed(Sha256) = .initHasher(file_writer, .init(.{}), &hash_buffer);
             _ = body.streamRemaining(&hashed.writer) catch |err| switch (err) {
-                error.ReadFailed => return response.bodyErr().?,
+                error.ReadFailed => return client.failOrTimeout(bodyFailure(&response)),
                 error.WriteFailed => return pending.writer.err.?,
             };
             try hashed.writer.flush();
@@ -3246,6 +3586,7 @@ fn keepContentType(client: *Client, content_type: []const u8) []const u8 {
 /// new route with 404 and `M_UNRECOGNIZED` lacks it, which the client
 /// remembers.
 fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const u8, media_id: []const u8, thumbnail: ?ThumbnailOptions) !std.http.Client.Response {
+    var is_again = false;
     while (true) {
         const is_legacy = client.has_legacy_media;
         const w = try client.beginUrl(if (is_legacy) "/_matrix/media/v3/" else "/_matrix/client/v1/media/");
@@ -3258,6 +3599,8 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
             if (t.animated) w.writeAll("&animated=true") catch return error.OutOfMemory;
         }
         const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+        try client.dropEndedConnections();
+        const is_kept = client.http.connection_pool.free_len != 0;
         request.* = try client.http.request(.GET, uri, .{ .headers = .{
             // The old routes take no access token.
             .authorization = if (is_legacy) .omit else .{ .override = client.authorization orelse return error.NotLoggedIn },
@@ -3265,10 +3608,19 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
             // encrypted file is of.
             .accept_encoding = .omit,
         } });
-        errdefer request.deinit();
-        try request.sendBodiless();
-        var response = try request.receiveHead(&client.redirect_buffer);
+        var lost: Lost = .no;
+        var response = openHead(request, &client.redirect_buffer, &lost) catch |err| {
+            // The connection may hold the request in part, as in `exchange`.
+            if (request.connection) |connection| connection.closing = true;
+            request.deinit();
+            if (is_again or !is_kept or !lost.allowsAgain(.GET, client.url.written())) return err;
+            log.debug("the server ended a kept connection before it answered: {t}; asking again on a new one", .{err});
+            is_again = true;
+            try client.dropKeptConnections();
+            continue;
+        };
         if (response.head.status.class() == .success) return response;
+        errdefer request.deinit();
         const status = @backingInt(response.head.status);
         client.body.clearRetainingCapacity();
         var transfer: [64]u8 = undefined;
@@ -3281,6 +3633,17 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
         }
         return err;
     }
+}
+
+fn openHead(request: *std.http.Client.Request, redirect_buffer: []u8, lost: *Lost) !std.http.Client.Response {
+    request.sendBodiless() catch |err| {
+        lost.* = .ofSend(request.connection.?);
+        return err;
+    };
+    return request.receiveHead(redirect_buffer) catch |err| {
+        if (request.connection) |connection| lost.* = .ofHead(connection, err);
+        return err;
+    };
 }
 
 /// Reads what the media repository allows.
@@ -3313,18 +3676,59 @@ pub const UploadOptions = struct {
 /// and returns the file's `mxc://` URI, valid until the next request. A
 /// reader that ends early fails with `error.EndOfStream`.
 pub fn upload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions) ![]const u8 {
-    return client.postMedia(reader, size, options, null);
+    return client.uploadContext(reader, size, options, NoProgress{});
+}
+
+/// As `upload`, and tells `context` how far the upload went. `context`
+/// must have a method `progress`, which takes the bytes sent so far and
+/// `size`, both `u64`. It hears of bytes as they leave for the server,
+/// once this process handed them to the system, not as `reader` gives
+/// them: what the body's and the connection's buffers hold is not yet
+/// sent. It is called on this thread each time the count grows, the last
+/// time with `size` once the whole body left, before the server answers.
+pub fn uploadContext(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, context: anytype) ![]const u8 {
+    return client.postMedia(reader, size, options, null, Progress(@TypeOf(context)){ .context = context, .total = size });
 }
 
 /// Encrypts `size` bytes from `reader` with a new key as it uploads them,
 /// and returns the `EncryptedFile` that an event carries, whose URL is
 /// valid until the next request. The server sees no name and no type.
 pub fn uploadEncrypted(client: *Client, reader: *Io.Reader, size: u64) !media.EncryptedFile {
+    return client.uploadEncryptedContext(reader, size, NoProgress{});
+}
+
+/// As `uploadEncrypted`, and tells `context` how far the upload went, as
+/// `uploadContext` does.
+pub fn uploadEncryptedContext(client: *Client, reader: *Io.Reader, size: u64, context: anytype) !media.EncryptedFile {
+    return client.postEncrypted(reader, size, Progress(@TypeOf(context)){ .context = context, .total = size });
+}
+
+fn postEncrypted(client: *Client, reader: *Io.Reader, size: u64, progress: anytype) !media.EncryptedFile {
     const key: media.attachment.Key = .generate(client.io);
     var hash: [Sha256.digest_length]u8 = undefined;
-    const url = try client.postMedia(reader, size, .{}, .{ .key = key, .hash = &hash });
+    const url = try client.postMedia(reader, size, .{}, .{ .key = key, .hash = &hash }, progress);
     return .{ .url = url, .key = key, .sha256 = hash };
 }
+
+/// Tells a caller's `context` of the bytes sent of one upload in a send
+/// that may make more: `before` bytes went up in the uploads before this
+/// one, of `total` in all.
+fn Progress(comptime Context: type) type {
+    return struct {
+        context: Context,
+        before: u64 = 0,
+        total: u64,
+
+        fn sent(p: @This(), n: u64) void {
+            p.context.progress(p.before + n, p.total);
+        }
+    };
+}
+
+/// The context of an upload that tells no one how far it went.
+const NoProgress = struct {
+    fn progress(_: NoProgress, _: u64, _: u64) void {}
+};
 
 const UploadEncryption = struct {
     key: media.attachment.Key,
@@ -3332,7 +3736,13 @@ const UploadEncryption = struct {
     hash: *[Sha256.digest_length]u8,
 };
 
-fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
+fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption, progress: anytype) ![]const u8 {
+    client.timed.has_timed_out = false;
+    try client.dropEndedConnections();
+    return client.requestUpload(reader, size, options, encryption, progress) catch |err| return client.failOrTimeout(err);
+}
+
+fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption, progress: anytype) ![]const u8 {
     const w = try client.beginUrl("/_matrix/media/v3/upload");
     if (options.filename) |f| {
         w.writeAll("?filename=") catch return error.OutOfMemory;
@@ -3348,27 +3758,36 @@ fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOpti
         },
     });
     defer request.deinit();
+    var is_whole = false;
+    // This runs before `deinit`: a connection that failed in the middle of
+    // the upload holds part of it, as in `exchange`.
+    defer if (!is_whole) if (request.connection) |connection| {
+        connection.closing = true;
+    };
     sendAtOnce(request.connection.?);
     request.transfer_encoding = .{ .content_length = size };
     var send_buffer: [media_buffer_len]u8 = undefined;
     var body = try request.sendBodyUnflushed(&send_buffer);
+    var sending: Sending = .{ .body = &body, .connection = request.connection.?, .size = size };
     if (encryption) |e| {
         var hashed: Io.Writer.Hashed(Sha256) = .initHasher(&body.writer, .init(.{}), &.{});
         var cipher_buffer: [4096]u8 = undefined;
         var cipher: media.attachment.Cipher = .init(&hashed.writer, e.key, &cipher_buffer);
-        try streamUpload(reader, &cipher.writer, size);
+        try streamUpload(reader, &cipher.writer, &sending, progress);
         try cipher.writer.flush();
         e.hash.* = hashed.hasher.finalResult();
-    } else try streamUpload(reader, &body.writer, size);
+    } else try streamUpload(reader, &body.writer, &sending, progress);
     try body.end();
     try request.connection.?.flush();
+    if (sending.told != size) progress.sent(size);
     var response = try request.receiveHead(&.{});
     client.body.clearRetainingCapacity();
     var transfer: [64]u8 = undefined;
     _ = response.reader(&transfer).streamRemaining(&client.body.writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
+        error.ReadFailed => return bodyFailure(&response),
         error.WriteFailed => return error.OutOfMemory,
     };
+    is_whole = true;
     if (response.head.status.class() != .success) return client.fail(@backingInt(response.head.status), client.body.written());
     return (try client.bodyString("content_uri")) orelse error.BadResponse;
 }
@@ -3388,13 +3807,44 @@ fn sendAtOnce(connection: *std.http.Client.Connection) void {
         log.debug("the connection sends uploads in segments: {t}", .{err});
 }
 
-fn streamUpload(reader: *Io.Reader, w: *Io.Writer, size: u64) !void {
-    reader.streamExact64(w, size) catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-        error.WriteFailed => return error.WriteFailed,
-        error.EndOfStream => return error.EndOfStream,
-    };
+/// Pumps an upload's `size` bytes from `reader` into `w`, which leads to
+/// the request's body, as `std.Io.Reader.streamExact64` does, and tells
+/// `progress` after each piece if more bytes left for the server.
+fn streamUpload(reader: *Io.Reader, w: *Io.Writer, sending: *Sending, progress: anytype) !void {
+    var remaining = sending.size;
+    while (remaining != 0) {
+        remaining -= reader.stream(w, .limited64(remaining)) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+            error.WriteFailed => return error.WriteFailed,
+            error.EndOfStream => return error.EndOfStream,
+        };
+        const sent = sending.sentBytes();
+        if (sent == sending.told) continue;
+        sending.told = sent;
+        progress.sent(sent);
+    }
 }
+
+/// The body of an upload on its way, and how much of it the caller heard
+/// had left.
+const Sending = struct {
+    body: *const std.http.BodyWriter,
+    connection: *std.http.Client.Connection,
+    size: u64,
+    told: u64 = 0,
+
+    /// The bytes of the body that left this process: those the body
+    /// handed to the connection, less those the connection's buffers
+    /// still hold. Those count the head too until it left, so the count
+    /// is short by the head at first, and through TLS a buffer holds
+    /// ciphertext, a little longer than the bytes it carries.
+    fn sentBytes(s: *const Sending) u64 {
+        const handed = s.size - s.body.state.content_length;
+        var held: u64 = s.connection.writer().buffered().len;
+        if (s.connection.protocol == .tls) held += s.connection.stream_writer.interface.buffered().len;
+        return handed -| held;
+    }
+};
 
 /// The kind of a file message, which names its `msgtype`.
 pub const MediaKind = enum {
@@ -3446,29 +3896,40 @@ pub const Attachment = struct {
 /// keys as `file` and `thumbnail_file`, so the server never sees a byte of
 /// either. Returns the event's id, valid until the next request.
 pub fn sendMedia(client: *Client, r: *Room, attachment: Attachment, options: SendOptions) ![]const u8 {
+    return client.sendMediaContext(r, attachment, options, NoProgress{});
+}
+
+/// As `sendMedia`, and tells `context` how far the uploads went, as
+/// `uploadContext` does: of the thumbnail's bytes and then the file's,
+/// against the sum of their sizes.
+pub fn sendMediaContext(client: *Client, r: *Room, attachment: Attachment, options: SendOptions, context: anytype) ![]const u8 {
     const is_encrypted = r.isEncrypted();
     if (is_encrypted and client.crypto == null) return error.EncryptionUnavailable;
     var content: Io.Writer.Allocating = .init(client.gpa);
     defer content.deinit();
     const w = &content.writer;
-    writeMediaContent(client, w, attachment, is_encrypted) catch |err| switch (err) {
+    const thumbnail_size = if (attachment.thumbnail) |t| t.size else 0;
+    const progress: Progress(@TypeOf(context)) = .{ .context = context, .total = thumbnail_size + attachment.size };
+    writeMediaContent(client, w, attachment, is_encrypted, progress) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
     return client.sendEvent(r, "m.room.message", content.written(), options);
 }
 
-fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_encrypted: bool) !void {
+fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_encrypted: bool, progress: anytype) !void {
     // Each URI is valid until the next request, so each goes into the
     // content as soon as its upload returns.
+    var file_progress = progress;
     try w.writeAll("{\"info\":{");
     if (attachment.thumbnail) |t| {
+        file_progress.before = t.size;
         if (is_encrypted) {
-            const file = try client.uploadEncrypted(t.reader, t.size);
+            const file = try client.postEncrypted(t.reader, t.size, progress);
             try w.writeAll("\"thumbnail_file\":");
             try file.write(w);
         } else {
-            const url = try client.upload(t.reader, t.size, .{ .content_type = t.content_type });
+            const url = try client.postMedia(t.reader, t.size, .{ .content_type = t.content_type }, null, progress);
             try w.writeAll("\"thumbnail_url\":");
             try json.writeString(w, url);
         }
@@ -3487,14 +3948,14 @@ fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_
     if (attachment.duration_ms) |n| try w.print(",\"duration\":{d}", .{n});
     try w.writeAll("},");
     if (is_encrypted) {
-        const file = try client.uploadEncrypted(attachment.reader, attachment.size);
+        const file = try client.postEncrypted(attachment.reader, attachment.size, file_progress);
         try w.writeAll("\"file\":");
         try file.write(w);
     } else {
-        const url = try client.upload(attachment.reader, attachment.size, .{
+        const url = try client.postMedia(attachment.reader, attachment.size, .{
             .content_type = attachment.content_type,
             .filename = attachment.filename orelse attachment.body,
-        });
+        }, null, file_progress);
         try w.writeAll("\"url\":");
         try json.writeString(w, url);
     }

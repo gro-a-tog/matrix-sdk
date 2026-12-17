@@ -276,8 +276,11 @@ test "inviting, and the errors of an invite" {
     defer c.deinit();
     const garden = c.getRoom(garden_id).?;
 
-    try expectError(error.NotFound, c.invite(garden, "@nobody:fake.local", null));
-    try expectEqualStrings("M_NOT_FOUND", c.diagnostics.getErrcode());
+    // An address that is no user id is refused, and a user the server
+    // does not know is invited all the same, as Synapse does.
+    try expectError(error.BadRequest, c.invite(garden, "nobody", null));
+    try expectEqualStrings("M_INVALID_PARAM", c.diagnostics.getErrcode());
+    try c.invite(garden, "@nobody:fake.local", null);
     try expectError(error.Forbidden, c.invite(garden, bob, null));
     try expectEqualStrings("M_FORBIDDEN", c.diagnostics.getErrcode());
     s.limitNext();
@@ -298,6 +301,159 @@ test "inviting, and the errors of an invite" {
     const unseen, _ = try d.getOrAddRoom(garden_id);
     try expectError(error.Forbidden, d.invite(unseen, carol, null));
     try expectEqualStrings("M_FORBIDDEN", d.diagnostics.getErrcode());
+}
+
+/// Gives the garden the power levels `content`, as a state event of
+/// alice's on the server.
+fn setGardenLevels(s: *Server, content: []const u8) !void {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    _ = try world.addEvent(world.findRoom(garden_id).?, .{ .type = "m.room.power_levels", .sender = alice, .state_key = "", .content = content });
+}
+
+test "kicking, banning and unbanning, and the errors of each" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.startClient(&a, "alice", "wonderland", .{});
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.startClient(&b, "bob", "builder", .{});
+    defer b.deinit();
+    var c: Client = undefined;
+    try s.startClient(&c, "carol", "singer", .{});
+    defer c.deinit();
+    const garden = a.getRoom(garden_id).?;
+    var buffer: [16]u8 = undefined;
+
+    // Bob's level, 0, is below the kick and ban levels, 50, and the
+    // server refuses him as his power levels tell.
+    const levels = try b.getPowerLevels(b.getRoom(garden_id).?);
+    try expect(!levels.allows(bob, .{ .kick = carol }));
+    try expect(!levels.allows(bob, .{ .ban = carol }));
+    try expectError(error.Forbidden, b.kick(b.getRoom(garden_id).?, carol, null));
+    try expectEqualStrings("M_FORBIDDEN", b.diagnostics.getErrcode());
+    try expectError(error.Forbidden, b.ban(b.getRoom(garden_id).?, carol, null));
+    try expectEqualStrings("join", try s.membershipOf(garden_id, carol, &buffer));
+
+    // Alice kicks carol, whom her client shows out at once, and the sync
+    // brings the member event she sent, with its reason.
+    try expect((try a.getPowerLevels(garden)).allows(alice, .{ .kick = carol }));
+    try a.kick(garden, carol, "too loud");
+    try expectEqual(Room.Membership.leave, garden.members.get(carol).?.membership);
+    try expectEqualStrings(alice, garden.members.get(carol).?.sender.?);
+    try expectEqualStrings("leave", try s.membershipOf(garden_id, carol, &buffer));
+    _ = try a.sync(.{});
+    try expect(changeOf(&a, garden_id).?.members);
+    const kicked = garden.timeline.last().?;
+    try expectEqualStrings("m.room.member", kicked.type);
+    try expect(std.mem.find(u8, kicked.content, "\"reason\":\"too loud\"") != null);
+    _ = try c.sync(.{});
+    try expectEqual(Room.Membership.leave, c.getRoom(garden_id).?.membership);
+    // Carol is no longer in the room to kick.
+    try expectError(error.Forbidden, a.kick(garden, carol, null));
+    try expectEqualStrings("M_FORBIDDEN", a.diagnostics.getErrcode());
+
+    // A ban holds a user out whether or not they are in the room, and a
+    // banned user is not kicked, nor invited, and cannot join.
+    try a.ban(garden, carol, "for good");
+    try expectEqual(Room.Membership.ban, garden.members.get(carol).?.membership);
+    try expectEqualStrings("ban", try s.membershipOf(garden_id, carol, &buffer));
+    try expectError(error.Forbidden, a.kick(garden, carol, null));
+    try expectEqualStrings("M_BAD_STATE", a.diagnostics.getErrcode());
+    try expectError(error.Forbidden, a.invite(garden, carol, null));
+    try expectError(error.Forbidden, c.join(garden_id, .{}));
+
+    // Bob's level, 60, now reaches the kick level but not the ban level,
+    // 75, which an unban needs as well.
+    try setGardenLevels(s, "{\"users\":{\"@alice:fake.local\":100,\"@bob:fake.local\":60},\"kick\":50,\"ban\":75}");
+    _ = try b.sync(.{});
+    const raised = try b.getPowerLevels(b.getRoom(garden_id).?);
+    try expect(!raised.allows(bob, .{ .unban = carol }));
+    try expectError(error.Forbidden, b.unban(b.getRoom(garden_id).?, carol, null));
+    try expectEqualStrings("M_FORBIDDEN", b.diagnostics.getErrcode());
+    try a.unban(garden, carol, null);
+    try expectEqual(Room.Membership.leave, garden.members.get(carol).?.membership);
+    try expectEqualStrings("leave", try s.membershipOf(garden_id, carol, &buffer));
+    // A user who is not banned is not unbanned.
+    try expectError(error.Forbidden, a.unban(garden, carol, null));
+    try expectEqualStrings("M_BAD_STATE", a.diagnostics.getErrcode());
+
+    // Bob may take back an invite, as a kick, but not ban, nor kick alice,
+    // whose level is above his.
+    try a.invite(garden, carol, null);
+    try expect(raised.allows(bob, .{ .kick = carol }));
+    try b.kick(b.getRoom(garden_id).?, carol, null);
+    try expectEqualStrings("leave", try s.membershipOf(garden_id, carol, &buffer));
+    try expectError(error.Forbidden, b.ban(b.getRoom(garden_id).?, carol, null));
+    try expect(!raised.allows(bob, .{ .kick = alice }));
+    try expectError(error.Forbidden, b.kick(b.getRoom(garden_id).?, alice, null));
+
+    // With the ban level within bob's reach and the kick level beyond it,
+    // he may ban but not lift the ban, which needs both.
+    try setGardenLevels(s, "{\"users\":{\"@alice:fake.local\":100,\"@bob:fake.local\":60},\"kick\":70,\"ban\":50}");
+    _ = try b.sync(.{});
+    const split = try b.getPowerLevels(b.getRoom(garden_id).?);
+    try expect(split.allows(bob, .{ .ban = carol }) and !split.allows(bob, .{ .unban = carol }));
+    try b.ban(b.getRoom(garden_id).?, carol, null);
+    try expectError(error.Forbidden, b.unban(b.getRoom(garden_id).?, carol, null));
+    try expectEqualStrings("M_FORBIDDEN", b.diagnostics.getErrcode());
+    // An address that is no user id is refused.
+    try expectError(error.BadRequest, a.ban(garden, "nobody", null));
+    try expectEqualStrings("M_INVALID_PARAM", a.diagnostics.getErrcode());
+}
+
+test "a kicked or banned member gets no key of what is sent after, though no sync came between" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a: Client = undefined;
+    try s.startCryptoClient(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.startCryptoClient(&b, "bob", "builder");
+    defer b.deinit();
+    var c: Client = undefined;
+    try s.startCryptoClient(&c, "carol", "singer");
+    defer c.deinit();
+
+    const room = try a.createRoom(.{ .name = "Secrets", .invite = &.{ bob, carol } });
+    const room_id = try gpa.dupe(u8, room.id);
+    defer gpa.free(room_id);
+    _ = try b.sync(.{});
+    _ = try b.join(room_id, .{});
+    _ = try c.sync(.{});
+    _ = try c.join(room_id, .{});
+    _ = try a.sync(.{});
+    _ = try a.sendText(a.getRoom(room_id).?, "all three of us", .{});
+    var first: [43]u8 = undefined;
+    s.lastSessionId(room_id, &first);
+    _ = try b.sync(.{});
+    try expectEqualStrings("all three of us", try lastDecryptedBody(b.getRoom(room_id).?, arena.allocator()));
+
+    try a.kick(a.getRoom(room_id).?, bob, null);
+    const kicked_at = s.stream();
+    _ = try a.sendText(a.getRoom(room_id).?, "after bob was kicked", .{});
+    var second: [43]u8 = undefined;
+    s.lastSessionId(room_id, &second);
+    try expect(!std.mem.eql(u8, &first, &second));
+    try expect(!s.hasToDeviceFor(bob, kicked_at));
+
+    try a.ban(a.getRoom(room_id).?, carol, null);
+    const banned_at = s.stream();
+    _ = try a.sendText(a.getRoom(room_id).?, "after carol was banned", .{});
+    var third: [43]u8 = undefined;
+    s.lastSessionId(room_id, &third);
+    try expect(!std.mem.eql(u8, &second, &third));
+    try expect(!s.hasToDeviceFor(carol, banned_at));
+    // The room of a ban comes among those left, and carol's own member
+    // event tells the ban.
+    _ = try c.sync(.{});
+    const out = c.getRoom(room_id).?;
+    try expectEqual(Room.Membership.leave, out.membership);
+    try expectEqual(Room.Membership.ban, out.members.get(carol).?.membership);
+    try expect(!try hasDecrypted(out, "after carol was banned", arena.allocator()));
 }
 
 test "making rooms, and the errors of making one" {
@@ -341,7 +497,8 @@ test "making rooms, and the errors of making one" {
     try expectEqualStrings("M_UNSUPPORTED_ROOM_VERSION", c.diagnostics.getErrcode());
     try expectError(error.InvalidRoomState, c.createRoom(.{ .initial_state = &.{.{ .type = "m.room.create", .content = "{}" }} }));
     try expectEqualStrings("M_INVALID_ROOM_STATE", c.diagnostics.getErrcode());
-    try expectError(error.NotFound, c.createRoom(.{ .invite = &.{"@nobody:fake.local"} }));
+    try expectError(error.BadRequest, c.createRoom(.{ .invite = &.{"nobody"} }));
+    try expectEqualStrings("M_INVALID_PARAM", c.diagnostics.getErrcode());
     try expectError(error.BadRequest, c.createRoom(.{ .initial_state = &.{.{ .type = "m.room.topic", .content = "not json" }} }));
     try expectEqual(@as(u16, 400), c.diagnostics.status);
     s.limitNext();
@@ -603,4 +760,42 @@ test "a forgotten room leaves the store and does not come back" {
     try expect(c.getRoom(vault_id) != null);
     _ = try c.sync(.{});
     try expect(c.getRoom(garden_id) == null);
+}
+
+test "a room forgotten before the sync that brings its leave does not come back, nor after a restart" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try storePath(&tmp, "alice", &path_buffer);
+    {
+        // A leave and a forget with no sync between, as Element's "Forget
+        // room" does: the next sync brings the leave all the same, as
+        // Synapse sends it.
+        var c: Client = undefined;
+        try s.startClient(&c, "alice", "wonderland", .{});
+        defer c.deinit();
+        try c.leave(c.getRoom(garden_id).?, null);
+        try c.forget(c.getRoom(garden_id).?);
+        const changes = try c.sync(.{});
+        try expect(c.getRoom(garden_id) == null);
+        for (changes.rooms.items) |change| try expect(!std.mem.eql(u8, change.room.id, garden_id));
+    }
+    {
+        // A forget before a restart: the store keeps it for the sync after.
+        var c: Client = undefined;
+        try s.startClient(&c, "alice", "wonderland", .{ .store_path = path });
+        defer c.deinit();
+        try c.leave(c.getRoom(vault_id).?, null);
+        try c.forget(c.getRoom(vault_id).?);
+    }
+    var c = try Client.init(gpa, io, .{ .store_path = path, .homeserver = s.url() });
+    defer c.deinit();
+    _ = try c.sync(.{});
+    try expect(c.getRoom(vault_id) == null);
+    // A later leave of a room the user did not forget comes as before.
+    try c.leave(c.getRoom(party_id) orelse return error.NoParty, null);
+    _ = try c.sync(.{});
+    try expectEqual(Room.Membership.leave, c.getRoom(party_id).?.membership);
 }

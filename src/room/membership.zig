@@ -1,6 +1,6 @@
 //! What `Client` does to the user's place in rooms: it joins rooms and
-//! accepts invites, leaves rooms and declines invites, invites others,
-//! makes rooms, and forgets the rooms the user left.
+//! accepts invites, leaves rooms and declines invites, invites, kicks, bans
+//! and unbans others, makes rooms, and forgets the rooms the user left.
 //!
 //! The functions take the client and are its methods: `Client` names each
 //! (`pub const join = membership.join`), as it names the calls of
@@ -98,9 +98,50 @@ pub fn leave(client: *Client, r: *Room, reason: ?[]const u8) !void {
 /// In an encrypted room the user gets the room's key with the next
 /// message, though no sync has brought the invite yet.
 pub fn invite(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
+    try sendMembership(client, r, "/invite", user_id, reason);
+    if (r.members.get(user_id)) |m| if (m.membership == .join) return;
+    try setOtherMember(client, r, user_id, .invite);
+}
+
+/// Kicks `user_id` out of `r`, or takes back their invite, with a reason
+/// that the member event carries. The server refuses with
+/// `error.Forbidden` a user whose power level is below the kick level or
+/// not above the target's, which `PowerLevels.allows` with `.kick` tells
+/// beforehand, and a target who is not in the room. In an encrypted room
+/// the next message starts a new Megolm session, which the target does not
+/// get.
+pub fn kick(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
+    try sendMembership(client, r, "/kick", user_id, reason);
+    try setOtherMember(client, r, user_id, .leave);
+}
+
+/// Bans `user_id` from `r`, whether or not they are in it, with a reason
+/// that the member event carries, so that they cannot join until unbanned.
+/// The server refuses with `error.Forbidden` a user whose power level is
+/// below the ban level or not above the target's, as `PowerLevels.allows`
+/// with `.ban` tells. In an encrypted room the next message starts a new
+/// Megolm session, which the target does not get.
+pub fn ban(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
+    try sendMembership(client, r, "/ban", user_id, reason);
+    try setOtherMember(client, r, user_id, .ban);
+}
+
+/// Lifts the ban of `user_id` from `r`, with a reason that the member
+/// event carries, so that they may join again as anyone may. The server
+/// refuses with `error.Forbidden` a user whose power level is below the
+/// ban or the kick level or not above the target's, as `PowerLevels.allows`
+/// with `.unban` tells, and a target who is not banned.
+pub fn unban(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
+    try sendMembership(client, r, "/unban", user_id, reason);
+    try setOtherMember(client, r, user_id, .leave);
+}
+
+/// Sends the request `action` of `r`, such as `/kick`, with the body of
+/// `user_id` and `reason` that invites, kicks, bans and unbans share.
+fn sendMembership(client: *Client, r: *Room, action: []const u8, user_id: []const u8, reason: ?[]const u8) !void {
     const w = try client.beginUrl("/_matrix/client/v3/rooms/");
     writeSegment(w, r.id) catch return error.OutOfMemory;
-    w.writeAll("/invite") catch return error.OutOfMemory;
+    w.writeAll(action) catch return error.OutOfMemory;
     client.payload.clearRetainingCapacity();
     const p = &client.payload.writer;
     p.writeAll("{\"user_id\":") catch return error.OutOfMemory;
@@ -111,12 +152,18 @@ pub fn invite(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u
     }
     p.writeByte('}') catch return error.OutOfMemory;
     try client.send(.POST, client.payload.written(), .token);
+}
+
+/// Records the `membership` that the user gave `user_id` in `r`, before
+/// the sync that brings its member event, with the profile the room knew
+/// them by, so that a message sent before that sync reaches whom it must
+/// and no one else.
+fn setOtherMember(client: *Client, r: *Room, user_id: []const u8, membership: Room.Membership) !void {
     const me = client.user_id orelse return;
     const member = r.members.get(user_id);
-    if (member) |m| if (m.membership == .join) return;
     const display_name = if (member) |m| m.display_name else null;
     const avatar_url = if (member) |m| m.avatar_url else null;
-    _ = try r.setMember(client.gpa, user_id, me, .invite, display_name, avatar_url);
+    _ = try r.setMember(client.gpa, user_id, me, membership, display_name, avatar_url);
 }
 
 /// Records the user's own `membership` of `r`, which they changed
@@ -132,21 +179,27 @@ fn setOwnMember(client: *Client, r: *Room, membership: Room.Membership) !void {
 
 /// Forgets `r`, which the user left: the server sends it no more, and the
 /// client drops it from memory and from the store, with its timeline,
-/// state and receipts. The room keys it received stay, as
-/// matrix-rust-sdk keeps them. `r` is freed, and so is its entry in the
-/// changes of the latest sync.
+/// state and receipts. The room keys it received stay, as matrix-rust-sdk
+/// keeps them. `r` is freed, and so is its entry in the changes of the
+/// latest sync. A leave that the next sync brings all the same, as
+/// Synapse sends one that came after the sync's token, the client skips.
 pub fn forget(client: *Client, r: *Room) !void {
     const w = try client.beginUrl("/_matrix/client/v3/rooms/");
     writeSegment(w, r.id) catch return error.OutOfMemory;
     w.writeAll("/forget") catch return error.OutOfMemory;
     try client.send(.POST, "{}", .token);
+    try client.forgotten_rooms.ensureUnusedCapacity(client.gpa, 1);
+    const id = try client.gpa.dupe(u8, r.id);
+    errdefer client.gpa.free(id);
     {
         try client.begin();
         errdefer client.rollback();
         if (client.crypto) |*m| try m.discardOutbound(&client.store, r.id);
         try client.store.deleteRoom(r.store_id);
+        try client.saveForgottenRooms(id);
         try client.commit();
     }
+    client.forgotten_rooms.appendAssumeCapacity(id);
     for (client.unsynced_rooms.items, 0..) |u, i| if (u == r) {
         _ = client.unsynced_rooms.swapRemove(i);
         break;

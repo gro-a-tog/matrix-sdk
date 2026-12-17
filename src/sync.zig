@@ -26,8 +26,8 @@ pub const Changes = struct {
     /// Whether this was the first sync, with no token.
     is_initial: bool = false,
     /// The users whose cross-signing identity changed in a way the app
-    /// must hear of since the latest sync, which stay valid until the
-    /// next one.
+    /// must hear of since the latest sync, or whose trust reads otherwise,
+    /// which stay valid until the next one.
     identities: []const IdentityChange = &.{},
     /// Whether a verification by emoji came, moved or ended.
     has_verifications: bool = false,
@@ -45,6 +45,11 @@ pub const Changes = struct {
             /// A signature in the chain from the user's master key to a
             /// key or device does not hold, and the link trusts nothing.
             broken_chain,
+            /// The trust of the user, or of one of the user's devices,
+            /// reads otherwise than before: another device verified the
+            /// user, the user's self-signing key signed a device, or a
+            /// device came or went.
+            trust_changed,
         };
     };
 
@@ -99,7 +104,9 @@ pub const Changes = struct {
         /// The room's `m.room.power_levels` or `m.room.create` came anew:
         /// `Client.getPowerLevels` reads the levels again.
         power_levels: bool = false,
-        _: u1 = 0,
+        /// Events that wait for their room key learnt anew why it is
+        /// missing: a key came that reaches only later messages.
+        missing: bool = false,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;

@@ -48,7 +48,9 @@ const Handle = struct {
             .unauthorized, .forbidden, .not_found, .rate_limited, .server, .bad_request, .room_in_use, .invalid_room_state, .unsupported_room_version => d.status != 0,
             else => false,
         };
-        (if (from_server) w.print("{f}", .{d}) else w.writeAll(@errorName(err))) catch {};
+        // A timeout's diagnostics say what waited, and the server said
+        // nothing.
+        (if (from_server) w.print("{f}", .{d}) else if (status == .timeout) w.writeAll(d.getMessage()) else w.writeAll(@errorName(err))) catch {};
         return status;
     }
 };
@@ -78,6 +80,7 @@ pub const Status = enum(c_int) {
     room_in_use = 21,
     invalid_room_state = 22,
     unsupported_room_version = 23,
+    timeout = 24,
 };
 
 fn statusOf(err: anyerror) Status {
@@ -93,6 +96,7 @@ fn statusOf(err: anyerror) Status {
         error.RoomInUse => .room_in_use,
         error.InvalidRoomState => .invalid_room_state,
         error.UnsupportedRoomVersion => .unsupported_room_version,
+        error.Timeout => .timeout,
         error.ServerError, error.BadResponse, error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken => .server,
         error.InvalidUrl => .invalid_argument,
         error.EncryptionUnavailable => .no_encryption,
@@ -152,6 +156,7 @@ pub const ClientOptions = extern struct {
     relaxed_durability: bool,
     pickle_key: ?[*]const u8,
     pickle_key_len: usize,
+    request_timeout_ms: u32,
 };
 
 fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Status {
@@ -178,6 +183,7 @@ fn clientNew(options: ?*const ClientOptions, result: ?**Handle) callconv(.c) Sta
         .durability = if (o.relaxed_durability) .normal else .full,
         .pickle_key = if (o.pickle_key) |p| p[0..o.pickle_key_len] else null,
         .media_cache_path = media_cache_path,
+        .request_timeout_ms = if (o.request_timeout_ms == 0) 30_000 else o.request_timeout_ms,
     }) catch |err| {
         if (media_cache_path) |p| gpa.free(p);
         h.threaded.deinit();
@@ -272,6 +278,7 @@ comptime {
     std.lang.assert(@as(u16, @bitCast(What{ .withheld = true })) == 1 << 12);
     std.lang.assert(@as(u16, @bitCast(What{ .checked = true })) == 1 << 13);
     std.lang.assert(@as(u16, @bitCast(What{ .power_levels = true })) == 1 << 14);
+    std.lang.assert(@as(u16, @bitCast(What{ .missing = true })) == 1 << 15);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
@@ -523,6 +530,7 @@ pub const SendState = enum(c_int) { remote = 0, sending = 1, sent = 2, failed = 
 pub const Encryption = enum(c_int) { none = 0, decrypted = 1, missing_session = 2, failed = 3 };
 pub const Failure = enum(c_int) { none = 0, unsupported_algorithm = 1, bad_event = 2, mismatched = 3, bad_message = 4, replayed = 5 };
 pub const Withheld = enum(c_int) { none = 0, blacklisted = 1, unverified = 2, unauthorised = 3, unavailable = 4, no_olm = 5, other = 6 };
+pub const Missing = enum(c_int) { none = 0, unknown_session = 1, sent_before_device = 2, unknown_message_index = 3 };
 pub const Relation = enum(c_int) { none = 0, annotation = 1, replace = 2, thread = 3, reply = 4, other = 5 };
 
 pub const TimelineItem = extern struct {
@@ -547,6 +555,7 @@ pub const TimelineItem = extern struct {
     withheld: Withheld,
     sender_device: String,
     has_sender_device: bool,
+    missing: Missing,
 };
 
 fn timelineLen(room: *const Room) callconv(.c) usize {
@@ -610,6 +619,9 @@ fn timelineItem(room: *const Room, index: usize, result: ?*TimelineItem) callcon
         },
         .sender_device = .ofOptional(e.sender_device),
         .has_sender_device = e.sender_device != null,
+        .missing = switch (e.missing) {
+            inline else => |tag| @field(Missing, @tagName(tag)),
+        },
     });
 }
 
@@ -676,6 +688,21 @@ fn leave(h: *Handle, room: *Room, reason: ?[*:0]const u8) callconv(.c) Status {
 
 fn invite(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
     h.client.invite(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn kick(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.kick(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn ban(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.ban(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn unban(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.unban(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
     return .ok;
 }
 
@@ -935,6 +962,23 @@ pub const Attachment = extern struct {
     thumbnail_content_type: ?[*:0]const u8,
     thumbnail_width: u32,
     thumbnail_height: u32,
+    progress: ?ProgressFn,
+    progress_context: ?*anyopaque,
+};
+
+/// Hears how far an upload went: `sent` of its `total` bytes left for the
+/// server.
+pub const ProgressFn = *const fn (context: ?*anyopaque, sent: u64, total: u64) callconv(.c) void;
+
+/// The context of `Client.sendMediaContext` that passes how far the uploads
+/// went to the caller's function, when it gave one.
+const Progress = struct {
+    function: ?ProgressFn,
+    context: ?*anyopaque,
+
+    pub fn progress(p: Progress, sent: u64, total: u64) void {
+        if (p.function) |f| f(p.context, sent, total);
+    }
 };
 
 fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transaction_id: ?[*:0]const u8, event_id: ?*String) callconv(.c) Status {
@@ -950,7 +994,7 @@ fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transactio
     if (has_thumbnail) thumbnail_source.open(io, a.thumbnail_path, a.thumbnail_data, a.thumbnail_len, &thumbnail_buffer) catch |err| return h.fail(err);
     defer thumbnail_source.close(io);
     const name = optionalSpan(a.filename);
-    const id = h.client.sendMedia(room, .{
+    const id = h.client.sendMediaContext(room, .{
         .kind = switch (a.kind) {
             .image => .image,
             .file => .file,
@@ -972,7 +1016,7 @@ fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transactio
             .width = if (a.thumbnail_width != 0) a.thumbnail_width else null,
             .height = if (a.thumbnail_height != 0) a.thumbnail_height else null,
         } else null,
-    }, .{ .transaction_id = optionalSpan(transaction_id) }) catch |err| return h.fail(err);
+    }, .{ .transaction_id = optionalSpan(transaction_id) }, Progress{ .function = a.progress, .context = a.progress_context }) catch |err| return h.fail(err);
     if (event_id) |p| p.* = .of(id);
     return .ok;
 }
@@ -1034,9 +1078,9 @@ fn setPushRuleActions(h: *Handle, kind: PushRuleKind, rule_id: [*:0]const u8, ac
 
 const Verification = matrix.crypto.Verification;
 
-pub const Trust = enum(c_int) { unverified = 0, cross_signed = 1, verified = 2 };
+pub const Trust = enum(c_int) { unverified = 0, cross_signed = 1, verified = 2, unknown = 3 };
 pub const UserTrust = enum(c_int) { unknown = 0, unverified = 1, verified = 2, changed = 3 };
-pub const IdentityChangeKind = enum(c_int) { master_key_changed = 0, broken_chain = 1 };
+pub const IdentityChangeKind = enum(c_int) { master_key_changed = 0, broken_chain = 1, trust_changed = 2 };
 pub const VerificationState = enum(c_int) {
     requested = 0,
     ready = 1,
@@ -1078,6 +1122,33 @@ fn userTrust(h: *Handle, user_id: [*:0]const u8, result: ?*UserTrust) callconv(.
     out.* = switch (t) {
         inline else => |tag| @field(UserTrust, @tagName(tag)),
     };
+    return .ok;
+}
+
+pub const KeyStatus = extern struct {
+    has_master: bool,
+    has_self_signing: bool,
+    has_user_signing: bool,
+    has_backup_key: bool,
+    is_backing_up: bool,
+};
+
+fn keyStatus(h: *Handle, result: ?*KeyStatus) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    const s = h.client.getKeyStatus() catch |err| return h.fail(err);
+    out.* = .{
+        .has_master = s.has_master,
+        .has_self_signing = s.has_self_signing,
+        .has_user_signing = s.has_user_signing,
+        .has_backup_key = s.has_backup_key,
+        .is_backing_up = s.is_backing_up,
+    };
+    return .ok;
+}
+
+fn countUnbackedKeys(h: *Handle, result: ?*u64) callconv(.c) Status {
+    const out = result orelse return .invalid_argument;
+    out.* = h.client.countUnbackedKeys() catch |err| return h.fail(err);
     return .ok;
 }
 
@@ -1274,6 +1345,8 @@ comptime {
         .{ &enableBackup, "matrix_client_enable_backup" },
         .{ &uploadBackup, "matrix_client_upload_backup" },
         .{ &restoreBackup, "matrix_client_restore_backup" },
+        .{ &keyStatus, "matrix_client_key_status" },
+        .{ &countUnbackedKeys, "matrix_client_count_unbacked_keys" },
     }) |entry| @export(entry[0], .{ .name = entry[1] });
 }
 
@@ -1318,6 +1391,9 @@ comptime {
         .{ &join, "matrix_client_join" },
         .{ &leave, "matrix_client_leave" },
         .{ &invite, "matrix_client_invite" },
+        .{ &kick, "matrix_client_kick" },
+        .{ &ban, "matrix_client_ban" },
+        .{ &unban, "matrix_client_unban" },
         .{ &forget, "matrix_client_forget" },
         .{ &createRoom, "matrix_client_create_room" },
         .{ &download, "matrix_client_download" },

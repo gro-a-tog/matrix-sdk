@@ -54,6 +54,20 @@ limit_next: bool = false,
 /// How many typing notices it took, and the timeout of the latest.
 typing_requests: u32 = 0,
 last_typing_timeout_ms: ?u64 = null,
+/// Whether the connection of the next request ends once its answer has
+/// gone, with nothing in the answer to say so, as a server or a proxy ends
+/// a kept connection that waits longer than it keeps one.
+end_after_next: bool = false,
+/// Whether the next request is read whole and its connection ends with no
+/// answer, as when a kept connection ends as a request crosses its end.
+drop_next: bool = false,
+/// How many connections `end_after_next` and `drop_next` ended.
+ended_connections: std.atomic.Value(u32) = .init(0),
+/// Whether the server reads the head of the next request and nothing more
+/// while `is_holding`, which it sets, stays set, as a server that stops
+/// reading, so that a long body fills the connection and its writes wait.
+hold_next: bool = false,
+is_holding: bool = false,
 
 const Connection = struct {
     stream: Io.net.Stream,
@@ -190,15 +204,57 @@ fn serveConnection(hs: *Homeserver, c: *Connection) void {
         // Read now: once the handler has read a body, std's reader is ready
         // for the next request, even when this one asked to close.
         const keep_alive = request.head.keep_alive;
+        if (hs.take(&hs.drop_next)) {
+            if (request.head.method.requestHasBody()) {
+                var body_buffer: [64]u8 = undefined;
+                const body = request.readerExpectContinue(&body_buffer) catch return;
+                _ = body.discardRemaining() catch return;
+            }
+            return hs.endConnection(c);
+        }
+        if (hs.take(&hs.hold_next)) hs.hold();
+        const end_after = hs.take(&hs.end_after_next);
+        // The target, copied before the body's reading reuses the buffer
+        // that holds the head.
+        var target_buffer: [256]u8 = undefined;
+        const target_len = @min(request.head.target.len, target_buffer.len);
+        @memcpy(target_buffer[0..target_len], request.head.target[0..target_len]);
         hs.handle(&request, &response, &scratch) catch |err| switch (err) {
             error.ConnectionDropped => return,
             else => {
-                std.log.err("fake homeserver: {s} failed: {t}", .{ request.head.target, err });
+                std.log.err("fake homeserver: {s} failed: {t}", .{ target_buffer[0..target_len], err });
                 return;
             },
         };
         if (!keep_alive) return;
+        if (end_after) return hs.endConnection(c);
     }
+}
+
+/// Reads and clears one of the switches that the caller sets with the
+/// world locked.
+fn take(hs: *Homeserver, flag: *bool) bool {
+    hs.mutex.lockUncancelable(hs.io);
+    defer hs.mutex.unlock(hs.io);
+    defer flag.* = false;
+    return flag.*;
+}
+
+/// Waits while `is_holding` stays set, which the caller clears with the
+/// world locked, or until the server stops.
+fn hold(hs: *Homeserver) void {
+    const io = hs.io;
+    hs.mutex.lockUncancelable(io);
+    defer hs.mutex.unlock(io);
+    hs.is_holding = true;
+    while (hs.is_holding and !hs.is_stopping) hs.changed.waitUncancelable(io, &hs.mutex);
+}
+
+/// Ends `c` at once, so that its client sees the end before it next sends,
+/// and counts it.
+fn endConnection(hs: *Homeserver, c: *Connection) void {
+    c.stream.shutdown(hs.io, .both) catch {};
+    _ = hs.ended_connections.fetchAdd(1, .release);
 }
 
 /// The parts of a request's target.
@@ -306,12 +362,18 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     const is_upload = std.mem.eql(u8, path, "/_matrix/media/v3/upload");
 
     // The body, read before the head's strings expire. An upload may be
-    // as large as the media repository's limit.
+    // as large as the media repository's limit, and a larger body is
+    // refused, as Synapse refuses it. A body that ends with its connection
+    // is a client gone.
     var body_buffer: [64]u8 = undefined;
-    const body: []u8 = if (method == .POST or method == .PUT)
-        try (try request.readerExpectContinue(&body_buffer)).allocRemaining(hs.gpa, .limited(if (is_upload) max_upload else 1 << 20))
-    else
-        &.{};
+    const body: []u8 = if (method == .POST or method == .PUT) read: {
+        const reader = request.readerExpectContinue(&body_buffer) catch return error.ConnectionDropped;
+        break :read reader.allocRemaining(hs.gpa, .limited(if (is_upload) max_upload else 1 << 20)) catch |err| switch (err) {
+            error.StreamTooLong => return respondError(request, .payload_too_large, "M_TOO_LARGE", "The request is too large"),
+            error.ReadFailed => return error.ConnectionDropped,
+            error.OutOfMemory => |e| return e,
+        };
+    } else &.{};
     defer hs.gpa.free(body);
 
     response.clearRetainingCapacity();
@@ -368,8 +430,9 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/logout")) {
         hs.mutex.lockUncancelable(io);
-        hs.world.logout(s.token);
+        const done = hs.world.logout(s.token);
         hs.mutex.unlock(io);
+        try done;
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/sync")) return hs.handleSync(request, target, s, response, scratch);
@@ -575,7 +638,9 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
             return respondError(request, .bad_request, "M_BAD_JSON", "An invite names a user_id");
         defer parsed.deinit();
         const user_id = parsed.value.user_id;
-        if (!hs.world.hasUser(user_id)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown user");
+        // A user the server does not know is invited all the same, as
+        // Synapse invites them.
+        if (!isUserId(user_id)) return respondError(request, .bad_request, "M_INVALID_PARAM", "Expected a user id of the form @localpart:domain");
         const theirs = room.membershipOf(user_id) orelse "leave";
         if (std.mem.eql(u8, theirs, "join")) return respondError(request, .forbidden, "M_FORBIDDEN", "The user is already in the room");
         if (std.mem.eql(u8, theirs, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "The user is banned from the room");
@@ -585,6 +650,10 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         }
         return respond(request, "{}", .ok);
     }
+    if (parts.len == 2 and request.head.method == .POST) if (std.meta.stringToEnum(World.Sanction, parts[1])) |action| {
+        try hs.sanction(request, room, session, body, action);
+        return;
+    };
     if (parts.len == 3 and std.mem.eql(u8, parts[1], "typing") and request.head.method == .PUT) {
         if (!std.mem.eql(u8, parts[2], session.user_id)) return respondError(request, .forbidden, "M_FORBIDDEN", "You may set only your own typing");
         const Typing = struct { typing: bool, timeout: ?u64 = null };
@@ -687,8 +756,46 @@ fn handleLeave(hs: *Homeserver, request: *http.Server.Request, session: World.Se
     return respond(request, "{}", .ok);
 }
 
-/// `POST /rooms/{roomId}/forget`: leaves a room the user has left out of
-/// their syncs.
+/// `POST /rooms/{roomId}/kick`, `/ban` and `/unban`, from a member of the
+/// room, which the caller holds locked: the checks of the target's
+/// membership that Synapse makes before the rules of authorization, and
+/// then the power levels, as those rules read them.
+fn sanction(hs: *Homeserver, request: *http.Server.Request, room: *World.Room, session: World.Session, body: []const u8, action: World.Sanction) HandleError!void {
+    const Member = struct { user_id: []const u8, reason: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Member, hs.gpa, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(request, .bad_request, "M_MISSING_PARAM", "Missing params: ['user_id']");
+    defer parsed.deinit();
+    const user_id = parsed.value.user_id;
+    if (!isUserId(user_id)) return respondError(request, .bad_request, "M_INVALID_PARAM", "Expected a user id of the form @localpart:domain");
+    const theirs = room.membershipOf(user_id) orelse "leave";
+    const is_banned = std.mem.eql(u8, theirs, "ban");
+    switch (action) {
+        .unban => if (!is_banned) return respondError(request, .forbidden, "M_BAD_STATE", "Cannot unban user who was not banned"),
+        .kick => {
+            if (is_banned) return respondError(request, .forbidden, "M_BAD_STATE", "Cannot kick user who was banned");
+            if (std.mem.eql(u8, theirs, "leave")) return respondError(request, .forbidden, "M_FORBIDDEN", "The target user is not in the room");
+        },
+        .ban => {},
+    }
+    if (!try room.allowsSanction(hs.gpa, session.user_id, user_id, action)) {
+        return respondError(request, .forbidden, "M_FORBIDDEN", "Your power level is too low");
+    }
+    try hs.world.sanction(room, session.user_id, user_id, action, parsed.value.reason);
+    hs.changed.broadcast(hs.io);
+    return respond(request, "{}", .ok);
+}
+
+/// Whether `s` has the form of a user id, `@localpart:domain`.
+fn isUserId(s: []const u8) bool {
+    if (s.len < 4 or s[0] != '@') return false;
+    const colon = std.mem.findScalar(u8, s, ':') orelse return false;
+    return colon > 1 and colon + 1 < s.len;
+}
+
+/// `POST /rooms/{roomId}/forget`, for a room the user has left. The fake
+/// keeps no record of it: a sync names a room the user left only in the
+/// first sync after the leave, which Synapse sends after a forget too, and
+/// the fake takes no filter with `include_leave`, which would name it again.
 fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.Session, room_id: []const u8) HandleError!void {
     const world = hs.lock();
     defer hs.unlock();
@@ -697,7 +804,6 @@ fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.S
     if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) {
         return respondError(request, .bad_request, "M_UNKNOWN", "Leave the room before you forget it");
     }
-    try world.forget(room, session.user_id);
     return respond(request, "{}", .ok);
 }
 
@@ -780,6 +886,9 @@ fn handleCreateRoom(hs: *Homeserver, request: *http.Server.Request, session: Wor
     options.name = stringField(fields, "name");
     options.topic = stringField(fields, "topic");
     options.is_direct = if (fields.get("is_direct")) |d| d == .bool and d.bool else false;
+    // Synapse 1.167 makes rooms of version 12 unless asked for another,
+    // whose creators outrank every power level.
+    options.room_version = "12";
     if (stringField(fields, "room_version")) |v| {
         const supported = [_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12" };
         for (supported) |known| {
@@ -816,7 +925,7 @@ fn handleCreateRoom(hs: *Homeserver, request: *http.Server.Request, session: Wor
     options.initial_state = state.items;
     const world = hs.lock();
     defer hs.unlock();
-    for (options.invite) |u| if (!world.hasUser(u)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown user");
+    for (options.invite) |u| if (!isUserId(u)) return respondError(request, .bad_request, "M_INVALID_PARAM", "Expected a user id of the form @localpart:domain");
     if (stringField(fields, "room_alias_name")) |name| {
         const alias = try std.fmt.allocPrint(arena, "#{s}:{s}", .{ name, world.server_name });
         if (world.findAlias(alias) != null) return respondError(request, .bad_request, "M_ROOM_IN_USE", "Room alias already taken");

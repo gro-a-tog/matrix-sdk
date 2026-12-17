@@ -72,6 +72,11 @@ curve25519: EncodedKey = undefined,
 ed25519: EncodedKey = undefined,
 /// Whether the server has the device's keys.
 has_uploaded: bool = false,
+/// When the account was made, in milliseconds since the epoch as this
+/// machine's clock read, or null for an account a store kept from before
+/// stores noted it. An event sent before then found no device to share
+/// its room key with.
+account_since_ms: ?i64 = null,
 /// How many one-time keys the server holds for the device, as the latest
 /// sync or upload said, or null before either.
 server_one_time_keys: ?u32 = null,
@@ -420,6 +425,7 @@ fn dropAccount(m: *Machine) void {
     m.user_id = &.{};
     m.device_id = &.{};
     m.has_uploaded = false;
+    m.account_since_ms = null;
 }
 
 /// Frees the Olm sessions and the sessions for sending, which belong to
@@ -562,6 +568,10 @@ pub fn load(m: *Machine, store: *Store, user_id: []const u8, device_id: []const 
         gpa.free(v);
         m.has_uploaded = true;
     }
+    if (try store.getValue(gpa, "olm_since")) |v| {
+        defer gpa.free(v);
+        m.account_since_ms = std.fmt.parseInt(i64, v, 10) catch null;
+    }
 }
 
 fn setAccount(m: *Machine, account: *olm.Account, user_id: []const u8, device_id: []const u8) Allocator.Error!void {
@@ -594,12 +604,16 @@ pub fn ensureAccount(m: *Machine, store: *Store, user_id: []const u8, device_id:
         return err;
     };
     m.clearSessions();
+    const now_ms = Io.Clock.real.now(m.io).toMilliseconds();
+    m.account_since_ms = now_ms;
     // The account belongs to the machine now, and a rollback drops it.
     try store.begin();
     errdefer m.rollback(store);
     try store.deleteCryptoSessions();
     try store.deleteValue("olm_uploaded");
     try store.putValue("olm_device", device_id);
+    var since: [20]u8 = undefined;
+    try store.putValue("olm_since", std.fmt.bufPrint(&since, "{d}", .{now_ms}) catch unreachable);
     try m.saveAccount(store);
     try m.commit(store);
 }
@@ -999,8 +1013,12 @@ fn receivePayload(m: *Machine, store: *Store, sender: []const u8, sender_key: [3
     }
     if (std.mem.eql(u8, event_type, "m.forwarded_room_key")) {
         // A forwarded key is unsigned, so the device takes one only from
-        // its own user's devices.
+        // its own user's devices that it verified, and only for a session
+        // it asked for, as matrix-rust-sdk does: a device that an attacker
+        // added to the account passes on no key of its own making.
         if (!std.mem.eql(u8, sender, m.user_id)) return error.UntrustedForward;
+        const device = (try m.findDevice(store, sender, sender_key)) orelse return error.UntrustedForward;
+        if (try Trust.deviceTrust(m, store, sender, device.device_id) != .verified) return error.UntrustedForward;
         return m.receiveRoomKey(store, sender, sender_key, signing_key, content, true);
     }
     try Trust.noteOlmEvent(m, sender, sender_key, event_type, content);
@@ -1050,6 +1068,7 @@ fn receiveRoomKey(m: *Machine, store: *Store, sender: []const u8, olm_sender_key
     };
     errdefer session.deinit();
     if (!std.mem.eql(u8, &session.id(), &session_id)) return error.SessionIdMismatch;
+    if (is_forwarded and try store.getValue(arena, &keyRequestKey(&canonical_json.encodeKey(session_id))) == null) return error.UnrequestedForward;
     const sender_key = if (is_forwarded) canonical_json.decodeKey(c.sender_key orelse return error.BadEvent) catch return error.BadEvent else olm_sender_key;
     const signing_key = if (is_forwarded) canonical_json.decodeKey(c.sender_claimed_ed25519_key orelse return error.BadEvent) catch return error.BadEvent else olm_signing_key;
     const g = try m.addGroupSession(store, session, .{
@@ -1386,6 +1405,9 @@ pub const Missing = struct {
     session_id: EncodedKey,
     /// Why the sender withheld it, when a notice said.
     withheld: Withheld = .none,
+    /// Whether the device holds the session, from a later message index
+    /// than the event's.
+    has_session: bool = false,
 };
 
 pub const Decryption = union(enum) {
@@ -1475,9 +1497,10 @@ pub fn beginBatch(m: *Machine, room_id: []const u8, events: []const Event) void 
 }
 
 /// What the event at `index` of the batch decrypted to, or null when it
-/// came in the clear. Events are asked for in order; those passed over
-/// are never decrypted, unless they shared a read with one asked for, and
-/// change nothing. A plaintext stays valid until the next batch.
+/// came in the clear or a redaction left nothing of it to decrypt. Events
+/// are asked for in order; those passed over are never decrypted, unless
+/// they shared a read with one asked for, and change nothing. A plaintext
+/// stays valid until the next batch.
 pub fn decryptAt(m: *Machine, store: *Store, index: usize) !?Decryption {
     const b = &m.batch;
     std.lang.assert(index >= b.start and index < b.events.len);
@@ -1510,7 +1533,7 @@ fn readBatch(m: *Machine, store: *Store, from: usize) !void {
     var bytes: usize = 0;
     while (end < b.events.len and count < Batch.max_items) : (end += 1) {
         const e = &b.events[end];
-        if (!e.isEncrypted()) continue;
+        if (!e.hasCiphertext()) continue;
         count += 1;
         // Base64 holds three bytes in four characters, so this is at
         // least what the ciphertext decodes to, padded or not.
@@ -1535,7 +1558,7 @@ const Recent = struct { id: EncodedKey, entry: GroupEntry };
 /// Finds the session of `e`, checks that it may decrypt the event, and
 /// adds the event's message to the batch.
 fn readEvent(m: *Machine, store: *Store, e: *const Event, recent: *?Recent) !Batch.Slot {
-    if (!e.isEncrypted()) return .none;
+    if (!e.hasCiphertext()) return .none;
     const b = &m.batch;
     const c = e.encrypted;
     if (!c.is_megolm) return .{ .failed = .unsupported_algorithm };
@@ -1575,7 +1598,7 @@ fn readEvent(m: *Machine, store: *Store, e: *const Event, recent: *?Recent) !Bat
 fn finishItem(m: *Machine, store: *Store, e: *const Event, g: *GroupSession, decrypted_item: olm.megolm.InboundSession.DecryptError!olm.megolm.InboundSession.Decrypted) !Decryption {
     const room_id = m.batch.room_id;
     const result = decrypted_item catch |err| switch (err) {
-        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).? } },
+        error.UnknownMessageIndex => return .{ .missing_session = .{ .session_id = sessionKey(e.encrypted.session_id).?, .has_session = true } },
         else => return .{ .failed = .bad_message },
     };
     var decrypted: Decrypted = .{ .plaintext = result.plaintext, .type = "", .content = "{}", .sender_device = null };
@@ -1609,20 +1632,35 @@ fn finishItem(m: *Machine, store: *Store, e: *const Event, g: *GroupSession, dec
 /// the user's devices that is up to date, which a change of it will mark.
 fn senderDevice(m: *Machine, store: *Store, g: *GroupSession) !SenderDevice {
     if (g.checked_generation == m.device_generation) return g.sender_device;
-    const user = try m.getUser(store, g.sender_user);
-    // A forwarded session names the keys its sender claimed, which no Olm
-    // session proved, so it is never from a known device.
-    const found: Claim = if (g.is_imported) .unknown else findSender(user, g.sender_key, g.signing_key, null);
-    if (found == .unknown and !g.is_imported and !(user.is_tracked and !user.is_outdated)) try m.addQuery(g.sender_user);
-    const device: SenderDevice = switch (found) {
-        .unknown => .unknown,
-        .forged => .forged,
-        .known => |d| .{ .known = try m.gpa.dupe(u8, d.device_id) },
+    const device: SenderDevice = if (!g.is_imported and m.isOwnSession(g)) own: {
+        // This device is not among its user's devices, so a session of
+        // its own names it by the keys of its own account.
+        break :own .{ .known = try m.gpa.dupe(u8, m.device_id) };
+    } else other: {
+        const user = try m.getUser(store, g.sender_user);
+        // A forwarded session names the keys its sender claimed, which no
+        // Olm session proved, so it is never from a known device.
+        const found: Claim = if (g.is_imported) .unknown else findSender(user, g.sender_key, g.signing_key, null);
+        if (found == .unknown and !g.is_imported and !(user.is_tracked and !user.is_outdated)) try m.addQuery(g.sender_user);
+        break :other switch (found) {
+            .unknown => .unknown,
+            .forged => .forged,
+            .known => |d| .{ .known = try m.gpa.dupe(u8, d.device_id) },
+        };
     };
     if (g.sender_device == .known) m.gpa.free(g.sender_device.known);
     g.sender_device = device;
     g.checked_generation = m.device_generation;
     return device;
+}
+
+/// Whether this device made `g`: its user and both of its keys are this
+/// device's own.
+fn isOwnSession(m: *const Machine, g: *const GroupSession) bool {
+    const keys = m.account.?.identityKeys();
+    return std.mem.eql(u8, g.sender_user, m.user_id) and
+        std.mem.eql(u8, &g.sender_key, &keys.curve25519) and
+        std.mem.eql(u8, &g.signing_key, &keys.ed25519);
 }
 
 /// The device that shared the Megolm session `session_id`, as the devices
@@ -1660,6 +1698,49 @@ fn readPlaintext(r: *json.Reader, d: *Decrypted, room_id: *?[]const u8) json.Err
             room_id.* = try r.optionalString();
         } else try r.skip();
     }
+}
+
+// Room key requests.
+
+const key_request_prefix = "key_request:";
+
+/// The store's key of this device's request for the room key of a
+/// session, whose value is the request's id.
+pub const KeyRequestKey = [key_request_prefix.len + @sizeOf(EncodedKey)]u8;
+
+/// The store's key of the request for the session `session_id`, as
+/// `trust.zig` keys its requests for secrets.
+pub fn keyRequestKey(session_id: *const EncodedKey) KeyRequestKey {
+    var key: KeyRequestKey = undefined;
+    @memcpy(key[0..key_request_prefix.len], key_request_prefix);
+    @memcpy(key[key_request_prefix.len..], session_id);
+    return key;
+}
+
+/// Writes the content of an `m.forwarded_room_key` that passes on the
+/// session `session_id` of `room_id`, exported at the first index the
+/// device knows, and returns whether the device had one to pass on. It
+/// passes on only a session it trusts: one it made, or one that came over
+/// Olm from a device it knows by the keys the session names. A session
+/// that came forwarded or from a backup, whose sender no Olm session
+/// proved, it keeps to itself.
+pub fn writeForwardedKey(m: *Machine, store: *Store, w: *Writer, room_id: []const u8, session_id: *const EncodedKey) !bool {
+    const g = (try m.getGroupSession(store, session_id)) orelse return false;
+    if (!std.mem.eql(u8, g.room_id, room_id) or g.is_imported) return false;
+    if (try m.senderDevice(store, g) != .known) return false;
+    var exported = g.session.exportAt(g.session.firstKnownIndex()) catch unreachable;
+    defer std.crypto.secureZero(u8, &exported);
+    var encoded: [olm.base64.encodedLength(olm.megolm.InboundSession.export_length)]u8 = undefined;
+    defer std.crypto.secureZero(u8, &encoded);
+    try w.writeAll("{\"algorithm\":\"" ++ megolm_algorithm ++ "\",\"forwarding_curve25519_key_chain\":[],\"room_id\":");
+    try json.writeString(w, room_id);
+    try w.print(",\"sender_claimed_ed25519_key\":\"{s}\",\"sender_key\":\"{s}\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}}", .{
+        &canonical_json.encodeKey(g.signing_key),
+        &canonical_json.encodeKey(g.sender_key),
+        session_id,
+        olm.base64.encode(&encoded, &exported),
+    });
+    return true;
 }
 
 // Withheld keys.
@@ -1782,25 +1863,27 @@ pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !voi
 }
 
 /// Marks the device lists of the users a sync names in
-/// `device_lists.changed` or `left` as out of date, when the client
-/// follows them, and puts among `queries` those from whom a room key
+/// `device_lists.changed` or `left` as out of date, and puts among
+/// `queries` those the client follows, whose trust it notes first so that
+/// the answer can tell whether it changed, and those from whom a room key
 /// waits for its check, since the change may be the device it came from.
+/// A list already out of date, as a new member's is, holds no trust that
+/// an answer could change: it waits, as before, for the query the client
+/// makes when it needs the devices. So does a user named twice, whose list
+/// the first name put out of date.
 pub fn markChanged(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
-        if (try store.hasUnchecked(user_id)) {
-            const user = try m.getUser(store, user_id);
-            if (user.is_tracked and !user.is_outdated) try store.putTrackedUser(user_id, true);
-            user.is_outdated = true;
-            try m.addQuery(user_id);
-            continue;
-        }
+        const has_unchecked = try store.hasUnchecked(user_id);
         const user = if (m.users.get(user_id)) |u| u else blk: {
-            if (try store.getTrackedUser(user_id) == null) continue;
+            if (!has_unchecked and try store.getTrackedUser(user_id) == null) continue;
             break :blk try m.getUser(store, user_id);
         };
-        if (!user.is_tracked or user.is_outdated) continue;
+        if (user.is_tracked and !user.is_outdated) {
+            try Trust.watchTrust(m, store, user_id);
+            try store.putTrackedUser(user_id, true);
+        } else if (!has_unchecked) continue;
         user.is_outdated = true;
-        try store.putTrackedUser(user_id, true);
+        try m.addQuery(user_id);
     }
 }
 
@@ -1896,7 +1979,13 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
         if (user.findDevice(device_id)) |old| {
             if (!std.mem.eql(u8, &old.ed25519, &ed25519)) continue;
         }
-        if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) continue;
+        // This device stays out of its user's devices, but whether the
+        // self-signing key signed it counts as for any other, when the
+        // server names its own key.
+        if (std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id)) {
+            if (std.mem.eql(u8, &ed25519, &m.account.?.identityKeys().ed25519)) try Trust.noteDevice(m, user_id, device_id, ed25519, object);
+            continue;
+        }
         try Trust.noteDevice(m, user_id, device_id, ed25519, object);
         try fresh.ensureUnusedCapacity(gpa, 1);
         fresh.appendAssumeCapacity(.{ .device_id = try gpa.dupe(u8, device_id), .curve25519 = curve25519, .ed25519 = ed25519 });
@@ -1909,6 +1998,7 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
     }
     std.mem.swap(std.ArrayList(Device), &user.devices, &fresh);
     m.device_generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) m.trust.own_generation +%= 1;
     user.is_outdated = false;
     if (user.is_tracked) try store.putTrackedUser(user_id, false);
 }
