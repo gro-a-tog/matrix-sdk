@@ -101,12 +101,17 @@ never stops it, and each run makes users of its own.
     matrix rooms
     matrix timeline '!garden:fake.local' 20
     matrix send '!garden:fake.local' 'hello'
+    printf '%s\n' "$PASSPHRASE" | matrix secrets enable --passphrase
+    printf '%s\n' "$RECOVERY_KEY" | matrix secrets open
+    printf '%s\n' "$PASSPHRASE" | matrix secrets open --passphrase
 
 `login` reads the password from the terminal, with its echo off, or from
 stdin, and refuses it as an argument, where any process on the machine
-could read it. `tests/cli/transcript.sh` runs these against the fake
-homeserver, and `tests/cli/password.sh` checks that the password stays
-out of the arguments.
+could read it. `cross-signing --password` reads the password the same
+way, and `secrets` the passphrase and the recovery key: `--passphrase`
+takes no value and says which secret comes. `tests/cli/transcript.sh`
+runs these against the fake homeserver, and `tests/cli/password.sh` and
+`tests/cli/secrets.sh` check that the secrets stay out of the arguments.
 
 ## Benchmark
 

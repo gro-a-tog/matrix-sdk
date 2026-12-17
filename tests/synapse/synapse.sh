@@ -15,6 +15,7 @@
 #   tests/synapse/synapse.sh start                   makes the data at the first start, starts the server and waits until it answers
 #   tests/synapse/synapse.sh register NAME PASSWORD  makes a user; one that exists is left as it is
 #   tests/synapse/synapse.sh url                     prints the server's address
+#   tests/synapse/synapse.sh prune MINUTES [PREFIX...]  deletes the devices that no request has used for MINUTES, of every user or of those whose names start with a PREFIX
 #   tests/synapse/synapse.sh status                  prints whether it runs, and its version
 #   tests/synapse/synapse.sh logs                    prints its log
 #   tests/synapse/synapse.sh stop                    stops it and keeps its data
@@ -24,6 +25,14 @@
 # as `media-alice`, and none resets the server while another may use it.
 # The passwords are for this server alone, which only this machine
 # reaches.
+#
+# A test that signs in again leaves its old device on the server, and
+# everyone who writes to that user then encrypts for it. A test signs out
+# the devices it leaves, and `prune` deletes what one left anyway. It
+# deletes a device with its keys through Synapse's admin API, as an admin
+# that it registers with the server's shared secret, whose token it keeps
+# in the data directory. A device that a running client syncs with is
+# used every 30 seconds, so a prune of 30 minutes or more leaves it alone.
 #
 # The image is pinned by its digest: Synapse 1.167.1, pulled on
 # 2026-12-17. Synapse is a test server here, outside matrix-sdk and the
@@ -117,6 +126,68 @@ register)
         exit 1
     fi
     ;;
+prune)
+    [ $# -ge 2 ] || { echo "usage: synapse.sh prune MINUTES [PREFIX...]" >&2; exit 2; }
+    isRunning || { echo "synapse.sh: the server is not running; run synapse.sh start" >&2; exit 1; }
+    minutes=$2
+    shift 2
+    python3 -I - "$url" "$data" "$minutes" "$@" <<'EOF'
+import hashlib, hmac, json, os, re, secrets, sys, time, urllib.error, urllib.parse, urllib.request
+
+url, data, minutes, prefixes = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4:]
+token_path = os.path.join(data, "admin-token")
+
+def call(method, path, body=None, token=None):
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    payload = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(url + path, data=payload, method=method, headers=headers)
+    with urllib.request.urlopen(request) as response:
+        return json.load(response)
+
+def adminToken():
+    if os.path.exists(token_path):
+        token = open(token_path).read().strip()
+        try:
+            call("GET", "/_matrix/client/v3/account/whoami", token=token)
+            return token
+        except urllib.error.HTTPError:
+            pass
+    config = open(os.path.join(data, "homeserver.yaml")).read()
+    secret = re.search(r"^registration_shared_secret:\s*(.+)$", config, re.M).group(1).strip().strip("'\"")
+    nonce = call("GET", "/_synapse/admin/v1/register")["nonce"]
+    user = "synapse-sh-admin-" + secrets.token_hex(4)
+    password = secrets.token_urlsafe(24)
+    mac = hmac.new(secret.encode(), digestmod=hashlib.sha1)
+    mac.update(b"\x00".join(part.encode() for part in (nonce, user, password, "admin")))
+    answer = call("POST", "/_synapse/admin/v1/register", {
+        "nonce": nonce, "username": user, "password": password, "admin": True, "mac": mac.hexdigest(),
+    })
+    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(answer["access_token"])
+    return answer["access_token"]
+
+token = adminToken()
+cutoff = (time.time() - minutes * 60) * 1000
+users = call("GET", "/_synapse/admin/v2/users?from=0&limit=10000&guests=false&deactivated=false", token=token)["users"]
+total = 0
+for user in users:
+    name = user["name"]
+    local = name[1:].split(":", 1)[0]
+    if user.get("admin") or (prefixes and not any(local.startswith(p) for p in prefixes)):
+        continue
+    quoted = urllib.parse.quote(name, safe="")
+    devices = call("GET", f"/_synapse/admin/v2/users/{quoted}/devices", token=token)["devices"]
+    idle = [d["device_id"] for d in devices if (d.get("last_seen_ts") or 0) < cutoff]
+    if idle:
+        call("POST", f"/_synapse/admin/v2/users/{quoted}/delete_devices", {"devices": idle}, token=token)
+        print(f"synapse.sh: deleted {len(idle)} of {len(devices)} devices of {name}")
+        total += len(idle)
+print(f"synapse.sh: deleted {total} devices unused for {minutes} minutes")
+EOF
+    ;;
 url)
     echo "$url"
     ;;
@@ -143,7 +214,7 @@ reset)
     echo "synapse.sh: stopped and deleted $data"
     ;;
 *)
-    echo "usage: synapse.sh start | register NAME PASSWORD | url | status | logs | stop | reset" >&2
+    echo "usage: synapse.sh start | register NAME PASSWORD | prune MINUTES [PREFIX...] | url | status | logs | stop | reset" >&2
     exit 2
     ;;
 esac

@@ -6,15 +6,22 @@
 //!     matrix trust USER
 //!     matrix verify USER [DEVICE] [--room ROOM]
 //!     matrix verify --wait
-//!     matrix secrets enable [PASSPHRASE]
-//!     matrix secrets open RECOVERY_KEY
-//!     matrix secrets open --passphrase PASSPHRASE
+//!     matrix secrets enable [--passphrase]
+//!     matrix secrets open [--passphrase]
 //!     matrix backup enable | upload | restore
 //!
 //! `cross-signing` makes the user's cross-signing keys, with the password
 //! for a server that asks for it, which `--password` reads from the
-//! terminal or stdin, as `login` does (`password.zig`). `trust` asks the server for the user's
-//! keys and prints the user's trust, master key and devices. `verify`
+//! terminal or stdin, as `login` does (`secret.zig`). `secrets enable`
+//! makes secret storage and prints its recovery key, and with
+//! `--passphrase` reads a passphrase that opens it too. `secrets open`
+//! reads the recovery key, or with `--passphrase` the passphrase, and
+//! opens it. Each secret comes from the terminal or stdin, as in
+//! `printf '%s\n' "$RECOVERY_KEY" | matrix secrets open`, and never from
+//! the arguments, where any process on the machine could read it; an old
+//! invocation that passes it there fails, saying so. `trust` asks the
+//! server for the user's keys and prints the user's trust, master key and
+//! devices. `verify`
 //! asks USER to verify by emoji, one device or every device, or in ROOM;
 //! with `--wait` it waits for another device's request and accepts it.
 //! Either way it prints the seven emoji and the decimal form once both
@@ -31,9 +38,40 @@ const std = @import("std");
 const matrix = @import("matrix");
 const Client = matrix.Client;
 const Verification = matrix.crypto.Verification;
-const password_ = @import("password.zig");
+const secret = @import("secret.zig");
 
 pub const Command = enum { @"cross-signing", trust, verify, secrets, backup };
+
+/// `secrets enable [--passphrase]` and `secrets open [--passphrase]`. A
+/// secret where an invocation from before passed it among the arguments
+/// fails with the error that names it, `PassphraseArgument` or
+/// `RecoveryKeyArgument`, for `main` to say how to give it now.
+fn secrets(client: *Client, args: []const [:0]const u8, out: *std.Io.Writer) !void {
+    if (args.len == 0 or args.len > 3) return error.Usage;
+    const is_enable = std.mem.eql(u8, args[0], "enable");
+    if (!is_enable and !std.mem.eql(u8, args[0], "open")) return error.Usage;
+    const flags = args[1..];
+    const asks_passphrase = flags.len != 0 and std.mem.eql(u8, flags[0], "--passphrase");
+    if (asks_passphrase and flags.len == 2) return error.PassphraseArgument;
+    if (!asks_passphrase and flags.len == 1 and !std.mem.startsWith(u8, flags[0], "--")) {
+        return if (is_enable) error.PassphraseArgument else error.RecoveryKeyArgument;
+    }
+    if (flags.len != @intFromBool(asks_passphrase)) return error.Usage;
+    if (is_enable) {
+        var passphrase: ?secret.Secret = if (asks_passphrase) try secret.read(client.gpa, client.io, "passphrase: ") else null;
+        defer if (passphrase) |*p| p.deinit(client.gpa);
+        var key = try client.enableSecretStorage(.{ .passphrase = if (passphrase) |p| p.text else null });
+        defer std.crypto.secureZero(u8, &key.buffer);
+        // `main` zeroes the copy that the writer's buffer keeps.
+        try out.print("recovery key: {s}\n", .{key.text()});
+        return;
+    }
+    var unlock = try secret.read(client.gpa, client.io, if (asks_passphrase) "passphrase: " else "recovery key: ");
+    defer unlock.deinit(client.gpa);
+    try client.openSecretStorage(if (asks_passphrase) .{ .passphrase = unlock.text } else .{ .recovery_key = unlock.text });
+    try out.writeAll("opened secret storage\n");
+    try printTrust(client, client.user_id.?, out);
+}
 
 /// How long `verify` syncs before it gives up.
 const verify_timeout_ms = 120_000;
@@ -46,7 +84,7 @@ pub fn run(client: *Client, command: Command, args: []const [:0]const u8, out: *
             if (args.len == 1 and !asks_password) {
                 return if (std.mem.startsWith(u8, args[0], "--")) error.Usage else error.PasswordArgument;
             }
-            var password: ?password_.Password = if (asks_password) try password_.read(client.gpa, client.io, "password: ") else null;
+            var password: ?secret.Secret = if (asks_password) try secret.read(client.gpa, client.io, "password: ") else null;
             defer if (password) |*p| p.deinit(client.gpa);
             try client.bootstrapCrossSigning(.{ .password = if (password) |p| p.text else null });
             const user_id = client.user_id.?;
@@ -58,21 +96,7 @@ pub fn run(client: *Client, command: Command, args: []const [:0]const u8, out: *
             try printTrust(client, args[0], out);
         },
         .verify => try verify(client, args, out),
-        .secrets => {
-            if (args.len == 0) return error.Usage;
-            if (std.mem.eql(u8, args[0], "enable") and args.len <= 2) {
-                const key = try client.enableSecretStorage(.{ .passphrase = if (args.len == 2) args[1] else null });
-                try out.print("recovery key: {s}\n", .{key.text()});
-            } else if (std.mem.eql(u8, args[0], "open") and args.len == 2) {
-                try client.openSecretStorage(.{ .recovery_key = args[1] });
-                try out.writeAll("opened secret storage\n");
-                try printTrust(client, client.user_id.?, out);
-            } else if (std.mem.eql(u8, args[0], "open") and args.len == 3 and std.mem.eql(u8, args[1], "--passphrase")) {
-                try client.openSecretStorage(.{ .passphrase = args[2] });
-                try out.writeAll("opened secret storage\n");
-                try printTrust(client, client.user_id.?, out);
-            } else return error.Usage;
-        },
+        .secrets => try secrets(client, args, out),
         .backup => {
             if (args.len != 1) return error.Usage;
             if (std.mem.eql(u8, args[0], "enable")) {
