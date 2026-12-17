@@ -10,7 +10,9 @@
 # no run meets the rooms and devices of another. Other lanes use the same
 # server at the same time, so this script never stops or resets it. The
 # stores of the devices the driver makes go in a directory that is
-# deleted after.
+# deleted after. The driver signs out each device it made as each part
+# ends, and the script then deletes the devices of every sdk- user that
+# no request used for ten minutes, which a run that stopped short left.
 #
 # OPTIMIZE names the build mode of the driver, ReleaseSafe by default,
 # in which a passphrase's 500,000 rounds of PBKDF2 take a second and not
@@ -29,5 +31,8 @@ zig build synapse -Doptimize="${OPTIMIZE:-ReleaseSafe}"
 
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
+status=0
 ./zig-out/bin/matrix-synapse-driver "$(sh "$synapse" url)" \
-    "@sdk-alice-$run:localhost" "@sdk-bob-$run:localhost" "$password" "$dir"
+    "@sdk-alice-$run:localhost" "@sdk-bob-$run:localhost" "$password" "$dir" || status=$?
+sh "$synapse" prune 10 sdk-
+exit "$status"

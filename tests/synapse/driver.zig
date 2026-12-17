@@ -82,6 +82,7 @@ pub fn main(init: std.process.Init) !void {
         .{ "trust", trustPart },
         .{ "media", media },
     }) |part| d.run(part[0], part[1]);
+    try d.out.print("signed out the {d} devices the run made\n", .{d.signed_out});
     try d.out.print("{d} steps passed, {d} failed\n", .{ d.passed, d.failed });
     try d.out.flush();
     if (d.failed != 0) std.process.exit(1);
@@ -110,6 +111,8 @@ const Driver = struct {
     device_count: usize = 0,
     /// How many stores the run named, for their files' names.
     store_count: u32 = 0,
+    /// How many devices the run signed out as its parts ended.
+    signed_out: u32 = 0,
 
     fn deinit(d: *Driver) void {
         d.closeDevices();
@@ -119,7 +122,7 @@ const Driver = struct {
     fn run(d: *Driver, name: []const u8, part: fn (*Driver) anyerror!void) void {
         d.part = name;
         defer {
-            d.closeDevices();
+            d.signOutDevices();
             _ = d.arena.reset(.retain_capacity);
         }
         part(d) catch |err| return d.fail(err);
@@ -217,6 +220,25 @@ const Driver = struct {
             if (i != d.device_count) c.* = d.devices[d.device_count];
             return err;
         };
+    }
+
+    /// Signs out each device of the part that is still signed in, so that
+    /// the run leaves none on the server for others to encrypt to, and
+    /// closes them. A session that a step ended through another client of
+    /// the same device is refused, and was signed out already.
+    fn signOutDevices(d: *Driver) void {
+        for (d.devices[0..d.device_count]) |*c| {
+            if (!c.isLoggedIn()) continue;
+            c.logout() catch |err| switch (err) {
+                error.Unauthorized => continue,
+                else => {
+                    d.out.print("      could not sign out {s} {s}: {t}\n", .{ c.user_id.?, c.device_id.?, err }) catch {};
+                    continue;
+                },
+            };
+            d.signed_out += 1;
+        }
+        d.closeDevices();
     }
 
     fn closeDevices(d: *Driver) void {
