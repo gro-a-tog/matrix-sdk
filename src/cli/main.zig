@@ -1,7 +1,7 @@
 //! A small Matrix client on the command line. It keeps its session and
 //! rooms in a store file, so each command is one run of the program:
 //!
-//!     matrix [--store PATH] [--homeserver URL] [--pickle-key-file PATH] login USER PASSWORD
+//!     matrix [--store PATH] [--homeserver URL] [--pickle-key-file PATH] login USER
 //!     matrix [--store PATH] sync [--timeout MS]
 //!     matrix [--store PATH] rooms
 //!     matrix [--store PATH] timeline ROOM [COUNT]
@@ -10,6 +10,13 @@
 //!
 //! and the commands of trust that `trust.zig` describes: `cross-signing`,
 //! `trust`, `verify`, `secrets` and `backup`.
+//!
+//! `login` reads the password from the terminal, with its echo off, or
+//! from stdin up to the first line feed, as in
+//! `printf '%s\n' "$PASSWORD" | matrix login USER`, and never from the
+//! arguments, where any process on the machine could read it
+//! (`password.zig`). An old invocation that passes it there fails, saying
+//! so.
 //!
 //! The store is `matrix.db` unless `--store` names another. `rooms` reads
 //! the store alone and sends no request. `timeline` prints the newest
@@ -27,6 +34,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 const trust = @import("trust.zig");
+const password_ = @import("password.zig");
 
 const Command = enum { login, sync, rooms, timeline, send, logout };
 
@@ -65,6 +73,7 @@ pub fn main(init: std.process.Init) !void {
     result catch |err| {
         out.flush() catch {};
         if (err == error.Usage) usage(args[0]);
+        if (err == error.PasswordArgument) refusePasswordArgument(args[0], args[i]);
         if (client.diagnostics.status != 0) {
             std.process.fatal("{s} failed: {t} ({f})", .{ args[i], err, client.diagnostics });
         }
@@ -75,8 +84,11 @@ pub fn main(init: std.process.Init) !void {
 fn run(client: *matrix.Client, command: Command, args: []const [:0]const u8, out: *std.Io.Writer) !void {
     switch (command) {
         .login => {
-            if (args.len != 2) return error.Usage;
-            try client.login(.{ .user = args[0], .password = args[1] });
+            if (args.len == 2) return error.PasswordArgument;
+            if (args.len != 1) return error.Usage;
+            var password = try password_.read(client.gpa, client.io, "password: ");
+            defer password.deinit(client.gpa);
+            try client.login(.{ .user = args[0], .password = password.text });
             try out.print("logged in as {s}, device {s}\n", .{ client.user_id.?, client.device_id.? });
         },
         .sync => {
@@ -151,11 +163,23 @@ fn printEntry(out: *std.Io.Writer, e: matrix.room.Timeline.Entry) !void {
     try out.print("({s})\n", .{e.type});
 }
 
+/// Refuses a password among the arguments of `command`, as an invocation
+/// from before the password came from the terminal or stdin passes it,
+/// and says how to give it now.
+fn refusePasswordArgument(argv0: []const u8, command: []const u8) noreturn {
+    const how = if (std.mem.eql(u8, command, "login")) "login USER" else "cross-signing --password";
+    std.process.fatal(
+        \\{s} takes no password among its arguments, where any process on the machine could read it.
+        \\Type it when asked, or pipe it on stdin, as in
+        \\  printf '%s\n' "$PASSWORD" | {s} {s}
+    , .{ command, argv0, how });
+}
+
 fn usage(argv0: []const u8) noreturn {
     std.process.fatal(
         \\usage: {s} [--store PATH] [--homeserver URL] [--pickle-key-file PATH] COMMAND
-        \\  login USER PASSWORD | sync [--timeout MS] | rooms | timeline ROOM [COUNT] | send ROOM TEXT | logout
-        \\  cross-signing [PASSWORD] | trust USER | verify USER [DEVICE] [--room ROOM] | verify --wait
+        \\  login USER | sync [--timeout MS] | rooms | timeline ROOM [COUNT] | send ROOM TEXT | logout
+        \\  cross-signing [--password] | trust USER | verify USER [DEVICE] [--room ROOM] | verify --wait
         \\  secrets enable [PASSPHRASE] | secrets open RECOVERY_KEY | secrets open --passphrase PASSPHRASE
         \\  backup enable | backup upload | backup restore
     , .{argv0});

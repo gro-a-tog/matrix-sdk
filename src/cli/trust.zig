@@ -2,7 +2,7 @@
 //! of users and devices, verification by emoji, secret storage and key
 //! backup.
 //!
-//!     matrix cross-signing [PASSWORD]
+//!     matrix cross-signing [--password]
 //!     matrix trust USER
 //!     matrix verify USER [DEVICE] [--room ROOM]
 //!     matrix verify --wait
@@ -12,7 +12,8 @@
 //!     matrix backup enable | upload | restore
 //!
 //! `cross-signing` makes the user's cross-signing keys, with the password
-//! for a server that asks for it. `trust` asks the server for the user's
+//! for a server that asks for it, which `--password` reads from the
+//! terminal or stdin, as `login` does (`password.zig`). `trust` asks the server for the user's
 //! keys and prints the user's trust, master key and devices. `verify`
 //! asks USER to verify by emoji, one device or every device, or in ROOM;
 //! with `--wait` it waits for another device's request and accepts it.
@@ -30,6 +31,7 @@ const std = @import("std");
 const matrix = @import("matrix");
 const Client = matrix.Client;
 const Verification = matrix.crypto.Verification;
+const password_ = @import("password.zig");
 
 pub const Command = enum { @"cross-signing", trust, verify, secrets, backup };
 
@@ -40,7 +42,13 @@ pub fn run(client: *Client, command: Command, args: []const [:0]const u8, out: *
     switch (command) {
         .@"cross-signing" => {
             if (args.len > 1) return error.Usage;
-            try client.bootstrapCrossSigning(.{ .password = if (args.len == 1) args[0] else null });
+            const asks_password = args.len == 1 and std.mem.eql(u8, args[0], "--password");
+            if (args.len == 1 and !asks_password) {
+                return if (std.mem.startsWith(u8, args[0], "--")) error.Usage else error.PasswordArgument;
+            }
+            var password: ?password_.Password = if (asks_password) try password_.read(client.gpa, client.io, "password: ") else null;
+            defer if (password) |*p| p.deinit(client.gpa);
+            try client.bootstrapCrossSigning(.{ .password = if (password) |p| p.text else null });
             const user_id = client.user_id.?;
             const master = (try client.masterKey(user_id)) orelse return error.NoIdentity;
             try out.print("made the cross-signing keys of {s}, master key {s}\n", .{ user_id, &encodeKey(master) });

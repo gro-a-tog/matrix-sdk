@@ -1078,7 +1078,8 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
 /// account data of the type to its body. `GET /_fake/backup-count?user=ID`
 /// counts the room keys of the user's current key backup.
 /// `POST /_fake/limit-next` answers the next request that has an access
-/// token with 429 `M_LIMIT_EXCEEDED`.
+/// token with 429 `M_LIMIT_EXCEEDED`. `POST /_fake/require-password` makes
+/// an upload of cross-signing keys ask for the user's password.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8, body: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/event")) {
@@ -1129,6 +1130,12 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         _ = hs.lock();
         defer hs.unlock();
         hs.limit_next = true;
+        return respond(request, "{}", .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/require-password")) {
+        const world = hs.lock();
+        defer hs.unlock();
+        world.trust.is_password_required = true;
         return respond(request, "{}", .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/drop-next-sync")) {

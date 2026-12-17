@@ -69,13 +69,17 @@ rooms. The tests start it in their own process.
 
 ## The command-line client
 
-    matrix --homeserver http://127.0.0.1:PORT login alice wonderland
+    printf 'wonderland\n' | matrix --homeserver http://127.0.0.1:PORT login alice
     matrix sync
     matrix rooms
     matrix timeline '!garden:fake.local' 20
     matrix send '!garden:fake.local' 'hello'
 
-`tests/cli/transcript.sh` runs these against the fake homeserver.
+`login` reads the password from the terminal, with its echo off, or from
+stdin, and refuses it as an argument, where any process on the machine
+could read it. `tests/cli/transcript.sh` runs these against the fake
+homeserver, and `tests/cli/password.sh` checks that the password stays
+out of the arguments.
 
 ## Benchmark
 

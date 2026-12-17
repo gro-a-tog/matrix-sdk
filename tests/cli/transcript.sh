@@ -4,7 +4,8 @@
 # timeline, a send, the sync that brings its echo, an encrypted room, and
 # logout; then bob and alice as devices with pickle keys, one from a file
 # and one from the environment, sending and decrypting in the encrypted
-# room. Run it from the repository's root; any arguments go to
+# room. Each login reads its password from stdin, where no other process
+# sees it. Run it from the repository's root; any arguments go to
 # `zig build`. The stores go to a fresh directory under .zig-cache.
 set -u
 zig build "$@" || exit 1
@@ -23,7 +24,7 @@ step() {
     status=$?
     [ "$status" -eq 0 ] || echo "(exit $status)"
 }
-step --homeserver "$url" login alice wonderland
+printf 'wonderland\n' | step --homeserver "$url" login alice
 step sync
 step rooms
 step timeline '!garden:fake.local' 8
@@ -48,9 +49,9 @@ alice() {
     status=$?
     [ "$status" -eq 0 ] || echo "(exit $status)"
 }
-bob --homeserver "$url" login bob builder
+printf 'builder\n' | bob --homeserver "$url" login bob
 bob sync
-alice --homeserver "$url" login alice wonderland
+printf 'wonderland\n' | alice --homeserver "$url" login alice
 alice sync
 alice send '!vault:fake.local' 'a secret from the command line'
 bob sync
