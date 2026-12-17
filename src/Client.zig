@@ -50,6 +50,7 @@ const Machine = @import("crypto/Machine.zig");
 const Trust = @import("crypto/Trust.zig");
 const trust = @import("trust.zig");
 const membership_ = @import("room/membership.zig");
+const profile_ = @import("profile.zig");
 const PowerLevels = @import("room/PowerLevels.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 const push = @import("push/root.zig");
@@ -93,6 +94,9 @@ must_reevaluate: bool = false,
 /// The JSON of the state events that `getPowerLevels` reads from the
 /// store, apart from `stored_json`, which a sync may be using.
 levels_json: std.ArrayList(u8) = .empty,
+/// The user's own display name and avatar, from the newest of a profile
+/// call and the user's own joins, kept in the store.
+profile: profile_.OwnProfile = .{},
 /// The files downloaded, on disk.
 media_cache: media.Cache,
 /// Whether the server lacks the authenticated media API of v1.11, as a
@@ -357,6 +361,7 @@ fn deinitMemory(client: *Client) void {
     if (client.crypto) |*m| m.deinit();
     if (client.push_rules) |*rules| rules.deinit();
     client.levels_json.deinit(gpa);
+    client.profile.deinit(gpa);
     client.media_cache.deinit();
     gpa.free(client.filter);
     gpa.free(client.decompress_buffer);
@@ -411,6 +416,7 @@ fn loadSession(client: *Client) InitError!void {
             _ = try Room.putAccountData(v.client.gpa, &v.client.account_data, event_type, content);
         }
     }{ .client = client });
+    try profile_.loadOwnProfile(client);
 }
 
 fn loadRooms(client: *Client) InitError!void {
@@ -953,6 +959,7 @@ pub fn logout(client: *Client) !void {
     errdefer client.rollback();
     try client.store.deleteValue("access_token");
     try client.store.deleteValue("device_id");
+    try profile_.forgetOwnProfile(client);
     try client.commit();
     client.clearSession();
 }
@@ -1002,8 +1009,14 @@ pub const invite = membership_.invite;
 pub const forget = membership_.forget;
 pub const createRoom = membership_.createRoom;
 
+// Profiles, whose request is in `profile.zig`.
+
+pub const Profile = profile_.Profile;
+pub const fetchProfile = profile_.fetchProfile;
+
 test {
     _ = membership_;
+    _ = profile_;
 }
 
 // Sync.
@@ -1045,6 +1058,7 @@ fn processSync(client: *Client) !*const Changes {
     client.changes.rooms.clearRetainingCapacity();
     client.changes.has_account_data = false;
     client.changes.has_verifications = false;
+    client.changes.has_profile = false;
     client.changes.is_initial = !client.has_next_batch;
     if (client.crypto) |*m| m.trust.sync_now_ms = Trust.nowMs(m);
     client.has_evaluated = false;
@@ -1641,11 +1655,18 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     const state_key = e.state_key orelse return;
     const t = e.type;
     if (std.mem.eql(u8, t, "m.room.member")) {
-        if (try client.applyMember(r, state_key, e.content)) what.members = true;
+        const fields = try client.readStateFields(e.content);
+        if (try client.applyMemberFields(r, state_key, fields)) what.members = true;
         if (client.user_id) |me| if (std.mem.eql(u8, me, state_key)) {
-            const fields = try client.readStateFields(e.content);
             if (fields.membership) |m| if (Room.Membership.parse(m)) |membership| {
                 if (membership != r.membership and r.membership != .join) what.joined = membership == .join;
+                // A join of the user's own carries their profile, as the
+                // server sends one to every room the user is in when the
+                // profile changes.
+                if (membership == .join and std.mem.eql(u8, e.sender, me)) {
+                    const own: Profile = .{ .display_name = fields.displayname, .avatar_url = fields.avatar_url };
+                    if (try profile_.keepOwnProfile(client, own, e.origin_server_ts)) client.changes.has_profile = true;
+                }
             };
         };
     } else if (std.mem.eql(u8, t, "m.room.power_levels") or std.mem.eql(u8, t, "m.room.create")) {
@@ -1671,8 +1692,13 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
     try client.store.putState(r.store_id, t, state_key, e.raw);
 }
 
+/// Files the member event of `user_id` with `content`. Returns whether
+/// the member changed.
 fn applyMember(client: *Client, r: *Room, user_id: []const u8, content: []const u8) !bool {
-    const fields = try client.readStateFields(content);
+    return client.applyMemberFields(r, user_id, try client.readStateFields(content));
+}
+
+fn applyMemberFields(client: *Client, r: *Room, user_id: []const u8, fields: StateFields) !bool {
     const membership = if (fields.membership) |m| Room.Membership.parse(m) orelse .leave else .leave;
     return r.setMember(client.gpa, user_id, membership, fields.displayname, fields.avatar_url);
 }

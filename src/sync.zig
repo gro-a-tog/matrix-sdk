@@ -31,6 +31,8 @@ pub const Changes = struct {
     identities: []const IdentityChange = &.{},
     /// Whether a verification by emoji came, moved or ended.
     has_verifications: bool = false,
+    /// Whether the user's own profile, `Client.profile`, changed.
+    has_profile: bool = false,
 
     pub const IdentityChange = struct {
         user_id: []const u8,
