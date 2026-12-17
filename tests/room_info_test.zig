@@ -425,3 +425,47 @@ test "the user's own profile follows their display-name change, and the store ke
     try a.logout();
     try expectEqual(@as(?[]const u8, null), a.profile.profile.display_name);
 }
+
+/// The newest member event of `user_id` in `room`'s timeline, whole.
+fn newestMember(room: *const Room, user_id: []const u8) ?[]const u8 {
+    var i = room.timeline.len();
+    while (i > 0) {
+        i -= 1;
+        const e = room.timeline.get(i);
+        if (std.mem.eql(u8, e.type, "m.room.member") and std.mem.eql(u8, e.state_key orelse continue, user_id)) return e.raw;
+    }
+    return null;
+}
+
+test "a member event that changes a name carries the content before it, as Synapse sends it" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var b: Client = undefined;
+    try s.startClient(&b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    const garden = b.getRoom(garden_id).?;
+    // A copy, since the sync frees the name it replaces.
+    const before = try arena.allocator().dupe(u8, garden.members.get(alice).?.display_name.?);
+
+    try s.setProfile(alice, "Alice Liddell", null);
+    _ = try b.sync(.{});
+    const raw = newestMember(garden, alice).?;
+    const a = arena.allocator();
+    try expectEqualStrings("join", (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "membership" }, a)).?);
+    try expectEqualStrings(before, (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "displayname" }, a)).?);
+    try expectEqualStrings(alice, (try matrix.json.findString(raw, &.{ "unsigned", "prev_sender" }, a)).?);
+    try expect((try matrix.json.findString(raw, &.{ "unsigned", "replaces_state" }, a)) != null);
+
+    // A first join replaced nothing, and carries none.
+    try s.addUser("dave");
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try world.join(world.findRoom(garden_id).?, dave);
+    }
+    _ = try b.sync(.{});
+    const join = newestMember(garden, dave).?;
+    try expect((try matrix.json.findString(join, &.{ "unsigned", "replaces_state" }, a)) == null);
+}

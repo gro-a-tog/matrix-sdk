@@ -109,6 +109,13 @@ pub const Event = struct {
     /// The event's JSON without its closing brace, so that a response can
     /// add `unsigned` or `room_id`.
     head: []const u8,
+    /// The content, a slice of `head`.
+    content: []const u8,
+    /// What `unsigned` says of the state event this one replaced, as
+    /// Synapse writes it: `"prev_content":…,"prev_sender":…,"replaces_state":…`,
+    /// or empty for a state event that replaced none and for a message.
+    /// A client reads it to tell a change of a member's name from a join.
+    prev: []const u8 = "",
     /// The session that sent it and the transaction id it sent it with.
     token: ?[]const u8 = null,
     transaction_id: ?[]const u8 = null,
@@ -300,7 +307,7 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
     const pos = world.stream;
     const id = try world.eventId(pos);
     const ts = if (world.clock) |io| std.Io.Clock.real.now(io).toMilliseconds() else world.ts_base + @as(i64, @intCast(pos)) * 1000;
-    const head = try world.renderHead(id, new.type, new.sender, new.state_key, ts, new.content, new.redacts);
+    const head, const content = try world.renderHead(id, new.type, new.sender, new.state_key, ts, new.content, new.redacts);
     try room.events.append(world.gpa, .{
         .pos = pos,
         .id = id,
@@ -308,6 +315,7 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
         .sender = try world.dupe(new.sender),
         .state_key = if (new.state_key) |k| try world.dupe(k) else null,
         .head = head,
+        .content = content,
         .token = if (new.token) |t| try world.dupe(t) else null,
         .transaction_id = if (new.transaction_id) |t| try world.dupe(t) else null,
     });
@@ -316,12 +324,27 @@ pub fn addEvent(world: *World, room: *Room, new: NewEvent) Allocator.Error!*cons
         for (room.state.items) |*i| {
             const e = room.events.items[i.*];
             if (std.mem.eql(u8, e.type, new.type) and std.mem.eql(u8, e.state_key.?, key)) {
+                room.events.items[index].prev = try world.renderPrev(&e);
                 i.* = index;
                 break;
             }
         } else try room.state.append(world.gpa, index);
     }
     return &room.events.items[index];
+}
+
+/// The members of `unsigned` that name `replaced`, the state event a new
+/// one replaces.
+fn renderPrev(world: *World, replaced: *const Event) Allocator.Error![]const u8 {
+    var w: Writer.Allocating = .init(world.arena.allocator());
+    const out = &w.writer;
+    out.writeAll("\"prev_content\":") catch return error.OutOfMemory;
+    out.writeAll(replaced.content) catch return error.OutOfMemory;
+    out.writeAll(",\"prev_sender\":") catch return error.OutOfMemory;
+    writeString(out, replaced.sender) catch return error.OutOfMemory;
+    out.writeAll(",\"replaces_state\":") catch return error.OutOfMemory;
+    writeString(out, replaced.id) catch return error.OutOfMemory;
+    return w.written();
 }
 
 /// The id of the event at `pos`: `$` and 43 characters of base64, as the
@@ -335,14 +358,18 @@ fn eventId(world: *World, pos: u64) Allocator.Error![]const u8 {
     return world.dupe(&text);
 }
 
-fn renderHead(world: *World, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Allocator.Error![]const u8 {
+/// The head of an event, and its content within it.
+fn renderHead(world: *World, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Allocator.Error!struct { []const u8, []const u8 } {
     var w: Writer.Allocating = .init(world.arena.allocator());
     const out = &w.writer;
-    renderHeadTo(out, id, event_type, sender, state_key, ts, content, redacts) catch return error.OutOfMemory;
-    return w.written();
+    const start = renderHeadTo(out, id, event_type, sender, state_key, ts, content, redacts) catch return error.OutOfMemory;
+    const head = w.written();
+    return .{ head, head[start..][0..content.len] };
 }
 
-fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Writer.Error!void {
+/// Writes the head of an event, and returns where its content starts.
+fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, ts: i64, content: []const u8, redacts: ?[]const u8) Writer.Error!usize {
+    const start = out.end;
     try out.writeAll("{\"type\":");
     try writeString(out, event_type);
     try out.writeAll(",\"sender\":");
@@ -352,6 +379,7 @@ fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []
         try writeString(out, key);
     }
     try out.writeAll(",\"content\":");
+    const content_start = out.end - start;
     try out.writeAll(content);
     if (redacts) |target| {
         try out.writeAll(",\"redacts\":");
@@ -359,6 +387,7 @@ fn renderHeadTo(out: *Writer, id: []const u8, event_type: []const u8, sender: []
     }
     try out.print(",\"origin_server_ts\":{d},\"event_id\":", .{ts});
     try writeString(out, id);
+    return content_start;
 }
 
 fn writeString(w: *Writer, s: []const u8) Writer.Error!void {
@@ -388,7 +417,7 @@ pub fn redact(world: *World, room: *Room, target: []const u8, sender: []const u8
     if (room.findEvent(target)) |i| {
         const e = &room.events.items[i];
         e.redacted_because = redaction_id;
-        e.head = try world.renderHead(e.id, e.type, e.sender, e.state_key, world.ts_base + @as(i64, @intCast(e.pos)) * 1000, "{}", null);
+        e.head, e.content = try world.renderHead(e.id, e.type, e.sender, e.state_key, world.ts_base + @as(i64, @intCast(e.pos)) * 1000, "{}", null);
     }
     return &room.events.items[room.events.items.len - 1];
 }
@@ -870,20 +899,42 @@ pub fn writeEvent(w: *Writer, e: *const Event, token: ?[]const u8, room_id: ?[]c
         try writeString(w, id);
     }
     const own = if (e.token) |t| if (token) |asking| std.mem.eql(u8, t, asking) else false else false;
-    if (own or e.redacted_because != null) {
+    if (own or e.redacted_because != null or e.prev.len != 0) {
         try w.writeAll(",\"unsigned\":{");
+        var first = true;
         if (own) {
             try w.writeAll("\"transaction_id\":");
             try writeString(w, e.transaction_id.?);
+            first = false;
         }
         if (e.redacted_because) |r| {
-            if (own) try w.writeByte(',');
+            if (!first) try w.writeByte(',');
             try w.writeAll("\"redacted_because\":{\"event_id\":");
             try writeString(w, r);
             try w.writeAll(",\"type\":\"m.room.redaction\"}");
+            first = false;
+        }
+        if (e.prev.len != 0) {
+            if (!first) try w.writeByte(',');
+            try w.writeAll(e.prev);
         }
         try w.writeByte('}');
     }
+    try w.writeByte('}');
+}
+
+/// Writes `e` as the stripped state of an invite: its type, state key,
+/// sender and content, as Synapse writes the room's state beside the
+/// invite.
+fn writeStripped(w: *Writer, e: *const Event) Writer.Error!void {
+    try w.writeAll("{\"type\":");
+    try writeString(w, e.type);
+    try w.writeAll(",\"state_key\":");
+    try writeString(w, e.state_key.?);
+    try w.writeAll(",\"sender\":");
+    try writeString(w, e.sender);
+    try w.writeAll(",\"content\":");
+    try w.writeAll(e.content);
     try w.writeByte('}');
 }
 
@@ -972,7 +1023,8 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
             if (!wanted) continue;
             if (!first) try w.writeByte(',');
             first = false;
-            try writeEvent(w, e, null, null);
+            // The invite itself comes whole, and the rest stripped.
+            if (e == member) try writeEvent(w, e, null, null) else try writeStripped(w, e);
         }
         try w.writeAll("]}}");
     }
