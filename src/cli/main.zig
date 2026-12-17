@@ -15,8 +15,8 @@
 //! from stdin up to the first line feed, as in
 //! `printf '%s\n' "$PASSWORD" | matrix login USER`, and never from the
 //! arguments, where any process on the machine could read it
-//! (`password.zig`). An old invocation that passes it there fails, saying
-//! so.
+//! (`secret.zig`). An old invocation that passes it there fails, saying
+//! so. The passphrase and recovery key of `secrets` come the same way.
 //!
 //! The store is `matrix.db` unless `--store` names another. `rooms` reads
 //! the store alone and sends no request. `timeline` prints the newest
@@ -34,7 +34,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 const trust = @import("trust.zig");
-const password_ = @import("password.zig");
+const secret = @import("secret.zig");
 
 const Command = enum { login, sync, rooms, timeline, send, logout };
 
@@ -65,15 +65,23 @@ pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buffer);
     const out = &stdout.interface;
-    defer out.flush() catch {};
+    // The buffer keeps a copy of what went out, the recovery key that
+    // `secrets enable` prints among it, until it is zeroed.
+    defer {
+        out.flush() catch {};
+        std.crypto.secureZero(u8, &buffer);
+    }
 
     var client = try matrix.Client.init(gpa, io, options);
     defer client.deinit();
     const result = if (command) |c| run(&client, c, rest, out) else trust.run(&client, trust_command.?, rest, out);
     result catch |err| {
         out.flush() catch {};
+        std.crypto.secureZero(u8, &buffer);
         if (err == error.Usage) usage(args[0]);
-        if (err == error.PasswordArgument) refusePasswordArgument(args[0], args[i]);
+        if (err == error.PasswordArgument or err == error.PassphraseArgument or err == error.RecoveryKeyArgument) {
+            refuseSecretArgument(args[0], args[i..], err);
+        }
         if (client.diagnostics.status != 0) {
             std.process.fatal("{s} failed: {t} ({f})", .{ args[i], err, client.diagnostics });
         }
@@ -86,7 +94,7 @@ fn run(client: *matrix.Client, command: Command, args: []const [:0]const u8, out
         .login => {
             if (args.len == 2) return error.PasswordArgument;
             if (args.len != 1) return error.Usage;
-            var password = try password_.read(client.gpa, client.io, "password: ");
+            var password = try secret.read(client.gpa, client.io, "password: ");
             defer password.deinit(client.gpa);
             try client.login(.{ .user = args[0], .password = password.text });
             try out.print("logged in as {s}, device {s}\n", .{ client.user_id.?, client.device_id.? });
@@ -163,16 +171,38 @@ fn printEntry(out: *std.Io.Writer, e: matrix.room.Timeline.Entry) !void {
     try out.print("({s})\n", .{e.type});
 }
 
-/// Refuses a password among the arguments of `command`, as an invocation
-/// from before the password came from the terminal or stdin passes it,
-/// and says how to give it now.
-fn refusePasswordArgument(argv0: []const u8, command: []const u8) noreturn {
-    const how = if (std.mem.eql(u8, command, "login")) "login USER" else "cross-signing --password";
+/// Refuses a secret among the arguments of a command, as an invocation
+/// from before secrets came from the terminal or stdin passes it, and says
+/// how to give it now. `words` are the command and its arguments; `err`
+/// names the secret.
+fn refuseSecretArgument(argv0: []const u8, words: []const [:0]const u8, err: anyerror) noreturn {
+    const what: []const u8 = switch (err) {
+        error.PasswordArgument => "password",
+        error.PassphraseArgument => "passphrase",
+        else => "recovery key",
+    };
+    const variable: []const u8 = switch (err) {
+        error.PasswordArgument => "PASSWORD",
+        error.PassphraseArgument => "PASSPHRASE",
+        else => "RECOVERY_KEY",
+    };
+    const command = words[0];
+    const is_secrets = std.mem.eql(u8, command, "secrets");
+    const how = if (std.mem.eql(u8, command, "login"))
+        "login USER"
+    else if (!is_secrets)
+        "cross-signing --password"
+    else if (std.mem.eql(u8, words[1], "enable"))
+        "secrets enable --passphrase"
+    else if (err == error.PassphraseArgument)
+        "secrets open --passphrase"
+    else
+        "secrets open";
     std.process.fatal(
-        \\{s} takes no password among its arguments, where any process on the machine could read it.
+        \\{s}{s}{s} takes no {s} among its arguments, where any process on the machine could read it.
         \\Type it when asked, or pipe it on stdin, as in
-        \\  printf '%s\n' "$PASSWORD" | {s} {s}
-    , .{ command, argv0, how });
+        \\  printf '%s\n' "${s}" | {s} {s}
+    , .{ command, if (is_secrets) " " else "", if (is_secrets) words[1] else "", what, variable, argv0, how });
 }
 
 fn usage(argv0: []const u8) noreturn {
@@ -180,7 +210,7 @@ fn usage(argv0: []const u8) noreturn {
         \\usage: {s} [--store PATH] [--homeserver URL] [--pickle-key-file PATH] COMMAND
         \\  login USER | sync [--timeout MS] | rooms | timeline ROOM [COUNT] | send ROOM TEXT | logout
         \\  cross-signing [--password] | trust USER | verify USER [DEVICE] [--room ROOM] | verify --wait
-        \\  secrets enable [PASSPHRASE] | secrets open RECOVERY_KEY | secrets open --passphrase PASSPHRASE
+        \\  secrets enable [--passphrase] | secrets open [--passphrase]
         \\  backup enable | backup upload | backup restore
     , .{argv0});
 }
