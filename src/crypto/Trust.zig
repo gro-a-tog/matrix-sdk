@@ -393,11 +393,12 @@ fn hasNotice(t: *const Trust, user_id: []const u8) bool {
 
 /// Notes how the trust of `user_id` and of each of the user's devices
 /// reads now, before the client asks for the user's keys again, so that
-/// `noteTrustChanges` can tell whether the answer changed it.
+/// `noteTrustChanges` can tell whether the answer changed it. The caller
+/// notes a user once: `Machine.markChanged` notes only a user whose list
+/// was current, and puts it out of date.
 pub fn watchTrust(m: *Machine, store: *Store, user_id: []const u8) !void {
     const gpa = m.gpa;
     const t = &m.trust;
-    for (t.watched.items) |w| if (std.mem.eql(u8, w.user_id, user_id)) return;
     const digest = try trustDigest(m, store, user_id);
     try t.watched.ensureUnusedCapacity(gpa, 1);
     t.watched.appendAssumeCapacity(.{ .user_id = try gpa.dupe(u8, user_id), .digest = digest });

@@ -807,6 +807,21 @@ fn receiveSecret(client: *Client, m: *Machine, sender: []const u8, sender_key: [
 // user's own devices that this device verified, and no one else, so that
 // no key goes to, or comes from, a device that an attacker added.
 
+/// Whether the user has another device that this device verified, which a
+/// request for a room key goes to. A list of the user's devices that is
+/// out of date may hold one, and counts as having it.
+pub fn hasDeviceToAsk(client: *Client) !bool {
+    const m = try machine(client);
+    const store = &client.store;
+    const own = try m.getUser(store, m.user_id);
+    if (!own.is_tracked or own.is_outdated) return true;
+    for (own.devices.items) |d| {
+        if (std.mem.eql(u8, d.device_id, m.device_id)) continue;
+        if (try Trust.deviceTrust(m, store, m.user_id, d.device_id) == .verified) return true;
+    }
+    return false;
+}
+
 /// Asks the user's other verified devices for the room keys of the
 /// sessions that events began to wait for, once for each session, and
 /// tells them to drop the requests whose sessions came. The store keeps

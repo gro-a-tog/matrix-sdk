@@ -1867,6 +1867,10 @@ pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !voi
 /// `queries` those the client follows, whose trust it notes first so that
 /// the answer can tell whether it changed, and those from whom a room key
 /// waits for its check, since the change may be the device it came from.
+/// A list already out of date, as a new member's is, holds no trust that
+/// an answer could change: it waits, as before, for the query the client
+/// makes when it needs the devices. So does a user named twice, whose list
+/// the first name put out of date.
 pub fn markChanged(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
         const has_unchecked = try store.hasUnchecked(user_id);
@@ -1874,9 +1878,9 @@ pub fn markChanged(m: *Machine, store: *Store, user_ids: []const []const u8) !vo
             if (!has_unchecked and try store.getTrackedUser(user_id) == null) continue;
             break :blk try m.getUser(store, user_id);
         };
-        if (user.is_tracked) {
+        if (user.is_tracked and !user.is_outdated) {
             try Trust.watchTrust(m, store, user_id);
-            if (!user.is_outdated) try store.putTrackedUser(user_id, true);
+            try store.putTrackedUser(user_id, true);
         } else if (!has_unchecked) continue;
         user.is_outdated = true;
         try m.addQuery(user_id);

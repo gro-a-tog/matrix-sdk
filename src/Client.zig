@@ -178,6 +178,11 @@ key_cancels: std.ArrayList(EncodedKey) = .empty,
 /// `Trust.own_generation` when the client last asked for the keys of
 /// every waiting event, or null before the first sync of the program.
 asked_own_generation: ?u32 = null,
+/// Whether the store may hold sessions that events wait for: false only
+/// once `wantWaitingKeys` found none and none was saved since, so that a
+/// change of the user's devices costs no read of the store when no event
+/// waits.
+has_waiting_sessions: bool = true,
 /// The content of an `m.room.encrypted` event being sent.
 encrypted: Io.Writer.Allocating,
 /// The sync filter, percent-encoded for the query.
@@ -1505,15 +1510,23 @@ fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey, row: i6
 /// Notes every session that events wait for, as `noteWaiting` notes a new
 /// one, so that the client asks the user's verified devices for those it
 /// never asked for: the program started, or the devices it trusts
-/// changed, and a device that had none to ask may have one now.
+/// changed, and a device that had none to ask may have one now. A device
+/// with none to ask reads nothing, since the devices it trusts change
+/// again before it has one.
 fn wantWaitingKeys(client: *Client) !void {
+    if (!client.has_waiting_sessions) return;
+    if (!try trust.hasDeviceToAsk(client)) return;
+    var count: usize = 0;
     try client.store.loadWaitingSessions(struct {
         client: *Client,
+        count: *usize,
         pub fn session(v: @This(), room: i64, session_id: []const u8) !void {
+            v.count.* += 1;
             if (session_id.len != @sizeOf(EncodedKey)) return;
             try v.client.key_wants.append(v.client.gpa, .{ .room = room, .session_id = session_id[0..@sizeOf(EncodedKey)].* });
         }
-    }{ .client = client });
+    }{ .client = client, .count = &count });
+    client.has_waiting_sessions = count != 0;
 }
 
 /// A session that events of a room began to wait for, whose key the
@@ -1529,6 +1542,7 @@ pub const KeyWant = struct {
 fn saveWaiting(client: *Client, r: *Room) !void {
     for (r.waiting_sessions.items) |*w| {
         if (w.is_saved) continue;
+        client.has_waiting_sessions = true;
         try client.store.putWaiting(r.store_id, &w.session_id, .{ .first_event = w.first_event, .last_event = w.last_event });
         w.is_saved = true;
     }
