@@ -1015,9 +1015,13 @@ const passphrase = "a passphrase for sdk synapse";
 fn trustPart(d: *Driver) !void {
     const a1 = try d.device(d.alice, .{});
 
-    try d.step("the first cross-signing keys go up, as Synapse takes them without a password");
+    try d.step("this device reads as unverified before its user has cross-signing keys");
+    try d.want(try a1.deviceTrust(d.alice, a1.device_id.?) == .unverified, "a1 unverified, not {t}", .{try a1.deviceTrust(d.alice, a1.device_id.?)});
+
+    try d.step("the first cross-signing keys go up, as Synapse takes them without a password, and this device is verified after");
     try a1.bootstrapCrossSigning(.{});
     try d.want(try a1.userTrust(d.alice) == .verified, "alice's own identity verified", .{});
+    try d.want(try a1.deviceTrust(d.alice, a1.device_id.?) == .verified, "a1 verified, not {t}", .{try a1.deviceTrust(d.alice, a1.device_id.?)});
 
     try d.step("new cross-signing keys need the password that Synapse asks for, and take it");
     try d.wantError(error.Unauthorized, a1.bootstrapCrossSigning(.{}));
@@ -1048,12 +1052,17 @@ fn trustPart(d: *Driver) !void {
     try d.want(try b.userTrust(d.alice) == .verified, "bob to trust alice, not {t}", .{try b.userTrust(d.alice)});
     try d.want(try a1.deviceTrust(d.bob, b.device_id.?) == .verified, "alice to trust bob's device", .{});
 
-    try d.step("secret storage with a passphrase, opened by a new device with the recovery key");
+    try d.step("secret storage with a passphrase, opened by a new device with the recovery key, which is verified and holds every key only after");
     const key = try a1.enableSecretStorage(.{ .passphrase = passphrase });
     const a3 = try d.device(d.alice, .{});
+    _ = try a3.queryKeys(&.{d.alice});
+    try d.want(try a3.deviceTrust(d.alice, a3.device_id.?) == .unverified, "a3 unverified before, not {t}", .{try a3.deviceTrust(d.alice, a3.device_id.?)});
     try d.wantError(error.WrongRecoveryKey, a3.openSecretStorage(.{ .passphrase = "not the passphrase" }));
     try a3.openSecretStorage(.{ .recovery_key = key.text() });
     try d.want(try a3.userTrust(d.alice) == .verified, "a3 to trust alice's identity", .{});
+    try d.want(try a3.deviceTrust(d.alice, a3.device_id.?) == .verified, "a3 verified after, not {t}", .{try a3.deviceTrust(d.alice, a3.device_id.?)});
+    const status = try a3.getKeyStatus();
+    try d.want(status.has_master and status.has_self_signing and status.has_user_signing and status.has_backup_key and status.is_backing_up, "a3 to hold every key and back up, not {any}", .{status});
 
     try d.step("and by another with the passphrase, and the first device trusts both");
     const a4 = try d.device(d.alice, .{});
@@ -1063,11 +1072,12 @@ fn trustPart(d: *Driver) !void {
     try d.want(try a1.deviceTrust(d.alice, a3.device_id.?) == .verified, "a1 to trust a3", .{});
     try d.want(try a1.deviceTrust(d.alice, a4.device_id.?) == .verified, "a1 to trust a4", .{});
 
-    try d.step("room keys backed up on one device are restored on a new one");
+    try d.step("room keys backed up on one device, which then lacks none in the backup, are restored on a new one");
     const br = b.getRoom(room_id).?;
     _ = try b.sendText(br, "before the new device", .{});
     try d.syncUntil(a1, HasBody{ .room_id = room_id, .body = "before the new device", .encryption = .decrypted });
     try a1.uploadBackup();
+    try d.want(try a1.countUnbackedKeys() == 0, "no room key of a1 lacking in the backup, not {d}", .{try a1.countUnbackedKeys()});
     const a5 = try d.device(d.alice, .{});
     try d.want(try (HasBody{ .room_id = room_id, .body = "before the new device", .encryption = .missing_session }).holds(a5) or
         findBody(a5.getRoom(room_id).?, "before the new device") == null, "no key on the new device before the restore", .{});
@@ -1083,6 +1093,21 @@ fn trustPart(d: *Driver) !void {
     try a6.openSecretStorage(.{ .recovery_key = key.text() });
     _ = try a6.restoreBackup();
     try d.want(try (HasBody{ .room_id = room_id, .body = "from the restored device", .encryption = .decrypted }).holds(a6), "a5's message decrypted from the backup", .{});
+
+    try d.step("a device that signs out reads as unknown, and so does the message it sent");
+    try d.syncUntil(a1, HasBody{ .room_id = room_id, .body = "from the restored device", .encryption = .decrypted });
+    _ = try a1.queryKeys(&.{d.alice});
+    const a5_device = try d.dupe(a5.device_id.?);
+    const room = a1.getRoom(room_id).?;
+    const index = findBody(room, "from the restored device").?;
+    try d.want(try a1.eventTrust(room, index) == .verified, "a5's message from a verified device, not {?t}", .{try a1.eventTrust(room, index)});
+    try a5.logout();
+    // Synapse deletes the device and names alice among the users whose
+    // devices changed, which a1 asks for again.
+    _ = try a1.sync(.{ .timeout_ms = 0 });
+    _ = try a1.queryKeys(&.{d.alice});
+    try d.want(try a1.deviceTrust(d.alice, a5_device) == .unknown, "a5 unknown, not {t}", .{try a1.deviceTrust(d.alice, a5_device)});
+    try d.want(try a1.eventTrust(room, index) == .unknown, "a5's message from an unknown device, not {?t}", .{try a1.eventTrust(room, index)});
 }
 
 fn media(d: *Driver) !void {
