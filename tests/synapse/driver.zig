@@ -340,6 +340,21 @@ const HasReceipt = struct {
     }
 };
 
+/// The room list names `room_id` `name`.
+const IsNamed = struct {
+    room_id: []const u8,
+    name: []const u8,
+
+    fn holds(h: IsNamed, c: *Client) !bool {
+        const r = c.getRoom(h.room_id) orelse return false;
+        try c.load(r);
+        var buffer: [256]u8 = undefined;
+        var w: Io.Writer = .fixed(&buffer);
+        try r.writeDisplayName(&w);
+        return std.mem.eql(u8, w.buffered(), h.name);
+    }
+};
+
 /// `m.direct` names `room_id` under `user_id`.
 const IsDirect = struct {
     user_id: []const u8,
@@ -630,17 +645,13 @@ fn rooms(d: *Driver) !void {
     try d.syncUntil(b, IsDirect{ .user_id = d.alice, .room_id = chat_id });
 
     try d.step("the direct chat, which has no name, takes the other user's from Synapse's heroes");
-    try d.syncUntil(a, HasMember{ .room_id = chat_id, .user_id = d.bob, .membership = .join });
+    // The join files bob's membership at once, so only the name tells
+    // that a sync brought the summary.
     for ([_]struct { *Client, []const u8 }{ .{ a, d.bob }, .{ b, d.alice } }) |pair| {
         const c, const other = pair;
-        const r = c.getRoom(chat_id).?;
-        try c.load(r);
-        var name: [256]u8 = undefined;
-        var w: Io.Writer = .fixed(&name);
-        try r.writeDisplayName(&w);
         // Synapse names a user by their localpart until they set a name.
         const localpart = other[1..std.mem.findScalar(u8, other, ':').?];
-        try d.want(std.mem.eql(u8, w.buffered(), localpart), "the chat named {s}, not {s}", .{ localpart, w.buffered() });
+        try d.syncUntil(c, IsNamed{ .room_id = chat_id, .name = localpart });
     }
 
     try d.step("a sync after sixty messages is limited, and paging back fills the gap");
