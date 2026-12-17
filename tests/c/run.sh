@@ -10,7 +10,8 @@
 # runs it; then builds tests/c/rooms.c, in which alice makes an
 # encrypted room, invites bob, who joins, reads her, leaves and forgets
 # it, and runs it; then builds tests/c/room_info.c, in which bob reads who
-# invited him, the members, the power levels and profiles, and runs it.
+# invited him, the members, the power levels and profiles, and alice
+# kicks, bans and unbans where bob may not, and runs it.
 # Run it from the repository's root; any arguments go to `zig build`. The binaries go
 # to .zig-cache/c-smoke.
 set -eu

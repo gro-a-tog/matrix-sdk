@@ -685,6 +685,21 @@ fn invite(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u
     return .ok;
 }
 
+fn kick(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.kick(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn ban(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.ban(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn unban(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.unban(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
 fn forget(h: *Handle, room: *Room) callconv(.c) Status {
     h.client.forget(room) catch |err| return h.fail(err);
     return .ok;
@@ -1353,6 +1368,9 @@ comptime {
         .{ &join, "matrix_client_join" },
         .{ &leave, "matrix_client_leave" },
         .{ &invite, "matrix_client_invite" },
+        .{ &kick, "matrix_client_kick" },
+        .{ &ban, "matrix_client_ban" },
+        .{ &unban, "matrix_client_unban" },
         .{ &forget, "matrix_client_forget" },
         .{ &createRoom, "matrix_client_create_room" },
         .{ &download, "matrix_client_download" },

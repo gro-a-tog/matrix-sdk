@@ -588,6 +588,10 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         }
         return respond(request, "{}", .ok);
     }
+    if (parts.len == 2 and request.head.method == .POST) if (std.meta.stringToEnum(World.Sanction, parts[1])) |action| {
+        try hs.sanction(request, room, session, body, action);
+        return;
+    };
     if (parts.len == 3 and std.mem.eql(u8, parts[1], "typing") and request.head.method == .PUT) {
         if (!std.mem.eql(u8, parts[2], session.user_id)) return respondError(request, .forbidden, "M_FORBIDDEN", "You may set only your own typing");
         const Typing = struct { typing: bool, timeout: ?u64 = null };
@@ -687,6 +691,35 @@ fn handleLeave(hs: *Homeserver, request: *http.Server.Request, session: World.Se
     const membership = room.membershipOf(session.user_id) orelse return respondError(request, .forbidden, "M_FORBIDDEN", "You are not in this room");
     if (std.mem.eql(u8, membership, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "You are banned from this room");
     if (!std.mem.eql(u8, membership, "leave")) try world.leave(room, session.user_id, parsed.value.reason);
+    return respond(request, "{}", .ok);
+}
+
+/// `POST /rooms/{roomId}/kick`, `/ban` and `/unban`, from a member of the
+/// room, which the caller holds locked: the checks of the target's
+/// membership that Synapse makes before the rules of authorization, and
+/// then the power levels, as those rules read them.
+fn sanction(hs: *Homeserver, request: *http.Server.Request, room: *World.Room, session: World.Session, body: []const u8, action: World.Sanction) HandleError!void {
+    const Member = struct { user_id: []const u8, reason: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Member, hs.gpa, body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(request, .bad_request, "M_MISSING_PARAM", "Missing params: ['user_id']");
+    defer parsed.deinit();
+    const user_id = parsed.value.user_id;
+    if (!isUserId(user_id)) return respondError(request, .bad_request, "M_INVALID_PARAM", "Expected a user id of the form @localpart:domain");
+    const theirs = room.membershipOf(user_id) orelse "leave";
+    const is_banned = std.mem.eql(u8, theirs, "ban");
+    switch (action) {
+        .unban => if (!is_banned) return respondError(request, .forbidden, "M_BAD_STATE", "Cannot unban user who was not banned"),
+        .kick => {
+            if (is_banned) return respondError(request, .forbidden, "M_BAD_STATE", "Cannot kick user who was banned");
+            if (std.mem.eql(u8, theirs, "leave")) return respondError(request, .forbidden, "M_FORBIDDEN", "The target user is not in the room");
+        },
+        .ban => {},
+    }
+    if (!try room.allowsSanction(hs.gpa, session.user_id, user_id, action)) {
+        return respondError(request, .forbidden, "M_FORBIDDEN", "Your power level is too low");
+    }
+    try hs.world.sanction(room, session.user_id, user_id, action, parsed.value.reason);
+    hs.changed.broadcast(hs.io);
     return respond(request, "{}", .ok);
 }
 

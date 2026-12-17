@@ -518,6 +518,25 @@ matrix_status matrix_client_leave(matrix_client *client, matrix_room *room, cons
 /* Invites user_id. reason may be NULL. In an encrypted room the user gets
  * the room's key with the next message. */
 matrix_status matrix_client_invite(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Kicks user_id out of the room, or takes back their invite. reason may be
+ * NULL. The server refuses with MATRIX_ERROR_FORBIDDEN a user whose power
+ * level is below the kick level or not above the target's, which
+ * matrix_client_room_allows with MATRIX_ACTION_KICK tells beforehand, and
+ * a target who is not in the room. In an encrypted room the next message
+ * starts a new Megolm session, which the target does not get. */
+matrix_status matrix_client_kick(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Bans user_id from the room, whether or not they are in it, so that they
+ * cannot join until unbanned. reason may be NULL. The server refuses with
+ * MATRIX_ERROR_FORBIDDEN a user whose power level is below the ban level
+ * or not above the target's, as MATRIX_ACTION_BAN tells. In an encrypted
+ * room the next message starts a new Megolm session, which the target does
+ * not get. */
+matrix_status matrix_client_ban(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Lifts the ban of user_id, who may then join again as anyone may. reason
+ * may be NULL. The server refuses with MATRIX_ERROR_FORBIDDEN a user whose
+ * power level is below the ban or the kick level or not above the
+ * target's, as MATRIX_ACTION_UNBAN tells, and a target who is not banned. */
+matrix_status matrix_client_unban(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
 /* Forgets a room the user left: the server sends it no more, and the
  * client drops it and its timeline from memory and the store. The room is
  * freed, and the indexes of the rooms after it and of the changes of the

@@ -169,6 +169,48 @@ pub const Room = struct {
         return std.mem.find(u8, e.head, "\"join_rule\":\"public\"") != null;
     }
 
+    /// Whether `sender` may kick, ban or unban `target`, as the
+    /// specification's rules of authorization decide from the room's power
+    /// levels: the kick or the ban level, both for an unban, and a level
+    /// above the target's.
+    pub fn allowsSanction(room: *const Room, gpa: Allocator, sender: []const u8, target: []const u8, action: Sanction) Allocator.Error!bool {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const level = try room.getUserLevel(arena, sender);
+        if (try room.getUserLevel(arena, target) >= level) return false;
+        const ban = try room.getLevel(arena, "ban", 50);
+        const kick = try room.getLevel(arena, "kick", 50);
+        return switch (action) {
+            .kick => level >= kick,
+            .ban => level >= ban,
+            .unban => level >= ban and level >= kick,
+        };
+    }
+
+    /// The power level of `user_id`: a creator of a room of version 12
+    /// outranks every level, and a room with no power levels gives its
+    /// creator 100 and everyone else 0.
+    fn getUserLevel(room: *const Room, arena: Allocator, user_id: []const u8) Allocator.Error!i64 {
+        const create = room.getState("m.room.create", "");
+        if (create) |e| if (try isPrivilegedCreator(arena, e, user_id)) return std.math.maxInt(i64);
+        const levels = room.getState("m.room.power_levels", "") orelse {
+            const creator = if (create) |e| e.sender else "";
+            return if (std.mem.eql(u8, creator, user_id)) 100 else 0;
+        };
+        const object = try parseObject(arena, levels.content) orelse return 0;
+        if (object.get("users")) |users| if (users == .object) if (users.object.get(user_id)) |l| if (l == .integer) return l.integer;
+        return integerField(object, "users_default", 0);
+    }
+
+    /// The level that the field `name` of the power levels sets, or
+    /// `default` when they set none.
+    fn getLevel(room: *const Room, arena: Allocator, name: []const u8, default: i64) Allocator.Error!i64 {
+        const levels = room.getState("m.room.power_levels", "") orelse return default;
+        const object = try parseObject(arena, levels.content) orelse return default;
+        return integerField(object, name, default);
+    }
+
     fn deinit(room: *Room, gpa: Allocator) void {
         room.events.deinit(gpa);
         room.state.deinit(gpa);
@@ -177,6 +219,33 @@ pub const Room = struct {
         gpa.destroy(room);
     }
 };
+
+/// Whether `user_id` created the room of the creation event `create`, or
+/// is among its `additional_creators`, in a room of version 12, whose
+/// creators outrank every power level.
+fn isPrivilegedCreator(arena: Allocator, create: *const Event, user_id: []const u8) Allocator.Error!bool {
+    const object = try parseObject(arena, create.content) orelse return false;
+    const version = object.get("room_version") orelse return false;
+    if (version != .string or !std.mem.eql(u8, version.string, "12")) return false;
+    if (std.mem.eql(u8, create.sender, user_id)) return true;
+    const others = object.get("additional_creators") orelse return false;
+    if (others != .array) return false;
+    for (others.array.items) |u| if (u == .string and std.mem.eql(u8, u.string, user_id)) return true;
+    return false;
+}
+
+fn parseObject(arena: Allocator, text: []const u8) Allocator.Error!?std.json.ObjectMap {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (value == .object) value.object else null;
+}
+
+fn integerField(object: std.json.ObjectMap, name: []const u8, default: i64) i64 {
+    const value = object.get(name) orelse return default;
+    return if (value == .integer) value.integer else default;
+}
 
 pub fn init(gpa: Allocator) World {
     return .{ .gpa = gpa, .arena = .init(gpa) };
@@ -1295,16 +1364,30 @@ pub fn inviteWith(world: *World, room: *Room, sender: []const u8, user_id: []con
 /// Ends `user_id`'s membership of `room`: a leave, or the decline of an
 /// invite, with an optional reason.
 pub fn leave(world: *World, room: *Room, user_id: []const u8, reason: ?[]const u8) Allocator.Error!void {
+    return world.endMembership(room, user_id, user_id, "leave", reason);
+}
+
+/// What `/kick`, `/ban` and `/unban` do to a user.
+pub const Sanction = enum { kick, ban, unban };
+
+/// Records that `sender` kicked, banned or unbanned `user_id`, with an
+/// optional reason, in a member event that carries no profile, as Synapse
+/// writes it. `Room.allowsSanction` tells whether the sender may.
+pub fn sanction(world: *World, room: *Room, sender: []const u8, user_id: []const u8, action: Sanction, reason: ?[]const u8) Allocator.Error!void {
+    return world.endMembership(room, sender, user_id, if (action == .ban) "ban" else "leave", reason);
+}
+
+fn endMembership(world: *World, room: *Room, sender: []const u8, user_id: []const u8, membership: []const u8, reason: ?[]const u8) Allocator.Error!void {
     var content: Writer.Allocating = .init(world.gpa);
     defer content.deinit();
     const w = &content.writer;
-    w.writeAll("{\"membership\":\"leave\"") catch return error.OutOfMemory;
+    w.print("{{\"membership\":\"{s}\"", .{membership}) catch return error.OutOfMemory;
     if (reason) |r| {
         w.writeAll(",\"reason\":") catch return error.OutOfMemory;
         writeString(w, r) catch return error.OutOfMemory;
     }
     w.writeByte('}') catch return error.OutOfMemory;
-    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = content.written() });
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = content.written() });
 }
 
 /// What `POST /createRoom` asks for, as the homeserver read it.

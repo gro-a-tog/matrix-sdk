@@ -1121,6 +1121,9 @@ pub const StateEvent = membership_.StateEvent;
 pub const join = membership_.join;
 pub const leave = membership_.leave;
 pub const invite = membership_.invite;
+pub const kick = membership_.kick;
+pub const ban = membership_.ban;
+pub const unban = membership_.unban;
 pub const forget = membership_.forget;
 pub const createRoom = membership_.createRoom;
 
