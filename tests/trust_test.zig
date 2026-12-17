@@ -427,6 +427,22 @@ test "a device that signed out reads as unknown, and so does the message it sent
     try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, "NEVERSEEN"));
 }
 
+test "a message of this device's own session names this device, and reads as verified once it is" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    const vault = a1.getRoom(vault_id).?;
+    _ = try a1.sendText(vault, "from this device", .{});
+    _ = try a1.sync(.{});
+    const entry = vault.timeline.last().?;
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
+    try expectEqualStrings(a1.device_id.?, entry.sender_device orelse "");
+    try expectEqual(DeviceTrust.verified, (try a1.eventTrust(vault, vault.timeline.len() - 1)).?);
+}
+
 test "a recovery key and a passphrase open secret storage, and a wrong one is refused" {
     const s = try Server.start();
     defer s.stop();

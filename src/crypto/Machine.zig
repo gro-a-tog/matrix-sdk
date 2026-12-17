@@ -1610,20 +1610,35 @@ fn finishItem(m: *Machine, store: *Store, e: *const Event, g: *GroupSession, dec
 /// the user's devices that is up to date, which a change of it will mark.
 fn senderDevice(m: *Machine, store: *Store, g: *GroupSession) !SenderDevice {
     if (g.checked_generation == m.device_generation) return g.sender_device;
-    const user = try m.getUser(store, g.sender_user);
-    // A forwarded session names the keys its sender claimed, which no Olm
-    // session proved, so it is never from a known device.
-    const found: Claim = if (g.is_imported) .unknown else findSender(user, g.sender_key, g.signing_key, null);
-    if (found == .unknown and !g.is_imported and !(user.is_tracked and !user.is_outdated)) try m.addQuery(g.sender_user);
-    const device: SenderDevice = switch (found) {
-        .unknown => .unknown,
-        .forged => .forged,
-        .known => |d| .{ .known = try m.gpa.dupe(u8, d.device_id) },
+    const device: SenderDevice = if (!g.is_imported and m.isOwnSession(g)) own: {
+        // This device is not among its user's devices, so a session of
+        // its own names it by the keys of its own account.
+        break :own .{ .known = try m.gpa.dupe(u8, m.device_id) };
+    } else other: {
+        const user = try m.getUser(store, g.sender_user);
+        // A forwarded session names the keys its sender claimed, which no
+        // Olm session proved, so it is never from a known device.
+        const found: Claim = if (g.is_imported) .unknown else findSender(user, g.sender_key, g.signing_key, null);
+        if (found == .unknown and !g.is_imported and !(user.is_tracked and !user.is_outdated)) try m.addQuery(g.sender_user);
+        break :other switch (found) {
+            .unknown => .unknown,
+            .forged => .forged,
+            .known => |d| .{ .known = try m.gpa.dupe(u8, d.device_id) },
+        };
     };
     if (g.sender_device == .known) m.gpa.free(g.sender_device.known);
     g.sender_device = device;
     g.checked_generation = m.device_generation;
     return device;
+}
+
+/// Whether this device made `g`: its user and both of its keys are this
+/// device's own.
+fn isOwnSession(m: *const Machine, g: *const GroupSession) bool {
+    const keys = m.account.?.identityKeys();
+    return std.mem.eql(u8, g.sender_user, m.user_id) and
+        std.mem.eql(u8, &g.sender_key, &keys.curve25519) and
+        std.mem.eql(u8, &g.signing_key, &keys.ed25519);
 }
 
 /// The device that shared the Megolm session `session_id`, as the devices
