@@ -211,10 +211,13 @@ test "power levels a room's creator sets give each member the level and rights t
     var b: Client = undefined;
     try s.startClient(&b, "bob", "builder", ":memory:");
     defer b.deinit();
+    // A room of version 11, whose creator the levels name, as rooms made
+    // before version 12 do; a room of version 12 has a test of its own below.
     const den = try a.createRoom(.{
         .name = "Den",
         .invite = &.{ bob, carol },
         .is_encrypted = false,
+        .room_version = "11",
         .initial_state = &.{.{ .type = "m.room.power_levels", .content = den_levels }},
     });
     const den_id = try gpa.dupe(u8, den.id);
@@ -342,6 +345,14 @@ test "the creators of a room of version 12 outrank every level" {
     // A creator cannot kick another, whose level is as high.
     try expect(!levels.allows(alice, .{ .kick = bob }));
     try expect(levels.allows(bob, .{ .kick = carol }));
+
+    // A room made with no version asked for is of version 12, as Synapse
+    // makes them.
+    const plain = try a.createRoom(.{ .is_encrypted = false });
+    _ = try a.sync(.{});
+    const plain_levels = try a.getPowerLevels(plain);
+    try expect(plain_levels.has_privileged_creators);
+    try expectEqual(PowerLevels.infinite, plain_levels.getUserLevel(alice));
 }
 
 test "a profile call: a user's profile, its errors, and one with no session" {

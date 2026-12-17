@@ -790,6 +790,9 @@ fn handleCreateRoom(hs: *Homeserver, request: *http.Server.Request, session: Wor
     options.name = stringField(fields, "name");
     options.topic = stringField(fields, "topic");
     options.is_direct = if (fields.get("is_direct")) |d| d == .bool and d.bool else false;
+    // Synapse 1.167 makes rooms of version 12 unless asked for another,
+    // whose creators outrank every power level.
+    options.room_version = "12";
     if (stringField(fields, "room_version")) |v| {
         const supported = [_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12" };
         for (supported) |known| {

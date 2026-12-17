@@ -73,6 +73,9 @@ int main(int argc, char **argv) {
     };
     matrix_create_room_options options = {.size = sizeof options};
     options.name = "Levels in C";
+    /* Version 11, whose creator the levels name, as Synapse's default of
+       12 would not. */
+    options.room_version = "11";
     options.encryption = MATRIX_ROOM_ENCRYPTION_OFF;
     options.invite = invite;
     options.invite_len = 1;
