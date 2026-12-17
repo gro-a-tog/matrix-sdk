@@ -110,6 +110,12 @@ pub const Event = struct {
     pub fn isEncrypted(event: Event) bool {
         return std.mem.eql(u8, event.type, "m.room.encrypted");
     }
+
+    /// Whether the event holds a message to decrypt: it is encrypted, and
+    /// no redaction emptied its content.
+    pub fn hasCiphertext(event: Event) bool {
+        return event.isEncrypted() and !event.is_redacted;
+    }
 };
 
 /// The algorithm of the Megolm sessions that encrypt room events.

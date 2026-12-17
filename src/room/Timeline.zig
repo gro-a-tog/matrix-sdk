@@ -86,7 +86,8 @@ pub const SendState = enum(u8) {
 
 /// Whether an event came encrypted, and what became of it.
 pub const Encryption = enum(u8) {
-    /// It came in the clear.
+    /// It came in the clear, or a redaction left nothing of it to
+    /// decrypt.
     none,
     /// It came encrypted, and its `type` and `content` are what it
     /// decrypted to.
@@ -215,7 +216,8 @@ pub const Entry = struct {
     /// the store or paged back.
     push: ?push.Actions,
 
-    /// Whether the event came encrypted, decrypted or not.
+    /// Whether the event came encrypted, decrypted or not, and a
+    /// redaction left something of it to decrypt.
     pub fn isEncrypted(e: Entry) bool {
         return e.encryption != .none;
     }
@@ -500,19 +502,23 @@ pub fn find(timeline: *const Timeline, id: []const u8, limit: usize) ?usize {
     return null;
 }
 
-/// Replaces the event at `index` by the bytes a redaction leaves of it.
-pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted_raw: []const u8) Allocator.Error!void {
-    const start = timeline.bytes.items.len;
-    try timeline.bytes.appendSlice(gpa, redacted_raw);
-    try timeline.bytes.appendSlice(gpa, "{}");
+/// Replaces the event at `index` by `redacted`, what a redaction leaves of
+/// it, whose type and content point into its `raw`. An encrypted event
+/// keeps nothing to decrypt, so it reads as none, as it does once the
+/// store loads it again, and no longer as what it decrypted to.
+pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted: Event) Allocator.Error!void {
+    const base = timeline.bytes.items.len;
+    try timeline.bytes.appendSlice(gpa, redacted.raw);
     const item = &timeline.items.items[index];
-    item.raw = .{ .start = @intCast(start), .len = @intCast(redacted_raw.len) };
-    item.content = .{ .start = @intCast(start + redacted_raw.len), .len = 2 };
+    item.raw = .{ .start = @intCast(base), .len = @intCast(redacted.raw.len) };
+    item.type = try timeline.spanOf(gpa, base, redacted.raw, redacted.type);
+    item.content = try timeline.spanOf(gpa, base, redacted.raw, redacted.content);
     item.relation_kind = .none;
     item.plaintext = .{};
     item.sender_device = .unknown;
-    // What it decrypted to is gone with the rest of it.
-    if (item.encryption != .none) item.encryption = .failed;
+    item.encryption = .none;
+    item.failure = .none;
+    item.withheld = .none;
     item.flags.is_redacted = true;
 }
 

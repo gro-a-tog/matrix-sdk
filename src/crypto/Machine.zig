@@ -1475,9 +1475,10 @@ pub fn beginBatch(m: *Machine, room_id: []const u8, events: []const Event) void 
 }
 
 /// What the event at `index` of the batch decrypted to, or null when it
-/// came in the clear. Events are asked for in order; those passed over
-/// are never decrypted, unless they shared a read with one asked for, and
-/// change nothing. A plaintext stays valid until the next batch.
+/// came in the clear or a redaction left nothing of it to decrypt. Events
+/// are asked for in order; those passed over are never decrypted, unless
+/// they shared a read with one asked for, and change nothing. A plaintext
+/// stays valid until the next batch.
 pub fn decryptAt(m: *Machine, store: *Store, index: usize) !?Decryption {
     const b = &m.batch;
     std.lang.assert(index >= b.start and index < b.events.len);
@@ -1510,7 +1511,7 @@ fn readBatch(m: *Machine, store: *Store, from: usize) !void {
     var bytes: usize = 0;
     while (end < b.events.len and count < Batch.max_items) : (end += 1) {
         const e = &b.events[end];
-        if (!e.isEncrypted()) continue;
+        if (!e.hasCiphertext()) continue;
         count += 1;
         // Base64 holds three bytes in four characters, so this is at
         // least what the ciphertext decodes to, padded or not.
@@ -1535,7 +1536,7 @@ const Recent = struct { id: EncodedKey, entry: GroupEntry };
 /// Finds the session of `e`, checks that it may decrypt the event, and
 /// adds the event's message to the batch.
 fn readEvent(m: *Machine, store: *Store, e: *const Event, recent: *?Recent) !Batch.Slot {
-    if (!e.isEncrypted()) return .none;
+    if (!e.hasCiphertext()) return .none;
     const b = &m.batch;
     const c = e.encrypted;
     if (!c.is_megolm) return .{ .failed = .unsupported_algorithm };

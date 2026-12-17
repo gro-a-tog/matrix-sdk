@@ -908,6 +908,28 @@ fn encryption(d: *Driver) !void {
     const bv = b.getRoom(room_id).?;
     const entry = bv.timeline.get(findEvent(bv, replay).?);
     try d.want(entry.encryption == .failed and entry.failure == .replayed, "a replay, not {t} and {t}", .{ entry.encryption, entry.failure });
+
+    try d.step("a message alice deletes reads as deleted, not as one that failed to decrypt, live, on a new device and after a restart");
+    const gone = try d.dupe(try a1.sendText(ar, "a secret to delete", .{}));
+    try d.syncUntil(b, HasBody{ .room_id = room_id, .body = "a secret to delete", .encryption = .decrypted });
+    _ = try a1.redact(ar, gone, null);
+    try d.syncUntil(b, IsRedacted{ .room_id = room_id, .event_id = gone });
+    try wantEmptied(d, b, room_id, gone);
+    // Synapse sends the new device the message already redacted.
+    try wantEmptied(d, try d.device(d.bob, .{}), room_id, gone);
+    try d.reopen(b, bob_store, d.bob);
+    _ = try b.paginateBack(b.getRoom(room_id).?, 5);
+    try wantEmptied(d, b, room_id, gone);
+}
+
+/// Wants the event `event_id` of `room_id` that `c` holds to read as an
+/// encrypted message a redaction emptied: redacted, with nothing to
+/// decrypt and no failure.
+fn wantEmptied(d: *Driver, c: *Client, room_id: []const u8, event_id: []const u8) !void {
+    const r = c.getRoom(room_id).?;
+    const i = findEvent(r, event_id) orelse return d.want(false, "the event {s} in the timeline", .{event_id});
+    const entry = r.timeline.get(i);
+    try d.want(entry.is_redacted and entry.encryption == .none and entry.failure == .none, "redacted with nothing to decrypt, not {t} and {t}", .{ entry.encryption, entry.failure });
 }
 
 /// The content of the encrypted event `raw`, as JSON.

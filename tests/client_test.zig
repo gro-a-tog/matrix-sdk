@@ -740,6 +740,65 @@ test "a restart keeps every session" {
     try expectEqual(key_changes, world.key_changes.items.len);
 }
 
+/// The entry of `room` for the event `event_id`, which must be there.
+fn entryOf(room: *const matrix.Room, event_id: []const u8) !matrix.room.Timeline.Entry {
+    for (0..room.timeline.len()) |i| {
+        const entry = room.timeline.get(i);
+        if (std.mem.eql(u8, entry.id, event_id)) return entry;
+    }
+    return error.TestUnexpectedResult;
+}
+
+/// Checks that `entry` reads as an encrypted event a redaction emptied:
+/// redacted, with nothing to decrypt and no failure.
+fn expectRedactedEncrypted(entry: matrix.room.Timeline.Entry) !void {
+    try expect(entry.is_redacted);
+    try expectEqual(matrix.room.Timeline.Encryption.none, entry.encryption);
+    try expectEqual(matrix.room.Timeline.Failure.none, entry.failure);
+    try expectEqualStrings("m.room.encrypted", entry.type);
+    try expectEqualStrings("{}", entry.content);
+}
+
+test "a redacted encrypted message reads as redacted, not as one that failed to decrypt" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const bob_path = try storePath(&tmp, "bob", &path_buffer);
+    var a: matrix.Client = undefined;
+    try startCryptoClient(s, &a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var target_buffer: [64]u8 = undefined;
+    var target: []const u8 = undefined;
+    {
+        var b: matrix.Client = undefined;
+        try startCryptoClient(s, &b, "bob", "builder", bob_path);
+        defer b.deinit();
+        const vault = a.getRoom(vault_id).?;
+        target = try std.mem.print(&target_buffer, "{s}", .{try a.sendText(vault, "a secret", .{})});
+        _ = try b.sync(.{});
+        try expectEqual(matrix.room.Timeline.Encryption.decrypted, (try entryOf(b.getRoom(vault_id).?, target)).encryption);
+        // The redaction comes after the message: the entry in memory.
+        _ = try a.redact(vault, target, null);
+        _ = try b.sync(.{});
+        try expectRedactedEncrypted(try entryOf(b.getRoom(vault_id).?, target));
+    }
+    {
+        // A device whose first sync brings the message already redacted.
+        var c: matrix.Client = undefined;
+        try startCryptoClient(s, &c, "bob", "builder", ":memory:");
+        defer c.deinit();
+        try expectRedactedEncrypted(try entryOf(c.getRoom(vault_id).?, target));
+    }
+    // The first device again, which loads the message from its store.
+    var b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
+    defer b.deinit();
+    const vault = b.getRoom(vault_id).?;
+    _ = try b.paginateBack(vault, 5);
+    try expectRedactedEncrypted(try entryOf(vault, target));
+}
+
 test "the room's session changes after its message count" {
     const s = try Server.start();
     defer s.stop();

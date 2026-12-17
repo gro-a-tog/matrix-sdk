@@ -1453,7 +1453,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
         var reader = nesting.reader(raw, arena);
         const e = Event.read(&reader) catch continue;
         // Between the rows wait the events of other sessions too.
-        if (!e.isEncrypted() or !std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
+        if (!e.hasCiphertext() or !std.mem.eql(u8, e.encrypted.session_id, session_id)) continue;
         try client.batch_events.append(gpa, e);
         try client.batch_rows.append(gpa, w.row);
     }
@@ -1827,7 +1827,7 @@ fn applyTimeline(client: *Client, r: *Room, update: *const sync_.RoomUpdate, wha
         }
         if (may_repeat and r.timeline.find(e.id, 2 * update.timeline.len) != null) continue;
         const position: Timeline.Position = .{ .chunk = r.chunk, .index = r.next_index };
-        const d: Decrypting = if (e.isEncrypted()) try client.decryptAt(r, e, i) else .{};
+        const d: Decrypting = if (e.hasCiphertext()) try client.decryptAt(r, e, i) else .{};
         const row = (try client.store.putEvent(r.store_id, r.chunk, r.next_index, e.id, e.raw, d.forStore())) orelse continue;
         if (d.missing_session) |*id| try client.noteWaiting(r, id, row);
         if (d.is_unchecked) try client.noteUnchecked(e, row);
@@ -1897,7 +1897,7 @@ fn beginBatch(client: *Client, r: *const Room, events: []const Event) void {
 /// next events. A caller files an event that came in the clear, as most
 /// do, without this call, which copies the event.
 fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decrypting {
-    std.lang.assert(e.isEncrypted());
+    std.lang.assert(e.hasCiphertext());
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
         var d: Decrypting = .{ .clear = .{ .encryption = .missing_session } };
@@ -2054,22 +2054,21 @@ fn applyRedaction(client: *Client, r: *Room, redaction: Event) !void {
     const arena = client.arena.allocator();
     const target = (event.redactsId(redaction, arena) catch return) orelse return;
     if (r.timeline.find(target, r.timeline.len())) |index| {
-        const entry = r.timeline.get(index);
-        const original: Event = .{
-            .raw = entry.raw,
-            .id = entry.id,
-            .type = entry.type,
-            .sender = entry.sender,
-            .state_key = entry.state_key,
-            .origin_server_ts = entry.origin_server_ts,
-            .content = entry.content,
-        };
+        // The event as the server sent it, and not what it decrypted to,
+        // as the store keeps it below. The sync's reader is reading, so
+        // these keep their own nesting.
+        var nesting: json.Nesting = .{};
+        var reader = nesting.reader(r.timeline.get(index).raw, arena);
+        const original = Event.read(&reader) catch return;
         client.scratch.clearRetainingCapacity();
         event.writeRedacted(&client.scratch.writer, original, redaction.id, arena) catch |err| switch (err) {
             error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
-        try r.timeline.redact(gpa, index, client.scratch.written());
+        var redacted_nesting: json.Nesting = .{};
+        var redacted_reader = redacted_nesting.reader(client.scratch.written(), arena);
+        const redacted = Event.read(&redacted_reader) catch return;
+        try r.timeline.redact(gpa, index, redacted);
     }
     if (try client.store.findEvent(r.store_id, target, gpa, &client.stored_json) != null) {
         // The sync's reader is reading, so this one keeps its own nesting.
@@ -2640,7 +2639,7 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
         try client.positions.append(gpa, .{ .chunk = oldest.chunk, .index = loaded.index });
         // An event the store holds encrypted decrypts now when its session
         // came while its room was not in memory, together with the others.
-        if (!loaded.is_decrypted and e.isEncrypted()) try client.batch_events.append(gpa, e);
+        if (!loaded.is_decrypted and e.hasCiphertext()) try client.batch_events.append(gpa, e);
     }
     client.beginBatch(r, client.batch_events.items);
     var next: usize = 0;
@@ -2653,7 +2652,7 @@ fn loadFromStore(client: *Client, r: *Room, oldest: Timeline.Position, limit: us
             const plaintext = client.stored_json.items[loaded.start + loaded.len ..][0..loaded.plaintext_len];
             const device = client.stored_json.items[loaded.start + loaded.len + loaded.plaintext_len ..][0..loaded.device_len];
             try client.addPending(client.clearOf(plaintext, if (device.len != 0) device else null));
-        } else if (e.isEncrypted()) {
+        } else if (e.hasCiphertext()) {
             if (!is_writing and client.crypto != null) {
                 try client.begin();
                 is_writing = true;
@@ -2741,7 +2740,7 @@ fn fetchMessages(client: *Client, r: *Room, oldest: Timeline.Position, token: []
     for (client.events.items, 0..) |e, i| {
         if (e.id.len == 0) continue;
         const index = oldest.index - 1 - @as(i64, @intCast(kept));
-        const d: Decrypting = if (e.isEncrypted()) try client.decryptAt(r, e, i) else .{};
+        const d: Decrypting = if (e.hasCiphertext()) try client.decryptAt(r, e, i) else .{};
         const row = (try client.store.putEvent(r.store_id, oldest.chunk, index, e.id, e.raw, d.forStore())) orelse {
             // The store has this event: the gap is closed. An older chunk
             // that holds it joins this one.

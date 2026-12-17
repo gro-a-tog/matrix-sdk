@@ -361,7 +361,8 @@ typedef enum matrix_send_state {
 } matrix_send_state;
 
 typedef enum matrix_encryption {
-    /* The event came in the clear. */
+    /* The event came in the clear, or a redaction left nothing of it to
+     * decrypt. */
     MATRIX_ENCRYPTION_NONE = 0,
     /* It came encrypted, and type and content are what it decrypted to. */
     MATRIX_ENCRYPTION_DECRYPTED = 1,
@@ -442,9 +443,9 @@ typedef struct matrix_timeline_item {
     matrix_string relation_key;
     matrix_send_state send_state;
     bool is_redacted;
-    /* The event came encrypted: raw is the event as the server sent it,
-     * and encryption says whether type and content are what it decrypted
-     * to. */
+    /* The event came encrypted, and a redaction left something of it to
+     * decrypt: raw is the event as the server sent it, and encryption says
+     * whether type and content are what it decrypted to. */
     bool is_encrypted;
     matrix_encryption encryption;
     /* Why a failed event failed. */
