@@ -347,6 +347,12 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return respond(request, response.written(), .ok);
     };
 
+    // A profile is read with no access token, as the specification has
+    // it, and changed with one.
+    if (segments(path, "/_matrix/client/v3/profile/", &seg_out, &seg_buffer)) |parts| {
+        if (method == .GET) return hs.handleProfile(request, token, parts, w);
+    }
+
     // Everything else needs a session.
     hs.mutex.lockUncancelable(io);
     const session = if (token) |t| hs.world.findSession(t) else null;
@@ -411,7 +417,9 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         defer hs.mutex.unlock(io);
         return respond(request, hs.world.getAccountData(s.user_id, "m.push_rules") orelse "{\"global\":{}}", .ok);
     }
-    if (std.mem.startsWith(u8, path, "/_matrix/client/v3/profile/")) return respond(request, "{}", .ok);
+    if (segments(path, "/_matrix/client/v3/profile/", &seg_out, &seg_buffer)) |parts| {
+        if (method == .PUT) return hs.handleSetProfile(request, s, parts, body);
+    }
     if (std.mem.eql(u8, path, "/_matrix/client/v3/capabilities")) return respond(request, "{\"capabilities\":{}}", .ok);
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
 }
@@ -693,6 +701,60 @@ fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.S
     return respond(request, "{}", .ok);
 }
 
+/// `GET /profile/{userId}` and `GET /profile/{userId}/{keyName}`: the
+/// profile of a user of the world, `M_NOT_FOUND` for a user it does not
+/// have, or `M_FORBIDDEN` when `World.profiles_shared_only` hides it.
+fn handleProfile(hs: *Homeserver, request: *http.Server.Request, token: ?[]const u8, parts: []const []const u8, w: *Io.Writer) HandleError!void {
+    if (parts.len > 2) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
+    const world = hs.lock();
+    defer hs.unlock();
+    if (world.profiles_shared_only) {
+        const session = if (token) |t| world.findSession(t) else null;
+        const may_see = if (session) |s| std.mem.eql(u8, s.user_id, parts[0]) or world.shareRoom(s.user_id, parts[0]) else false;
+        if (!may_see) return respondError(request, .forbidden, "M_FORBIDDEN", "You share no room with this user");
+    }
+    const user = world.findUser(parts[0]) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Profile was not found");
+    const fields = [_]struct { []const u8, ?[]const u8 }{ .{ "displayname", user.display_name }, .{ "avatar_url", user.avatar_url } };
+    try w.writeByte('{');
+    var is_first = true;
+    for (fields) |f| {
+        const value = f[1] orelse continue;
+        if (parts.len == 2 and !std.mem.eql(u8, parts[1], f[0])) continue;
+        if (!is_first) try w.writeByte(',');
+        is_first = false;
+        try std.json.Stringify.encodeJsonString(f[0], .{}, w);
+        try w.writeByte(':');
+        try std.json.Stringify.encodeJsonString(value, .{}, w);
+    }
+    try w.writeByte('}');
+    if (parts.len == 2 and is_first) return respondError(request, .not_found, "M_NOT_FOUND", "The profile has no such field");
+    return respond(request, w.buffered(), .ok);
+}
+
+/// `PUT /profile/{userId}/displayname` and `PUT /profile/{userId}/avatar_url`,
+/// which only the user may do, and which tell their rooms.
+fn handleSetProfile(hs: *Homeserver, request: *http.Server.Request, session: World.Session, parts: []const []const u8, body: []const u8) HandleError!void {
+    if (parts.len != 2) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
+    const is_name = std.mem.eql(u8, parts[1], "displayname");
+    if (!is_name and !std.mem.eql(u8, parts[1], "avatar_url")) return respondError(request, .bad_request, "M_INVALID_PARAM", "Unknown profile field");
+    if (!std.mem.eql(u8, session.user_id, parts[0])) return respondError(request, .forbidden, "M_FORBIDDEN", "You may change only your own profile");
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), body, .{}) catch
+        return respondError(request, .bad_request, "M_NOT_JSON", "The body is not JSON");
+    if (parsed != .object) return respondError(request, .bad_request, "M_BAD_JSON", "The body is no object");
+    const value = stringField(parsed.object, parts[1]);
+    const world = hs.lock();
+    defer hs.unlock();
+    const user = world.findUser(session.user_id).?;
+    if (is_name) {
+        try world.setProfile(user.id, value, user.avatar_url);
+    } else {
+        try world.setProfile(user.id, user.display_name, value);
+    }
+    return respond(request, "{}", .ok);
+}
+
 /// `POST /createRoom`: reads the request as the specification names its
 /// fields and makes the room, or answers with the error the specification
 /// gives: `M_ROOM_IN_USE` for an alias that is taken,
@@ -719,7 +781,7 @@ fn handleCreateRoom(hs: *Homeserver, request: *http.Server.Request, session: Wor
     options.topic = stringField(fields, "topic");
     options.is_direct = if (fields.get("is_direct")) |d| d == .bool and d.bool else false;
     if (stringField(fields, "room_version")) |v| {
-        const supported = [_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11" };
+        const supported = [_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12" };
         for (supported) |known| {
             if (std.mem.eql(u8, known, v)) break;
         } else return respondError(request, .bad_request, "M_UNSUPPORTED_ROOM_VERSION", "Unsupported room version");

@@ -56,8 +56,19 @@ to_device_transactions: std.ArrayList([]const u8) = .empty,
 aliases: std.ArrayList(Alias) = .empty,
 /// How many rooms `/createRoom` made, which names the next.
 created_count: u32 = 0,
+/// Whether a user may see the profile only of those who share a room with
+/// them, as Synapse's `limit_profile_requests_to_users_who_share_rooms`
+/// has it: any other profile request fails with `M_FORBIDDEN`.
+profiles_shared_only: bool = false,
 
-pub const User = struct { id: []const u8, password: []const u8 };
+pub const User = struct {
+    id: []const u8,
+    password: []const u8,
+    /// The user's profile, which their joins carry. The display name is
+    /// their localpart until they set one.
+    display_name: ?[]const u8 = null,
+    avatar_url: ?[]const u8 = null,
+};
 
 pub const Session = struct { token: []const u8, user_id: []const u8, device_id: []const u8 };
 
@@ -211,8 +222,27 @@ pub fn userId(world: *World, name: []const u8) Allocator.Error![]const u8 {
 
 pub fn addUser(world: *World, name: []const u8, password: []const u8) Allocator.Error![]const u8 {
     const id = try world.userId(name);
-    try world.users.append(world.gpa, .{ .id = id, .password = try world.dupe(password) });
+    try world.users.append(world.gpa, .{ .id = id, .password = try world.dupe(password), .display_name = id[1..][0..name.len] });
     return id;
+}
+
+/// The user with `user_id`, or null when the world has none.
+pub fn findUser(world: *const World, user_id: []const u8) ?*User {
+    for (world.users.items) |*u| if (std.mem.eql(u8, u.id, user_id)) return u;
+    return null;
+}
+
+/// Sets the profile of `user_id`, a user of the world, and tells each room
+/// they are joined to with a join that carries it, as Synapse does.
+pub fn setProfile(world: *World, user_id: []const u8, display_name: ?[]const u8, avatar_url: ?[]const u8) Allocator.Error!void {
+    const user = world.findUser(user_id).?;
+    user.display_name = if (display_name) |n| try world.dupe(n) else null;
+    user.avatar_url = if (avatar_url) |u| try world.dupe(u) else null;
+    for (world.rooms.items) |room| {
+        const m = room.membershipOf(user_id) orelse continue;
+        if (!std.mem.eql(u8, m, "join")) continue;
+        _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", user_id) });
+    }
 }
 
 /// Checks a password login. `user` is a localpart or a full user id.
@@ -1142,15 +1172,32 @@ pub fn writeMessages(world: *const World, w: *Writer, room: *const Room, from: u
 // Fixtures.
 
 /// The content of a member event.
-fn memberContent(world: *World, membership: []const u8, display_name: []const u8) Allocator.Error![]const u8 {
-    return world.print("{{\"membership\":\"{s}\",\"displayname\":\"{s}\"}}", .{ membership, display_name });
+/// The content of a member event of `user_id` with `membership`, which
+/// carries their profile: that of the world's user, or their localpart
+/// for a user the world does not know.
+fn memberContent(world: *World, membership: []const u8, user_id: []const u8) Allocator.Error![]const u8 {
+    var content: Writer.Allocating = .init(world.arena.allocator());
+    const w = &content.writer;
+    const user = world.findUser(user_id);
+    const display_name = if (user) |u| u.display_name else user_id[1..std.mem.findScalar(u8, user_id, ':').?];
+    w.print("{{\"membership\":\"{s}\"", .{membership}) catch return error.OutOfMemory;
+    if (display_name) |n| {
+        w.writeAll(",\"displayname\":") catch return error.OutOfMemory;
+        writeString(w, n) catch return error.OutOfMemory;
+    }
+    if (if (user) |u| u.avatar_url else null) |url| {
+        w.writeAll(",\"avatar_url\":") catch return error.OutOfMemory;
+        writeString(w, url) catch return error.OutOfMemory;
+    }
+    w.writeByte('}') catch return error.OutOfMemory;
+    return content.written();
 }
 
 /// Creates a room with the usual first state events, created by `creator`.
 pub fn createRoom(world: *World, local: []const u8, creator: []const u8) Allocator.Error!*Room {
     const room = try world.addRoom(local);
     _ = try world.addEvent(room, .{ .type = "m.room.create", .sender = creator, .state_key = "", .content = try world.print("{{\"room_version\":\"11\",\"creator\":\"{s}\"}}", .{creator}) });
-    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = creator, .state_key = creator, .content = try world.memberContent("join", creator[1..std.mem.findScalar(u8, creator, ':').?]) });
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = creator, .state_key = creator, .content = try world.memberContent("join", creator) });
     _ = try world.addEvent(room, .{ .type = "m.room.power_levels", .sender = creator, .state_key = "", .content = try world.print("{{\"users\":{{\"{s}\":100}},\"users_default\":0,\"events_default\":0,\"state_default\":50}}", .{creator}) });
     _ = try world.addEvent(room, .{ .type = "m.room.join_rules", .sender = creator, .state_key = "", .content = "{\"join_rule\":\"invite\"}" });
     _ = try world.addEvent(room, .{ .type = "m.room.history_visibility", .sender = creator, .state_key = "", .content = "{\"history_visibility\":\"shared\"}" });
@@ -1158,9 +1205,8 @@ pub fn createRoom(world: *World, local: []const u8, creator: []const u8) Allocat
 }
 
 pub fn join(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
-    const local = user_id[1..std.mem.findScalar(u8, user_id, ':').?];
     remember(room, user_id);
-    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", local) });
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", user_id) });
 }
 
 pub fn invite(world: *World, room: *Room, sender: []const u8, user_id: []const u8) Allocator.Error!void {
@@ -1243,21 +1289,50 @@ pub const CreateOptions = struct {
 /// gives: the creation, the creator's join, the power levels, the alias,
 /// the preset's rules, `initial_state`, the name and topic, and the
 /// invites. A `trusted_private_chat` gives each invitee the creator's
-/// power. The caller checks that the alias is free.
+/// power: in a room of version 12, by making them creators too, whom the
+/// power levels then leave out. Power levels in `initial_state` take the
+/// place of the usual ones, as Synapse has it. The caller checks that the
+/// alias is free.
 pub fn createRoomAs(world: *World, creator: []const u8, options: CreateOptions) Allocator.Error!*Room {
     world.created_count += 1;
     var local: [32]u8 = undefined;
     const room = try world.addRoom(std.mem.print(&local, "made{d}", .{world.created_count}) catch unreachable);
     const arena = world.arena.allocator();
-    _ = try world.addEvent(room, .{ .type = "m.room.create", .sender = creator, .state_key = "", .content = try world.print("{{\"room_version\":\"{s}\",\"creator\":\"{s}\"}}", .{ options.room_version, creator }) });
-    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = creator, .state_key = creator, .content = try world.memberContent("join", creator[1..std.mem.findScalar(u8, creator, ':').?]) });
-    var levels: Writer.Allocating = .init(arena);
-    levels.writer.print("{{\"users\":{{\"{s}\":100", .{creator}) catch return error.OutOfMemory;
-    if (options.preset == .trusted_private_chat) for (options.invite) |u| {
-        levels.writer.print(",\"{s}\":100", .{u}) catch return error.OutOfMemory;
-    };
-    levels.writer.writeAll("},\"users_default\":0,\"events_default\":0,\"state_default\":50,\"invite\":0}") catch return error.OutOfMemory;
-    _ = try world.addEvent(room, .{ .type = "m.room.power_levels", .sender = creator, .state_key = "", .content = levels.written() });
+    const has_privileged_creators = std.mem.eql(u8, options.room_version, "12");
+    const trusts_invitees = options.preset == .trusted_private_chat;
+    var create: Writer.Allocating = .init(arena);
+    create.writer.print("{{\"room_version\":\"{s}\"", .{options.room_version}) catch return error.OutOfMemory;
+    if (!has_privileged_creators) {
+        create.writer.print(",\"creator\":\"{s}\"", .{creator}) catch return error.OutOfMemory;
+    } else if (trusts_invitees and options.invite.len != 0) {
+        create.writer.writeAll(",\"additional_creators\":[") catch return error.OutOfMemory;
+        for (options.invite, 0..) |u, i| create.writer.print("{s}\"{s}\"", .{ if (i == 0) "" else ",", u }) catch return error.OutOfMemory;
+        create.writer.writeByte(']') catch return error.OutOfMemory;
+    }
+    create.writer.writeByte('}') catch return error.OutOfMemory;
+    _ = try world.addEvent(room, .{ .type = "m.room.create", .sender = creator, .state_key = "", .content = create.written() });
+    _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = creator, .state_key = creator, .content = try world.memberContent("join", creator) });
+    const has_own_levels = for (options.initial_state) |e| {
+        if (std.mem.eql(u8, e.type, "m.room.power_levels") and e.state_key.len == 0) break true;
+    } else false;
+    if (!has_own_levels) {
+        var levels: Writer.Allocating = .init(arena);
+        const w = &levels.writer;
+        if (has_privileged_creators) {
+            // A creator may not be named, and the upgrade of the room
+            // needs more than the other state, as Synapse sets it.
+            w.writeAll("{\"users\":{}") catch return error.OutOfMemory;
+            w.writeAll(",\"events\":{\"m.room.tombstone\":150}") catch return error.OutOfMemory;
+        } else {
+            w.print("{{\"users\":{{\"{s}\":100", .{creator}) catch return error.OutOfMemory;
+            if (trusts_invitees) for (options.invite) |u| {
+                w.print(",\"{s}\":100", .{u}) catch return error.OutOfMemory;
+            };
+            w.writeByte('}') catch return error.OutOfMemory;
+        }
+        w.writeAll(",\"users_default\":0,\"events_default\":0,\"state_default\":50,\"invite\":0}") catch return error.OutOfMemory;
+        _ = try world.addEvent(room, .{ .type = "m.room.power_levels", .sender = creator, .state_key = "", .content = levels.written() });
+    }
     if (options.alias) |alias| {
         const copy = try world.dupe(alias);
         try world.aliases.append(world.gpa, .{ .alias = copy, .room = room });
