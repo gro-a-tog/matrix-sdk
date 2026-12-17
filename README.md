@@ -67,6 +67,26 @@ library uses, from a world it builds in memory, on 127.0.0.1. It prints
 `wonderland`) in four rooms. `--world bench` builds the benchmark's 500
 rooms. The tests start it in their own process.
 
+Where Synapse answers otherwise in a way the specification allows and a
+client relies on, the fake answers as Synapse does: a state event that
+replaced another carries `unsigned.prev_content`, an invite of a user the
+server does not know goes through, `/createRoom` makes a room of version
+12 unless asked for another, and a sync brings a leave once even after
+the room was forgotten.
+
+## Against Synapse
+
+    sh tests/synapse/run.sh
+
+starts the local Synapse of `tests/synapse/synapse.sh`, registers two
+users for the run, and runs `tests/synapse/driver.zig` against it. The
+driver goes through sessions, rooms, room information, push rules,
+encryption, trust and media with two users and up to five devices of
+one, prints a line for each step, and exits 1 when a step fails. A step
+also fails when the library logs a warning while it runs. `zig build
+synapse` builds the driver alone. The server is shared, so the script
+never stops it, and each run makes users of its own.
+
 ## The command-line client
 
     printf 'wonderland\n' | matrix --homeserver http://127.0.0.1:PORT login alice
