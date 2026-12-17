@@ -388,6 +388,16 @@ test "kicking, banning and unbanning, and the errors of each" {
     try expectError(error.Forbidden, b.ban(b.getRoom(garden_id).?, carol, null));
     try expect(!raised.allows(bob, .{ .kick = alice }));
     try expectError(error.Forbidden, b.kick(b.getRoom(garden_id).?, alice, null));
+
+    // With the ban level within bob's reach and the kick level beyond it,
+    // he may ban but not lift the ban, which needs both.
+    try setGardenLevels(s, "{\"users\":{\"@alice:fake.local\":100,\"@bob:fake.local\":60},\"kick\":70,\"ban\":50}");
+    _ = try b.sync(.{});
+    const split = try b.getPowerLevels(b.getRoom(garden_id).?);
+    try expect(split.allows(bob, .{ .ban = carol }) and !split.allows(bob, .{ .unban = carol }));
+    try b.ban(b.getRoom(garden_id).?, carol, null);
+    try expectError(error.Forbidden, b.unban(b.getRoom(garden_id).?, carol, null));
+    try expectEqualStrings("M_FORBIDDEN", b.diagnostics.getErrcode());
     // An address that is no user id is refused.
     try expectError(error.BadRequest, a.ban(garden, "nobody", null));
     try expectEqualStrings("M_INVALID_PARAM", a.diagnostics.getErrcode());
