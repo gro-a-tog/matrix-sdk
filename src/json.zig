@@ -221,10 +221,25 @@ pub const Nesting = struct {
 
     /// A reader over `input` that keeps its nesting in `n`, which must not
     /// move while the reader is in use. The stack borrows the buffer, and
-    /// `Allocator.failing` refuses to grow it past.
+    /// `refusing` refuses to grow it past.
     pub fn reader(n: *Nesting, input: []const u8, arena: Allocator) Reader {
-        return .init(.failing, input, .{ .bytes = &n.buffer, .bit_len = 0 }, arena);
+        return .init(refusing, input, .{ .bytes = &n.buffer, .bit_len = 0 }, arena);
     }
+
+    /// An allocator that refuses every request, built as
+    /// `Allocator.failing` is but from `Allocator.noRemap` and its kin:
+    /// `std.BitStack` asks to remap the buffer before it asks for new
+    /// bytes, and `failing` takes a remap of memory it never gave for one
+    /// that cannot happen, and reaches `unreachable`.
+    const refusing: Allocator = .{
+        .ptr = undefined,
+        .vtable = &.{
+            .alloc = Allocator.noAlloc,
+            .resize = Allocator.noResize,
+            .remap = Allocator.noRemap,
+            .free = Allocator.noFree,
+        },
+    };
 };
 
 /// Reads the string at `path` in the object `document`, such as
@@ -306,6 +321,21 @@ test Reader {
     try std.testing.expect(try r.boolean());
     try std.testing.expectEqual(null, try r.nextKey());
     stack = r.finish();
+}
+
+test Nesting {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const deepest = @as([512]u8, @splat('[')) ++ @as([512]u8, @splat(']'));
+    var fits: Nesting = .{};
+    var r = fits.reader(&deepest, arena.allocator());
+    try r.skip();
+    // One level more fails as the reader's callers expect, as content they
+    // cannot read.
+    const deeper = "[" ++ deepest ++ "]";
+    var full: Nesting = .{};
+    var too_deep = full.reader(deeper, arena.allocator());
+    try std.testing.expectError(error.OutOfMemory, too_deep.skip());
 }
 
 test findString {
