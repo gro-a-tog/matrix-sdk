@@ -818,6 +818,34 @@ fn roomInformation(d: *Driver) !void {
     const unsigned = parsed.value.object.get("unsigned") orelse return d.want(false, "unsigned in {s}", .{raw});
     const prev = unsigned.object.get("prev_content") orelse return d.want(false, "unsigned.prev_content in {s}", .{raw});
     try d.want(std.mem.eql(u8, prev.object.get("membership").?.string, "join"), "a prev_content with membership join in {s}", .{raw});
+
+    // Carol is a user no one registered, whom Synapse bans all the same.
+    try d.step("bob, below the kick and ban levels, is refused both; alice bans carol, lifts it, and kicks bob");
+    const lowered = try d.print(
+        \\{{"users":{{"{s}":10}},"users_default":0,"events_default":0,"state_default":50,"ban":50,"kick":50,"redact":50,"invite":0}}
+    , .{d.bob});
+    try d.request(a, .PUT, &.{ "rooms", room_id, "state", "m.room.power_levels", "" }, lowered);
+    try d.syncUntil(b, HasLevel{ .room_id = room_id, .user_id = d.bob, .level = 10 });
+    const carol = try std.mem.replaceOwned(u8, d.arena.allocator(), d.alice, "sdk-alice", "sdk-carol");
+    const low = try b.getPowerLevels(br);
+    try d.want(!low.allows(d.bob, .{ .ban = carol }) and !low.allows(d.bob, .{ .kick = d.alice }), "bob's levels not to let him ban or kick", .{});
+    try d.wantError(error.Forbidden, b.ban(br, carol, null));
+    try d.want(eql(b.diagnostics.getErrcode(), "M_FORBIDDEN"), "M_FORBIDDEN, not {s}", .{b.diagnostics.getErrcode()});
+    try d.wantError(error.Forbidden, b.kick(br, d.alice, null));
+    const ar = a.getRoom(room_id).?;
+    try a.ban(ar, carol, "for the driver");
+    try d.syncUntil(b, HasMember{ .room_id = room_id, .user_id = carol, .membership = .ban });
+    try d.wantError(error.Forbidden, a.kick(ar, carol, null));
+    try d.want(eql(a.diagnostics.getErrcode(), "M_BAD_STATE"), "M_BAD_STATE for a kick of a banned user, not {s}", .{a.diagnostics.getErrcode()});
+    try d.wantError(error.Forbidden, b.unban(br, carol, null));
+    try a.unban(ar, carol, null);
+    try d.syncUntil(b, HasMember{ .room_id = room_id, .user_id = carol, .membership = .leave });
+    try d.wantError(error.Forbidden, a.unban(ar, carol, null));
+    try d.want(eql(a.diagnostics.getErrcode(), "M_BAD_STATE"), "M_BAD_STATE for an unban of a user not banned, not {s}", .{a.diagnostics.getErrcode()});
+    try a.kick(ar, d.bob, "the driver is done");
+    try d.syncUntil(b, HasRoom{ .room_id = room_id, .membership = .leave });
+    try d.wantError(error.Forbidden, a.kick(ar, d.bob, null));
+    try d.want(eql(a.diagnostics.getErrcode(), "M_FORBIDDEN"), "M_FORBIDDEN for a kick of a user not in the room, not {s}", .{a.diagnostics.getErrcode()});
 }
 
 fn newestState(r: *const Room, event_type: []const u8, state_key: []const u8) ?usize {
