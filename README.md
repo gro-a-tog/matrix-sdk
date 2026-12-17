@@ -88,11 +88,14 @@ the room was forgotten.
 starts the local Synapse of `tests/synapse/synapse.sh`, registers two
 users for the run, and runs `tests/synapse/driver.zig` against it. The
 driver goes through sessions, rooms, room information, push rules,
-encryption, trust and media with two users and up to five devices of
+encryption, trust and media with two users and up to seven devices of
 one, prints a line for each step, and exits 1 when a step fails. A step
-also fails when the library logs a warning while it runs. `zig build
-synapse` builds the driver alone. The server is shared, so the script
-never stops it, and each run makes users of its own.
+also fails when the library logs a warning while it runs. The driver
+signs out each device it made when its part ends, and the script then
+deletes, with `synapse.sh prune 10 sdk-`, the devices of `sdk-` users
+that no request used for ten minutes. `zig build synapse` builds the
+driver alone. The server is shared, so the script never stops it, and
+each run makes users of its own.
 
 ## The command-line client
 

@@ -962,6 +962,23 @@ pub const Attachment = extern struct {
     thumbnail_content_type: ?[*:0]const u8,
     thumbnail_width: u32,
     thumbnail_height: u32,
+    progress: ?ProgressFn,
+    progress_context: ?*anyopaque,
+};
+
+/// Hears how far an upload went: `sent` of its `total` bytes left for the
+/// server.
+pub const ProgressFn = *const fn (context: ?*anyopaque, sent: u64, total: u64) callconv(.c) void;
+
+/// The context of `Client.sendMediaContext` that passes how far the uploads
+/// went to the caller's function, when it gave one.
+const Progress = struct {
+    function: ?ProgressFn,
+    context: ?*anyopaque,
+
+    pub fn progress(p: Progress, sent: u64, total: u64) void {
+        if (p.function) |f| f(p.context, sent, total);
+    }
 };
 
 fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transaction_id: ?[*:0]const u8, event_id: ?*String) callconv(.c) Status {
@@ -977,7 +994,7 @@ fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transactio
     if (has_thumbnail) thumbnail_source.open(io, a.thumbnail_path, a.thumbnail_data, a.thumbnail_len, &thumbnail_buffer) catch |err| return h.fail(err);
     defer thumbnail_source.close(io);
     const name = optionalSpan(a.filename);
-    const id = h.client.sendMedia(room, .{
+    const id = h.client.sendMediaContext(room, .{
         .kind = switch (a.kind) {
             .image => .image,
             .file => .file,
@@ -999,7 +1016,7 @@ fn sendMedia(h: *Handle, room: *Room, attachment: ?*const Attachment, transactio
             .width = if (a.thumbnail_width != 0) a.thumbnail_width else null,
             .height = if (a.thumbnail_height != 0) a.thumbnail_height else null,
         } else null,
-    }, .{ .transaction_id = optionalSpan(transaction_id) }) catch |err| return h.fail(err);
+    }, .{ .transaction_id = optionalSpan(transaction_id) }, Progress{ .function = a.progress, .context = a.progress_context }) catch |err| return h.fail(err);
     if (event_id) |p| p.* = .of(id);
     return .ok;
 }

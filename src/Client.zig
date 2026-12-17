@@ -3662,18 +3662,59 @@ pub const UploadOptions = struct {
 /// and returns the file's `mxc://` URI, valid until the next request. A
 /// reader that ends early fails with `error.EndOfStream`.
 pub fn upload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions) ![]const u8 {
-    return client.postMedia(reader, size, options, null);
+    return client.uploadContext(reader, size, options, NoProgress{});
+}
+
+/// As `upload`, and tells `context` how far the upload went. `context`
+/// must have a method `progress`, which takes the bytes sent so far and
+/// `size`, both `u64`. It hears of bytes as they leave for the server,
+/// once this process handed them to the system, not as `reader` gives
+/// them: what the body's and the connection's buffers hold is not yet
+/// sent. It is called on this thread each time the count grows, the last
+/// time with `size` once the whole body left, before the server answers.
+pub fn uploadContext(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, context: anytype) ![]const u8 {
+    return client.postMedia(reader, size, options, null, Progress(@TypeOf(context)){ .context = context, .total = size });
 }
 
 /// Encrypts `size` bytes from `reader` with a new key as it uploads them,
 /// and returns the `EncryptedFile` that an event carries, whose URL is
 /// valid until the next request. The server sees no name and no type.
 pub fn uploadEncrypted(client: *Client, reader: *Io.Reader, size: u64) !media.EncryptedFile {
+    return client.uploadEncryptedContext(reader, size, NoProgress{});
+}
+
+/// As `uploadEncrypted`, and tells `context` how far the upload went, as
+/// `uploadContext` does.
+pub fn uploadEncryptedContext(client: *Client, reader: *Io.Reader, size: u64, context: anytype) !media.EncryptedFile {
+    return client.postEncrypted(reader, size, Progress(@TypeOf(context)){ .context = context, .total = size });
+}
+
+fn postEncrypted(client: *Client, reader: *Io.Reader, size: u64, progress: anytype) !media.EncryptedFile {
     const key: media.attachment.Key = .generate(client.io);
     var hash: [Sha256.digest_length]u8 = undefined;
-    const url = try client.postMedia(reader, size, .{}, .{ .key = key, .hash = &hash });
+    const url = try client.postMedia(reader, size, .{}, .{ .key = key, .hash = &hash }, progress);
     return .{ .url = url, .key = key, .sha256 = hash };
 }
+
+/// Tells a caller's `context` of the bytes sent of one upload in a send
+/// that may make more: `before` bytes went up in the uploads before this
+/// one, of `total` in all.
+fn Progress(comptime Context: type) type {
+    return struct {
+        context: Context,
+        before: u64 = 0,
+        total: u64,
+
+        fn sent(p: @This(), n: u64) void {
+            p.context.progress(p.before + n, p.total);
+        }
+    };
+}
+
+/// The context of an upload that tells no one how far it went.
+const NoProgress = struct {
+    fn progress(_: NoProgress, _: u64, _: u64) void {}
+};
 
 const UploadEncryption = struct {
     key: media.attachment.Key,
@@ -3681,13 +3722,13 @@ const UploadEncryption = struct {
     hash: *[Sha256.digest_length]u8,
 };
 
-fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
+fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption, progress: anytype) ![]const u8 {
     client.timed.has_timed_out = false;
     try client.dropEndedConnections();
-    return client.requestUpload(reader, size, options, encryption) catch |err| return client.failOrTimeout(err);
+    return client.requestUpload(reader, size, options, encryption, progress) catch |err| return client.failOrTimeout(err);
 }
 
-fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
+fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption, progress: anytype) ![]const u8 {
     const w = try client.beginUrl("/_matrix/media/v3/upload");
     if (options.filename) |f| {
         w.writeAll("?filename=") catch return error.OutOfMemory;
@@ -3713,16 +3754,18 @@ fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: Upload
     request.transfer_encoding = .{ .content_length = size };
     var send_buffer: [media_buffer_len]u8 = undefined;
     var body = try request.sendBodyUnflushed(&send_buffer);
+    var sending: Sending = .{ .body = &body, .connection = request.connection.?, .size = size };
     if (encryption) |e| {
         var hashed: Io.Writer.Hashed(Sha256) = .initHasher(&body.writer, .init(.{}), &.{});
         var cipher_buffer: [4096]u8 = undefined;
         var cipher: media.attachment.Cipher = .init(&hashed.writer, e.key, &cipher_buffer);
-        try streamUpload(reader, &cipher.writer, size);
+        try streamUpload(reader, &cipher.writer, &sending, progress);
         try cipher.writer.flush();
         e.hash.* = hashed.hasher.finalResult();
-    } else try streamUpload(reader, &body.writer, size);
+    } else try streamUpload(reader, &body.writer, &sending, progress);
     try body.end();
     try request.connection.?.flush();
+    if (sending.told != size) progress.sent(size);
     var response = try request.receiveHead(&.{});
     client.body.clearRetainingCapacity();
     var transfer: [64]u8 = undefined;
@@ -3750,13 +3793,44 @@ fn sendAtOnce(connection: *std.http.Client.Connection) void {
         log.debug("the connection sends uploads in segments: {t}", .{err});
 }
 
-fn streamUpload(reader: *Io.Reader, w: *Io.Writer, size: u64) !void {
-    reader.streamExact64(w, size) catch |err| switch (err) {
-        error.ReadFailed => return error.ReadFailed,
-        error.WriteFailed => return error.WriteFailed,
-        error.EndOfStream => return error.EndOfStream,
-    };
+/// Pumps an upload's `size` bytes from `reader` into `w`, which leads to
+/// the request's body, as `std.Io.Reader.streamExact64` does, and tells
+/// `progress` after each piece if more bytes left for the server.
+fn streamUpload(reader: *Io.Reader, w: *Io.Writer, sending: *Sending, progress: anytype) !void {
+    var remaining = sending.size;
+    while (remaining != 0) {
+        remaining -= reader.stream(w, .limited64(remaining)) catch |err| switch (err) {
+            error.ReadFailed => return error.ReadFailed,
+            error.WriteFailed => return error.WriteFailed,
+            error.EndOfStream => return error.EndOfStream,
+        };
+        const sent = sending.sentBytes();
+        if (sent == sending.told) continue;
+        sending.told = sent;
+        progress.sent(sent);
+    }
 }
+
+/// The body of an upload on its way, and how much of it the caller heard
+/// had left.
+const Sending = struct {
+    body: *const std.http.BodyWriter,
+    connection: *std.http.Client.Connection,
+    size: u64,
+    told: u64 = 0,
+
+    /// The bytes of the body that left this process: those the body
+    /// handed to the connection, less those the connection's buffers
+    /// still hold. Those count the head too until it left, so the count
+    /// is short by the head at first, and through TLS a buffer holds
+    /// ciphertext, a little longer than the bytes it carries.
+    fn sentBytes(s: *const Sending) u64 {
+        const handed = s.size - s.body.state.content_length;
+        var held: u64 = s.connection.writer().buffered().len;
+        if (s.connection.protocol == .tls) held += s.connection.stream_writer.interface.buffered().len;
+        return handed -| held;
+    }
+};
 
 /// The kind of a file message, which names its `msgtype`.
 pub const MediaKind = enum {
@@ -3808,29 +3882,40 @@ pub const Attachment = struct {
 /// keys as `file` and `thumbnail_file`, so the server never sees a byte of
 /// either. Returns the event's id, valid until the next request.
 pub fn sendMedia(client: *Client, r: *Room, attachment: Attachment, options: SendOptions) ![]const u8 {
+    return client.sendMediaContext(r, attachment, options, NoProgress{});
+}
+
+/// As `sendMedia`, and tells `context` how far the uploads went, as
+/// `uploadContext` does: of the thumbnail's bytes and then the file's,
+/// against the sum of their sizes.
+pub fn sendMediaContext(client: *Client, r: *Room, attachment: Attachment, options: SendOptions, context: anytype) ![]const u8 {
     const is_encrypted = r.isEncrypted();
     if (is_encrypted and client.crypto == null) return error.EncryptionUnavailable;
     var content: Io.Writer.Allocating = .init(client.gpa);
     defer content.deinit();
     const w = &content.writer;
-    writeMediaContent(client, w, attachment, is_encrypted) catch |err| switch (err) {
+    const thumbnail_size = if (attachment.thumbnail) |t| t.size else 0;
+    const progress: Progress(@TypeOf(context)) = .{ .context = context, .total = thumbnail_size + attachment.size };
+    writeMediaContent(client, w, attachment, is_encrypted, progress) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => |e| return e,
     };
     return client.sendEvent(r, "m.room.message", content.written(), options);
 }
 
-fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_encrypted: bool) !void {
+fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_encrypted: bool, progress: anytype) !void {
     // Each URI is valid until the next request, so each goes into the
     // content as soon as its upload returns.
+    var file_progress = progress;
     try w.writeAll("{\"info\":{");
     if (attachment.thumbnail) |t| {
+        file_progress.before = t.size;
         if (is_encrypted) {
-            const file = try client.uploadEncrypted(t.reader, t.size);
+            const file = try client.postEncrypted(t.reader, t.size, progress);
             try w.writeAll("\"thumbnail_file\":");
             try file.write(w);
         } else {
-            const url = try client.upload(t.reader, t.size, .{ .content_type = t.content_type });
+            const url = try client.postMedia(t.reader, t.size, .{ .content_type = t.content_type }, null, progress);
             try w.writeAll("\"thumbnail_url\":");
             try json.writeString(w, url);
         }
@@ -3849,14 +3934,14 @@ fn writeMediaContent(client: *Client, w: *Io.Writer, attachment: Attachment, is_
     if (attachment.duration_ms) |n| try w.print(",\"duration\":{d}", .{n});
     try w.writeAll("},");
     if (is_encrypted) {
-        const file = try client.uploadEncrypted(attachment.reader, attachment.size);
+        const file = try client.postEncrypted(attachment.reader, attachment.size, file_progress);
         try w.writeAll("\"file\":");
         try file.write(w);
     } else {
-        const url = try client.upload(attachment.reader, attachment.size, .{
+        const url = try client.postMedia(attachment.reader, attachment.size, .{
             .content_type = attachment.content_type,
             .filename = attachment.filename orelse attachment.body,
-        });
+        }, null, file_progress);
         try w.writeAll("\"url\":");
         try json.writeString(w, url);
     }

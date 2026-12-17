@@ -683,6 +683,10 @@ typedef enum matrix_media_kind {
     MATRIX_MEDIA_AUDIO = 3
 } matrix_media_kind;
 
+/* Hears how far an upload went: sent of its total bytes left for the
+ * server. context is the one the caller gave with the function. */
+typedef void (*matrix_progress_fn)(void *context, uint64_t sent, uint64_t total);
+
 /* A file to send as a message. It starts with its size, as the structs
  * the library fills do, and a field past the size the caller set counts
  * as zero. Zero, or NULL, for a field means none. */
@@ -714,6 +718,14 @@ typedef struct matrix_attachment {
     const char *thumbnail_content_type;
     uint32_t thumbnail_width;
     uint32_t thumbnail_height;
+    /* Called on the calling thread as the thumbnail and then the file go
+     * up, each time more of them left for the server, against the sum of
+     * their sizes. The count is of the bytes this process handed to the
+     * system, so the system's buffers hold the last of them when the
+     * function hears total, before the server answers. NULL calls
+     * nothing. */
+    matrix_progress_fn progress;
+    void *progress_context;
 } matrix_attachment;
 
 /* Uploads the attachment, and its thumbnail first, then sends the message

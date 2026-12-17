@@ -1257,7 +1257,7 @@ fn media(d: *Driver) !void {
     const vault_id = try roomWith(d, a, b, .{ .name = "sdk media", .invite = &.{d.bob}, .is_encrypted = true });
     try sendAndFetch(d, a, b, vault_id, .{ .kind = .image, .body = "gradient.png", .content_type = "image/png", .reader = undefined, .size = image.len, .width = 320, .height = 240 }, image);
 
-    try d.step("a video of four megabytes, in the clear and encrypted");
+    try d.step("a video of four megabytes, in the clear and encrypted, whose uploads tell how far they went");
     const video = try arena.alloc(u8, 4 * 1024 * 1024);
     d.io.random(video);
     const room_id = try roomWith(d, a, b, .{ .name = "sdk films", .invite = &.{d.bob}, .is_encrypted = false });
@@ -1266,13 +1266,35 @@ fn media(d: *Driver) !void {
     try sendAndFetch(d, a, b, vault_id, attachment, video);
 }
 
-/// Sends `bytes` as `attachment` from `a` to the room `room_id`, and
-/// checks that `b` gets the message and downloads the same bytes.
+/// What an upload told of how far it went, as `Client.sendMediaContext`
+/// tells its context.
+const Heard = struct {
+    calls: usize = 0,
+    sent: u64 = 0,
+    total: u64 = 0,
+    is_rising: bool = true,
+
+    pub fn progress(heard: *Heard, sent: u64, total: u64) void {
+        if (heard.calls > 0 and (sent <= heard.sent or total != heard.total)) heard.is_rising = false;
+        heard.calls += 1;
+        heard.sent = sent;
+        heard.total = total;
+    }
+};
+
+/// Sends `bytes` as `attachment` from `a` to the room `room_id`, read in
+/// pieces as a file is, and checks that the upload tells how far it went,
+/// and that `b` gets the message and downloads the same bytes.
 fn sendAndFetch(d: *Driver, a: *Client, b: *Client, room_id: []const u8, attachment: Client.Attachment, bytes: []const u8) !void {
-    var reader: Io.Reader = .fixed(bytes);
+    const pieces = [_]std.testing.Reader.Call{.{ .buffer = bytes }};
+    var no_buffer: [0]u8 = undefined;
+    var reader: std.testing.Reader = .init(&no_buffer, &pieces);
+    reader.artificial_limit = .limited(64 * 1024);
     var with_reader = attachment;
-    with_reader.reader = &reader;
-    const sent = try d.dupe(try a.sendMedia(a.getRoom(room_id).?, with_reader, .{}));
+    with_reader.reader = &reader.interface;
+    var heard: Heard = .{};
+    const sent = try d.dupe(try a.sendMediaContext(a.getRoom(room_id).?, with_reader, .{}, &heard));
+    try d.want(heard.calls >= 2 and heard.is_rising and heard.sent == bytes.len and heard.total == bytes.len, "the upload to tell of more each time, up to {d}, not {d} times up to {d} of {d}{s}", .{ bytes.len, heard.calls, heard.sent, heard.total, if (heard.is_rising) "" else ", not rising" });
     try d.syncUntil(b, HasEvent{ .room_id = room_id, .event_id = sent });
     const br = b.getRoom(room_id).?;
     const i = findEvent(br, sent).?;

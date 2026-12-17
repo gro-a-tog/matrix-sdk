@@ -1854,6 +1854,81 @@ test "an upload of each kind of file message" {
     try std.testing.expectError(error.EndOfStream, c.upload(&short, 10, .{}));
 }
 
+/// Keeps what an upload told its context of how far it went, as
+/// `Client.uploadContext` tells it.
+const Heard = struct {
+    buffer: [256]u64 = undefined,
+    len: usize = 0,
+    total: ?u64 = null,
+    is_total_steady: bool = true,
+
+    pub fn progress(heard: *Heard, sent: u64, total: u64) void {
+        if (heard.total) |t| heard.is_total_steady = heard.is_total_steady and t == total;
+        heard.total = total;
+        if (heard.len == heard.buffer.len) return;
+        heard.buffer[heard.len] = sent;
+        heard.len += 1;
+    }
+
+    fn told(heard: *const Heard) []const u64 {
+        return heard.buffer[0..heard.len];
+    }
+
+    /// Fails unless the upload told of `total` each time, and of more sent
+    /// each time than the last, along the way and at last of all of it.
+    fn expectRisingTo(heard: *const Heard, total: u64) !void {
+        try expect(heard.is_total_steady);
+        try expectEqual(@as(?u64, total), heard.total);
+        try expect(heard.len > 2 and heard.len < heard.buffer.len);
+        for (heard.told()[0 .. heard.len - 1], heard.told()[1..]) |before, after| try expect(before < after);
+        try expectEqual(total, heard.told()[heard.len - 1]);
+    }
+};
+
+test "an upload tells its context how far it went, from the bytes that left for the server" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try startCryptoClient(s, &c, "alice", "wonderland", ":memory:");
+    defer c.deinit();
+    var file: [301_000]u8 = undefined;
+    for (&file, 0..) |*byte, i| byte.* = @truncate((i *% 2654435761) >> 11);
+    // The file comes in pieces, as a file on disk is read, smaller than
+    // the buffer of the request's body. The first count is of more than
+    // one piece, since the buffer held the first few until it passed them
+    // on together.
+    const piece = 5000;
+    const pieces = [_]std.testing.Reader.Call{.{ .buffer = &file }};
+    var no_buffer: [0]u8 = undefined;
+
+    var reader: std.testing.Reader = .init(&no_buffer, &pieces);
+    reader.artificial_limit = .limited(piece);
+    var heard: Heard = .{};
+    _ = try c.uploadContext(&reader.interface, file.len, .{}, &heard);
+    try heard.expectRisingTo(file.len);
+    try expect(heard.told()[0] > piece);
+
+    // A message's thumbnail goes up whole before the first byte of its
+    // file, and the two count as one, in the clear and encrypted.
+    for ([_][]const u8{ garden_id, vault_id }) |room_id| {
+        var file_reader: std.testing.Reader = .init(&no_buffer, &pieces);
+        file_reader.artificial_limit = .limited(piece);
+        var thumbnail_reader: std.Io.Reader = .fixed("a small picture");
+        var heard_both: Heard = .{};
+        _ = try c.sendMediaContext(c.getRoom(room_id).?, .{
+            .kind = .image,
+            .body = "picture.png",
+            .content_type = "image/png",
+            .reader = &file_reader.interface,
+            .size = file.len,
+            .thumbnail = .{ .reader = &thumbnail_reader, .size = 15, .content_type = "image/png" },
+        }, .{}, &heard_both);
+        try heard_both.expectRisingTo(15 + file.len);
+        try expectEqual(15, heard_both.told()[0]);
+        try expect(heard_both.told()[1] > 15 + piece);
+    }
+}
+
 /// The content of the newest event of `room`, which must have decrypted.
 fn lastDecryptedContent(room: *const matrix.Room) ![]const u8 {
     const entry = room.timeline.last().?;
