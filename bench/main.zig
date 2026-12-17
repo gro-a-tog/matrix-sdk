@@ -415,7 +415,7 @@ const Bench = struct {
         const arena = arena_state.allocator();
         const rooms = client.rooms.values();
         const contexts = try arena.alloc(matrix.push.Context, rooms.len);
-        for (rooms, contexts) |room, *context| context.* = (try client.pushContext(room, arena)) orelse return error.NoPushContext;
+        for (rooms, contexts) |room, *context| context.* = (try client.pushContext(room)) orelse return error.NoPushContext;
         var scratch: std.heap.ArenaAllocator = .init(b.gpa);
         defer scratch.deinit();
 

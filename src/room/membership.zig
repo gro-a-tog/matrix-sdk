@@ -136,7 +136,8 @@ pub fn forget(client: *Client, r: *Room) !void {
         break;
     };
     const changes = &client.changes.rooms;
-    if (r.change_index) |i| {
+    if (r.change_index != Room.no_change) {
+        const i = r.change_index;
         _ = changes.orderedRemove(i);
         for (changes.items[i..], i..) |change, j| change.room.change_index = @intCast(j);
     }

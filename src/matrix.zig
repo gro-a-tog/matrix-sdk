@@ -19,6 +19,7 @@ pub const Event = event.Event;
 pub const Room = @import("Room.zig");
 pub const room = struct {
     pub const Timeline = @import("room/Timeline.zig");
+    pub const PowerLevels = @import("room/PowerLevels.zig");
 };
 pub const Store = @import("Store.zig");
 pub const sync = @import("sync.zig");
@@ -33,6 +34,7 @@ test {
     _ = event;
     _ = Room;
     _ = room.Timeline;
+    _ = room.PowerLevels;
     _ = Store;
     _ = sync;
     _ = Client;

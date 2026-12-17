@@ -843,10 +843,11 @@ fn testContext(member_count: u64) push.Context {
         .user_id = me,
         .display_name = "Alice Liddell",
         .member_count = member_count,
-        .power_levels = .{ .content = "{\"users\":{\"@mod:example.org\":50}}" },
-        .arena = testing.allocator,
+        .power_levels = &test_levels,
     };
 }
+
+const test_levels: push.PowerLevels = .{ .users = &.{.{ .name = "@mod:example.org", .level = 50 }}, .has_event = true };
 
 fn testEvent(arena: Allocator, event_type: []const u8, sender: []const u8, state_key: ?[]const u8, content: []const u8) Event {
     return .{ .type = event_type, .sender = sender, .state_key = state_key, .content = .readFrom(content, arena), .raw = "{}" };

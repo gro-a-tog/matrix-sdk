@@ -8,6 +8,7 @@ const Room = @This();
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Timeline = @import("room/Timeline.zig");
+const PowerLevels = @import("room/PowerLevels.zig");
 const RoomSettings = @import("crypto/Machine.zig").RoomSettings;
 
 /// The room's id, such as `!abc:example.org`.
@@ -68,8 +69,11 @@ is_loaded: bool = false,
 /// before it first shares an encrypted room's key, which goes to every
 /// device of every joined member. Syncs keep the list current after.
 has_all_members: bool = false,
-/// Where the room's entry is in the changes of the sync being processed.
-change_index: ?u32 = null,
+/// Where the room's entry is in the changes of the sync being processed,
+/// or `no_change`. No optional, whose flag would grow every room by eight
+/// bytes, as for `typing_notice_until`; those eight bytes hold
+/// `power_levels`.
+change_index: u32 = no_change,
 /// When the server's notice that the user types in the room lapses, in
 /// milliseconds of `std.Io.Clock.awake`, or 0 when the client has not said
 /// the user types, or said last that the user stopped. No optional, whose
@@ -81,6 +85,14 @@ typing_notice_until: i64 = 0,
 /// those events, so that a sync of many waiting events writes one row for
 /// each session.
 waiting_sessions: std.ArrayList(WaitingSession) = .empty,
+/// The room's power levels as `Client.getPowerLevels` read them from the
+/// store, kept until a sync brings a new `m.room.power_levels` or
+/// `m.room.create`, or null until asked. A room no one asks about costs
+/// no more than a pointer.
+power_levels: ?*PowerLevels = null,
+
+/// The `change_index` of a room the sync being processed has not changed.
+pub const no_change = std.math.maxInt(u32);
 
 /// A Megolm session that events of a room wait for.
 pub const WaitingSession = struct {
@@ -159,6 +171,7 @@ pub fn deinit(room: *Room, gpa: Allocator) void {
     room.account_data.deinit(gpa);
     room.timeline.deinit(gpa);
     room.waiting_sessions.deinit(gpa);
+    room.clearPowerLevels(gpa);
     gpa.destroy(room);
 }
 
@@ -194,6 +207,14 @@ pub fn setMember(room: *Room, gpa: Allocator, user_id: []const u8, membership: M
     if (try setString(gpa, &member.display_name, display_name)) changed = true;
     if (try setString(gpa, &member.avatar_url, avatar_url)) changed = true;
     return changed;
+}
+
+/// Forgets the power levels `Client.getPowerLevels` read, which the next
+/// call reads again.
+pub fn clearPowerLevels(room: *Room, gpa: Allocator) void {
+    const levels = room.power_levels orelse return;
+    levels.deinit(gpa);
+    room.power_levels = null;
 }
 
 /// Records the read receipt of `user_id`, unless it has a newer one.

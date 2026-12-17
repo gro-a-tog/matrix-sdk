@@ -94,7 +94,10 @@ pub const Changes = struct {
         /// failed as `mismatched` when its keys were not those the room
         /// key claimed.
         checked: bool = false,
-        _: u2 = 0,
+        /// The room's `m.room.power_levels` or `m.room.create` came anew:
+        /// `Client.getPowerLevels` reads the levels again.
+        power_levels: bool = false,
+        _: u1 = 0,
 
         pub fn isEmpty(what: What) bool {
             return @as(u16, @bitCast(what)) == 0;
