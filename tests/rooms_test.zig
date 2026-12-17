@@ -276,8 +276,11 @@ test "inviting, and the errors of an invite" {
     defer c.deinit();
     const garden = c.getRoom(garden_id).?;
 
-    try expectError(error.NotFound, c.invite(garden, "@nobody:fake.local", null));
-    try expectEqualStrings("M_NOT_FOUND", c.diagnostics.getErrcode());
+    // An address that is no user id is refused, and a user the server
+    // does not know is invited all the same, as Synapse does.
+    try expectError(error.BadRequest, c.invite(garden, "nobody", null));
+    try expectEqualStrings("M_INVALID_PARAM", c.diagnostics.getErrcode());
+    try c.invite(garden, "@nobody:fake.local", null);
     try expectError(error.Forbidden, c.invite(garden, bob, null));
     try expectEqualStrings("M_FORBIDDEN", c.diagnostics.getErrcode());
     s.limitNext();
@@ -341,7 +344,8 @@ test "making rooms, and the errors of making one" {
     try expectEqualStrings("M_UNSUPPORTED_ROOM_VERSION", c.diagnostics.getErrcode());
     try expectError(error.InvalidRoomState, c.createRoom(.{ .initial_state = &.{.{ .type = "m.room.create", .content = "{}" }} }));
     try expectEqualStrings("M_INVALID_ROOM_STATE", c.diagnostics.getErrcode());
-    try expectError(error.NotFound, c.createRoom(.{ .invite = &.{"@nobody:fake.local"} }));
+    try expectError(error.BadRequest, c.createRoom(.{ .invite = &.{"nobody"} }));
+    try expectEqualStrings("M_INVALID_PARAM", c.diagnostics.getErrcode());
     try expectError(error.BadRequest, c.createRoom(.{ .initial_state = &.{.{ .type = "m.room.topic", .content = "not json" }} }));
     try expectEqual(@as(u16, 400), c.diagnostics.status);
     s.limitNext();

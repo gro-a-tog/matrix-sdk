@@ -575,7 +575,9 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
             return respondError(request, .bad_request, "M_BAD_JSON", "An invite names a user_id");
         defer parsed.deinit();
         const user_id = parsed.value.user_id;
-        if (!hs.world.hasUser(user_id)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown user");
+        // A user the server does not know is invited all the same, as
+        // Synapse invites them.
+        if (!isUserId(user_id)) return respondError(request, .bad_request, "M_INVALID_PARAM", "Expected a user id of the form @localpart:domain");
         const theirs = room.membershipOf(user_id) orelse "leave";
         if (std.mem.eql(u8, theirs, "join")) return respondError(request, .forbidden, "M_FORBIDDEN", "The user is already in the room");
         if (std.mem.eql(u8, theirs, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "The user is banned from the room");
@@ -685,6 +687,13 @@ fn handleLeave(hs: *Homeserver, request: *http.Server.Request, session: World.Se
     if (std.mem.eql(u8, membership, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "You are banned from this room");
     if (!std.mem.eql(u8, membership, "leave")) try world.leave(room, session.user_id, parsed.value.reason);
     return respond(request, "{}", .ok);
+}
+
+/// Whether `s` has the form of a user id, `@localpart:domain`.
+fn isUserId(s: []const u8) bool {
+    if (s.len < 4 or s[0] != '@') return false;
+    const colon = std.mem.findScalar(u8, s, ':') orelse return false;
+    return colon > 1 and colon + 1 < s.len;
 }
 
 /// `POST /rooms/{roomId}/forget`, for a room the user has left. The fake
@@ -817,7 +826,7 @@ fn handleCreateRoom(hs: *Homeserver, request: *http.Server.Request, session: Wor
     options.initial_state = state.items;
     const world = hs.lock();
     defer hs.unlock();
-    for (options.invite) |u| if (!world.hasUser(u)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown user");
+    for (options.invite) |u| if (!isUserId(u)) return respondError(request, .bad_request, "M_INVALID_PARAM", "Expected a user id of the form @localpart:domain");
     if (stringField(fields, "room_alias_name")) |name| {
         const alias = try std.fmt.allocPrint(arena, "#{s}:{s}", .{ name, world.server_name });
         if (world.findAlias(alias) != null) return respondError(request, .bad_request, "M_ROOM_IN_USE", "Room alias already taken");
