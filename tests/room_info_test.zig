@@ -464,9 +464,11 @@ test "a member event that changes a name carries the content before it, as Synap
     _ = try b.sync(.{});
     const raw = newestMember(garden, alice).?;
     const a = arena.allocator();
-    try expectEqualStrings("join", (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "membership" }, a)).?);
-    try expectEqualStrings(before, (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "displayname" }, a)).?);
-    try expectEqualStrings(alice, (try matrix.json.findString(raw, &.{ "unsigned", "prev_sender" }, a)).?);
+    // A field that is missing reads as empty, so that the test fails
+    // rather than stops.
+    try expectEqualStrings("join", (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "membership" }, a)) orelse "");
+    try expectEqualStrings(before, (try matrix.json.findString(raw, &.{ "unsigned", "prev_content", "displayname" }, a)) orelse "");
+    try expectEqualStrings(alice, (try matrix.json.findString(raw, &.{ "unsigned", "prev_sender" }, a)) orelse "");
     try expect((try matrix.json.findString(raw, &.{ "unsigned", "replaces_state" }, a)) != null);
 
     // A first join replaced nothing, and carries none.
