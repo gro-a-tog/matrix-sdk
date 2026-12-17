@@ -1,10 +1,13 @@
-"""Runs the command-line client on a terminal of its own and types the
-password when it asks, as a person would, for tests/cli/password.sh.
+"""Runs the command-line client on a terminal of its own and types a
+secret when it asks, as a person would, for tests/cli/password.sh and
+tests/cli/secrets.sh.
 
-    python3 -I tests/cli/tty.py PASSWORD COMMAND...
+    python3 -I tests/cli/tty.py [--prompt TEXT] [--expect TEXT] SECRET COMMAND...
 
-It prints what the terminal showed, and exits 1 when the client did not
-ask, did not log in, or echoed the password.
+The client asks with TEXT, "password: " unless --prompt says otherwise,
+and shows the --expect TEXT, "logged in as" unless it says otherwise, once
+it took the secret. It prints what the terminal showed, and exits 1 when
+the client did not ask, did not succeed, or echoed the secret.
 """
 
 import os
@@ -33,29 +36,38 @@ def read_until(fd, out, done, seconds):
 
 
 def main():
-    password = sys.argv[1].encode()
-    command = sys.argv[2:]
+    args = sys.argv[1:]
+    prompt = b"password: "
+    success = "logged in as"
+    while args and args[0] in ("--prompt", "--expect"):
+        if args[0] == "--prompt":
+            prompt = args[1].encode()
+        else:
+            success = args[1]
+        args = args[2:]
+    secret = args[0].encode()
+    command = args[1:]
     pid, fd = pty.fork()
     if pid == 0:
         os.execv(command[0], command)
     out = bytearray()
-    read_until(fd, out, lambda o: b"password: " in o, 30)
-    asked = b"password: " in out
+    read_until(fd, out, lambda o: prompt in o, 30)
+    asked = prompt in out
     if asked:
-        os.write(fd, password + b"\n")
+        os.write(fd, secret + b"\n")
     read_until(fd, out, lambda o: False, 30)
     _, wait_status = os.waitpid(pid, 0)
     shown = out.decode(errors="replace")
     print("the terminal showed: " + repr(shown))
     ok = True
     if not asked:
-        print("!! the client did not ask for the password")
+        print("!! the client did not ask for the secret")
         ok = False
-    if password in out:
-        print("!! the terminal echoed the password")
+    if secret in out:
+        print("!! the terminal echoed the secret")
         ok = False
-    if "logged in as" not in shown or os.waitstatus_to_exitcode(wait_status) != 0:
-        print("!! the client did not log in")
+    if success not in shown or os.waitstatus_to_exitcode(wait_status) != 0:
+        print("!! the client did not show " + repr(success))
         ok = False
     sys.exit(0 if ok else 1)
 
