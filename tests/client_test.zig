@@ -69,6 +69,29 @@ const Server = struct {
         defer s.hs.unlock();
         _ = try world.say(world.findRoom(room_id).?, sender, body);
     }
+
+    /// Sets one of the server's switches, `end_after_next` or `drop_next`.
+    fn set(s: *Server, comptime name: []const u8) void {
+        _ = s.hs.lock();
+        defer s.hs.unlock();
+        @field(s.hs, name) = true;
+    }
+
+    /// Waits until the server has ended `count` connections by its
+    /// switches.
+    fn waitEnded(s: *Server, count: u32) !void {
+        for (0..1000) |_| {
+            if (s.hs.ended_connections.load(.acquire) >= count) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
+    fn createdRooms(s: *Server) u32 {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        return world.created_count;
+    }
 };
 
 /// The bodies of the text messages in `room`'s timeline, oldest first.
@@ -214,6 +237,105 @@ test "a sync waits its long poll on top of the request's timeout" {
     // The server holds this sync for 300 ms, with nothing to send.
     const changes = try c.sync(.{ .timeout_ms = 300 });
     try expectEqual(@as(usize, 0), changes.rooms.items.len);
+}
+
+test "a request after the server ended a kept connection goes out on a new one, whatever it asks" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    // The server ends the connection after its answer, as one ends a
+    // connection that waits too long, and says nothing of it.
+    s.set("end_after_next");
+    _ = try c.whoami();
+    try s.waitEnded(1);
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
+    // A request that the server must not take twice goes out as well,
+    // since the client saw the end before it sent.
+    s.set("end_after_next");
+    _ = try c.whoami();
+    try s.waitEnded(2);
+    const created = s.createdRooms();
+    _ = try c.createRoom(.{ .name = "after the end" });
+    try expectEqual(created + 1, s.createdRooms());
+}
+
+test "a request that the server dropped unanswered goes out again only when the server may take it twice" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    try s.aliceClient(&c, .{});
+    defer c.deinit();
+    s.set("drop_next");
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
+    try expectEqual(@as(u32, 1), s.hs.ended_connections.load(.acquire));
+    // The server may have made the room before it ended the connection, so
+    // the client does not ask again.
+    s.set("drop_next");
+    const created = s.createdRooms();
+    try std.testing.expectError(error.HttpConnectionClosing, c.createRoom(.{ .name = "dropped" }));
+    try expectEqual(created, s.createdRooms());
+    // The next request goes out on a new connection.
+    _ = try c.createRoom(.{ .name = "after the drop" });
+    try expectEqual(created + 1, s.createdRooms());
+}
+
+test "a request that failed as it went out leaves its connection out of the pool" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    // A request that waits for the rest of another's body fails in a
+    // second, not thirty.
+    try s.aliceClient(&c, .{ .request_timeout_ms = 1000 });
+    defer c.deinit();
+    // An upload whose file ends before its size leaves the server waiting
+    // for the rest of the body.
+    var file: std.Io.Reader = .fixed("only the start");
+    try std.testing.expectError(error.EndOfStream, c.upload(&file, 1000, .{ .content_type = "text/plain" }));
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
+}
+
+/// Sends `body` to alice's account data, as a request that a test cancels.
+fn sendLong(c: *matrix.Client, body: []const u8) anyerror!void {
+    _ = try c.beginUrl("/_matrix/client/v3/user/@alice:fake.local/account_data/m.long");
+    try c.send(.PUT, body, .token);
+}
+
+test "a request cancelled as it went out leaves its connection out of the pool" {
+    const s = try Server.start();
+    defer s.stop();
+    var c: matrix.Client = undefined;
+    // A request that waits for the rest of another's body fails in a
+    // second, not thirty.
+    try s.aliceClient(&c, .{ .request_timeout_ms = 1000 });
+    defer c.deinit();
+    // The server stops reading, and a body far larger than what the
+    // connection holds waits in its write, where the app cancels it, as it
+    // cancels a sync when the user asks for something.
+    const body = try gpa.alloc(u8, 32 << 20);
+    defer gpa.free(body);
+    @memset(body, 'a');
+    s.set("hold_next");
+    var task = try io.concurrent(sendLong, .{ &c, body });
+    for (0..1000) |_| {
+        {
+            _ = s.hs.lock();
+            defer s.hs.unlock();
+            if (s.hs.is_holding) break;
+        }
+        try io.sleep(.fromMilliseconds(1), .awake);
+    }
+    try io.sleep(.fromMilliseconds(50), .awake);
+    // The writer reports the cancelled write as failed, as the app logged
+    // it of a backup that its sync was making.
+    try std.testing.expectError(error.WriteFailed, task.cancel(io));
+    {
+        _ = s.hs.lock();
+        defer s.hs.unlock();
+        s.hs.is_holding = false;
+    }
+    try expectEqualStrings(alice, (try c.whoami()).user_id);
 }
 
 test "login, whoami and logout" {

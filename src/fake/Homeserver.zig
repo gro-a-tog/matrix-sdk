@@ -54,6 +54,20 @@ limit_next: bool = false,
 /// How many typing notices it took, and the timeout of the latest.
 typing_requests: u32 = 0,
 last_typing_timeout_ms: ?u64 = null,
+/// Whether the connection of the next request ends once its answer has
+/// gone, with nothing in the answer to say so, as a server or a proxy ends
+/// a kept connection that waits longer than it keeps one.
+end_after_next: bool = false,
+/// Whether the next request is read whole and its connection ends with no
+/// answer, as when a kept connection ends as a request crosses its end.
+drop_next: bool = false,
+/// How many connections `end_after_next` and `drop_next` ended.
+ended_connections: std.atomic.Value(u32) = .init(0),
+/// Whether the server reads the head of the next request and nothing more
+/// while `is_holding`, which it sets, stays set, as a server that stops
+/// reading, so that a long body fills the connection and its writes wait.
+hold_next: bool = false,
+is_holding: bool = false,
 
 const Connection = struct {
     stream: Io.net.Stream,
@@ -190,15 +204,57 @@ fn serveConnection(hs: *Homeserver, c: *Connection) void {
         // Read now: once the handler has read a body, std's reader is ready
         // for the next request, even when this one asked to close.
         const keep_alive = request.head.keep_alive;
+        if (hs.take(&hs.drop_next)) {
+            if (request.head.method.requestHasBody()) {
+                var body_buffer: [64]u8 = undefined;
+                const body = request.readerExpectContinue(&body_buffer) catch return;
+                _ = body.discardRemaining() catch return;
+            }
+            return hs.endConnection(c);
+        }
+        if (hs.take(&hs.hold_next)) hs.hold();
+        const end_after = hs.take(&hs.end_after_next);
+        // The target, copied before the body's reading reuses the buffer
+        // that holds the head.
+        var target_buffer: [256]u8 = undefined;
+        const target_len = @min(request.head.target.len, target_buffer.len);
+        @memcpy(target_buffer[0..target_len], request.head.target[0..target_len]);
         hs.handle(&request, &response, &scratch) catch |err| switch (err) {
             error.ConnectionDropped => return,
             else => {
-                std.log.err("fake homeserver: {s} failed: {t}", .{ request.head.target, err });
+                std.log.err("fake homeserver: {s} failed: {t}", .{ target_buffer[0..target_len], err });
                 return;
             },
         };
         if (!keep_alive) return;
+        if (end_after) return hs.endConnection(c);
     }
+}
+
+/// Reads and clears one of the switches that the caller sets with the
+/// world locked.
+fn take(hs: *Homeserver, flag: *bool) bool {
+    hs.mutex.lockUncancelable(hs.io);
+    defer hs.mutex.unlock(hs.io);
+    defer flag.* = false;
+    return flag.*;
+}
+
+/// Waits while `is_holding` stays set, which the caller clears with the
+/// world locked, or until the server stops.
+fn hold(hs: *Homeserver) void {
+    const io = hs.io;
+    hs.mutex.lockUncancelable(io);
+    defer hs.mutex.unlock(io);
+    hs.is_holding = true;
+    while (hs.is_holding and !hs.is_stopping) hs.changed.waitUncancelable(io, &hs.mutex);
+}
+
+/// Ends `c` at once, so that its client sees the end before it next sends,
+/// and counts it.
+fn endConnection(hs: *Homeserver, c: *Connection) void {
+    c.stream.shutdown(hs.io, .both) catch {};
+    _ = hs.ended_connections.fetchAdd(1, .release);
 }
 
 /// The parts of a request's target.
@@ -306,12 +362,18 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     const is_upload = std.mem.eql(u8, path, "/_matrix/media/v3/upload");
 
     // The body, read before the head's strings expire. An upload may be
-    // as large as the media repository's limit.
+    // as large as the media repository's limit, and a larger body is
+    // refused, as Synapse refuses it. A body that ends with its connection
+    // is a client gone.
     var body_buffer: [64]u8 = undefined;
-    const body: []u8 = if (method == .POST or method == .PUT)
-        try (try request.readerExpectContinue(&body_buffer)).allocRemaining(hs.gpa, .limited(if (is_upload) max_upload else 1 << 20))
-    else
-        &.{};
+    const body: []u8 = if (method == .POST or method == .PUT) read: {
+        const reader = request.readerExpectContinue(&body_buffer) catch return error.ConnectionDropped;
+        break :read reader.allocRemaining(hs.gpa, .limited(if (is_upload) max_upload else 1 << 20)) catch |err| switch (err) {
+            error.StreamTooLong => return respondError(request, .payload_too_large, "M_TOO_LARGE", "The request is too large"),
+            error.ReadFailed => return error.ConnectionDropped,
+            error.OutOfMemory => |e| return e,
+        };
+    } else &.{};
     defer hs.gpa.free(body);
 
     response.clearRetainingCapacity();

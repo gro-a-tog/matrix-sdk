@@ -636,29 +636,11 @@ pub const Auth = enum { none, token };
 
 /// Sends the request whose URL is in `url`, and puts the response's body
 /// in `body`. A response that is not a success fills `diagnostics` and
-/// fails with the error its `errcode` names.
+/// fails with the error its `errcode` names. A request goes out once more,
+/// on a new connection, when the server had ended the kept connection it
+/// went out on, as `Lost` tells.
 pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth) !void {
-    client.body.clearRetainingCapacity();
-    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
-    const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
-        .none => .omit,
-        .token => .{ .override = client.authorization orelse return error.NotLoggedIn },
-    };
-    client.timed.has_timed_out = false;
-    const result = client.http.fetch(.{
-        .location = .{ .uri = uri },
-        .method = method,
-        .payload = payload,
-        .response_writer = &client.body.writer,
-        .redirect_buffer = &client.redirect_buffer,
-        .decompress_buffer = client.decompress_buffer,
-        .headers = .{
-            .authorization = authorization,
-            .content_type = if (payload != null) .{ .override = "application/json" } else .default,
-        },
-    }) catch |err| return client.failOrTimeout(err);
-    if (result.status.class() == .success) return;
-    return client.fail(@backingInt(result.status), client.body.written());
+    return client.sendAs(method, payload, auth, .plain);
 }
 
 /// Sends a request whose body holds a secret, such as a password, as
@@ -697,19 +679,115 @@ pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth:
         error.WriteFailed => unreachable,
     };
     std.lang.assert(w.end == bytes.len);
-    try client.sendZeroing(method, bytes, auth);
+    try client.sendAs(method, bytes, auth, .secret);
 }
 
-/// Sends `payload` as `send` does, and zeroes the connection's write
-/// buffer after, on every path. It makes the request itself, as
-/// `std.http.Client.fetch` does, since `fetch` lets go of the connection
-/// before it returns.
-fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
+/// What a request's body holds, which tells what its connection may keep
+/// of it after.
+const Payload = enum {
+    plain,
+    /// A secret, which the connection's write buffer must not keep.
+    secret,
+};
+
+/// How a request's connection failed, which tells whether the request may
+/// go out again on a new connection. A server ends a kept connection that
+/// waited too long, and the end may cross a request on the way.
+const Lost = enum {
+    /// The server answered, or the request failed some other way.
+    no,
+    /// A write failed as the server had ended the connection, so that the
+    /// server took no whole request, and any request may go out again.
+    unsent,
+    /// The server ended the connection before a byte of its answer, maybe
+    /// after it took the whole request, so that only a request that the
+    /// server may take twice to the same end, as `isRepeatable` tells,
+    /// goes out again.
+    unanswered,
+
+    fn ofSend(connection: *const std.http.Client.Connection) Lost {
+        const err = connection.stream_writer.err orelse return .no;
+        return switch (err) {
+            // `std.Io.Threaded` reads `EPIPE` as `SocketUnconnected`.
+            error.ConnectionResetByPeer, error.SocketUnconnected => .unsent,
+            else => .no,
+        };
+    }
+
+    fn ofHead(connection: *std.http.Client.Connection, err: anyerror) Lost {
+        if (err == error.HttpConnectionClosing) return .unanswered;
+        if (err != error.ReadFailed) return .no;
+        const read_err = connection.stream_reader.err orelse return .no;
+        if (read_err != error.ConnectionResetByPeer) return .no;
+        return if (connection.reader().bufferedLen() == 0) .unanswered else .no;
+    }
+
+    fn allowsAgain(lost: Lost, method: std.http.Method, url: []const u8) bool {
+        return switch (lost) {
+            .no => false,
+            .unsent => true,
+            .unanswered => isRepeatable(method, url),
+        };
+    }
+};
+
+/// Whether the server may take the request to `url` twice to the same end,
+/// so that one whose answer never came may go out again. A GET reads, and
+/// each PUT the client makes sets what its path or transaction id names. Of
+/// the POSTs, those of `repeatable_posts` read keys or set again what they
+/// set, as Synapse takes a membership the user has already, while the rest
+/// make something anew, such as a room, a login, a backup version or a
+/// claim of one-time keys, or are refused a second time, as a kick, an
+/// unban and a logout are. A DELETE is refused a second time.
+fn isRepeatable(method: std.http.Method, url: []const u8) bool {
+    switch (method) {
+        .GET, .HEAD, .PUT => return true,
+        .POST => {},
+        else => return false,
+    }
+    const path = url[0 .. std.mem.findScalar(u8, url, '?') orelse url.len];
+    for (repeatable_posts) |suffix| if (std.mem.endsWith(u8, path, suffix)) return true;
+    // `/join/{roomIdOrAlias}` and `/rooms/{roomId}/receipt/{type}/{eventId}`,
+    // whose ids hold no `/` but escaped.
+    return std.mem.find(u8, path, "/v3/join/") != null or std.mem.find(u8, path, "/receipt/") != null;
+}
+
+const repeatable_posts = [_][]const u8{
+    "/keys/upload",
+    "/keys/query",
+    "/keys/signatures/upload",
+    "/keys/device_signing/upload",
+    "/join",
+    "/leave",
+    "/invite",
+    "/ban",
+    "/forget",
+};
+
+fn sendAs(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth, kind: Payload) !void {
     client.timed.has_timed_out = false;
-    return client.requestZeroing(method, payload, auth) catch |err| return client.failOrTimeout(err);
+    try client.dropEndedConnections();
+    const is_kept = client.http.connection_pool.free_len != 0;
+    var lost: Lost = .no;
+    client.exchange(method, payload, auth, kind, &lost) catch |err| {
+        if (!is_kept or !lost.allowsAgain(method, client.url.written())) return client.failOrTimeout(err);
+        log.debug("the server ended a kept connection before it answered: {t}; sending again on a new one", .{err});
+        // The other kept connections waited as long.
+        try client.dropKeptConnections();
+        client.timed.has_timed_out = false;
+        client.exchange(method, payload, auth, kind, &lost) catch |again| return client.failOrTimeout(again);
+    };
 }
 
-fn requestZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
+/// Makes the request whose URL is in `url` and reads the response into
+/// `body`, as `std.http.Client.fetch` does, and lets the connection go back
+/// to the pool only once the response came whole. `fetch`, through
+/// `Request.deinit`, keeps a connection whose request failed before the
+/// response's head, though the request went out in part or whole, and the
+/// next request on it would read this one's answer, or the server would
+/// read it as the rest of this one. `lost` says whether the connection
+/// failed as `Lost` tells.
+fn exchange(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth, kind: Payload, lost: *Lost) !void {
     client.body.clearRetainingCapacity();
     const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
     const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
@@ -718,28 +796,27 @@ fn requestZeroing(client: *Client, method: std.http.Method, payload: []const u8,
     };
     var req = try client.http.request(method, uri, .{
         // A request with a body follows no redirect, as in `fetch`.
-        .redirect_behavior = .unhandled,
+        .redirect_behavior = if (payload == null) @fromBackingInt(@intCast(3)) else .unhandled,
         .headers = .{
             .authorization = authorization,
-            .content_type = .{ .override = "application/json" },
+            .content_type = if (payload != null) .{ .override = "application/json" } else .default,
         },
     });
     defer req.deinit();
+    var is_whole = false;
     // This runs before `deinit` gives the connection back to the pool.
     defer if (req.connection) |connection| {
-        const w = connection.writer();
-        // Bytes that a failure left unsent would go out zeroed with the
-        // next request, so the connection closes instead.
-        if (w.end != 0) connection.closing = true;
-        std.crypto.secureZero(u8, w.buffer);
+        if (!is_whole) connection.closing = true;
+        if (kind == .secret) std.crypto.secureZero(u8, connection.writer().buffer);
     };
-    req.transfer_encoding = .{ .content_length = payload.len };
-    var body = try req.sendBodyUnflushed(&.{});
-    try body.writer.writeAll(payload);
-    try body.end();
-    try req.connection.?.flush();
-
-    var response = try req.receiveHead(&.{});
+    writeRequest(&req, payload) catch |err| {
+        lost.* = .ofSend(req.connection.?);
+        return err;
+    };
+    var response = req.receiveHead(&client.redirect_buffer) catch |err| {
+        if (req.connection) |connection| lost.* = .ofHead(connection, err);
+        return err;
+    };
     const decompress_buffer: []u8 = switch (response.head.content_encoding) {
         .identity => &.{},
         .zstd, .deflate, .gzip => client.decompress_buffer,
@@ -752,9 +829,60 @@ fn requestZeroing(client: *Client, method: std.http.Method, payload: []const u8,
         error.ReadFailed => return bodyFailure(&response),
         else => |e| return e,
     };
+    is_whole = true;
     const status = response.head.status;
     if (status.class() == .success) return;
     return client.fail(@backingInt(status), client.body.written());
+}
+
+fn writeRequest(req: *std.http.Client.Request, payload: ?[]const u8) Io.Writer.Error!void {
+    const p = payload orelse return req.sendBodiless();
+    req.transfer_encoding = .{ .content_length = p.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(p);
+    try body.end();
+    try req.connection.?.flush();
+}
+
+/// Closes each kept connection that the server ended, or that holds bytes
+/// no request asked for, so that no request goes out on one. A kept
+/// connection of HTTP/1.1 has nothing to read while it waits: a server that
+/// ends it sends its end, or a 408 before it, which `poll` reports as
+/// readable. `std.http.Client` reuses a connection without a look, and its
+/// pool has no call for one, so this walks the pool's free list under its
+/// mutex, as `ConnectionPool.resize` does. `std.Io` offers no `poll` of a
+/// socket, so it goes through `std.posix`, as `sendAtOnce` does; Windows
+/// has only the bytes looked at.
+fn dropEndedConnections(client: *Client) Io.Cancelable!void {
+    const io = client.http.io;
+    const pool = &client.http.connection_pool;
+    if (pool.free_len == 0) return;
+    try pool.mutex.lock(io);
+    defer pool.mutex.unlock(io);
+    var next = pool.free.first;
+    while (next) |node| {
+        next = node.next;
+        const connection: *std.http.Client.Connection = @alignCast(@fieldParentPtr("pool_node", node));
+        if (!isEnded(connection)) continue;
+        pool.free.remove(node);
+        pool.free_len -= 1;
+        connection.destroy(io);
+    }
+}
+
+fn isEnded(connection: *std.http.Client.Connection) bool {
+    if (connection.reader().bufferedLen() != 0 or connection.stream_reader.interface.bufferedLen() != 0) return true;
+    if (@import("builtin").os.tag == .windows) return false;
+    var fds = [1]std.posix.pollfd{.{ .fd = connection.stream_reader.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+    return (std.posix.poll(&fds, 0) catch return false) != 0;
+}
+
+/// Closes every kept connection, so that the next request makes a new one.
+fn dropKeptConnections(client: *Client) Io.Cancelable!void {
+    const pool = &client.http.connection_pool;
+    const size = pool.free_size;
+    try pool.resize(client.http.io, 0);
+    try pool.resize(client.http.io, size);
 }
 
 /// Lets go of the response body's buffer once a large response grew it,
@@ -3381,6 +3509,7 @@ fn keepContentType(client: *Client, content_type: []const u8) []const u8 {
 /// new route with 404 and `M_UNRECOGNIZED` lacks it, which the client
 /// remembers.
 fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const u8, media_id: []const u8, thumbnail: ?ThumbnailOptions) !std.http.Client.Response {
+    var is_again = false;
     while (true) {
         const is_legacy = client.has_legacy_media;
         const w = try client.beginUrl(if (is_legacy) "/_matrix/media/v3/" else "/_matrix/client/v1/media/");
@@ -3393,6 +3522,8 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
             if (t.animated) w.writeAll("&animated=true") catch return error.OutOfMemory;
         }
         const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+        try client.dropEndedConnections();
+        const is_kept = client.http.connection_pool.free_len != 0;
         request.* = try client.http.request(.GET, uri, .{ .headers = .{
             // The old routes take no access token.
             .authorization = if (is_legacy) .omit else .{ .override = client.authorization orelse return error.NotLoggedIn },
@@ -3400,10 +3531,19 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
             // encrypted file is of.
             .accept_encoding = .omit,
         } });
-        errdefer request.deinit();
-        try request.sendBodiless();
-        var response = try request.receiveHead(&client.redirect_buffer);
+        var lost: Lost = .no;
+        var response = openHead(request, &client.redirect_buffer, &lost) catch |err| {
+            // The connection may hold the request in part, as in `exchange`.
+            if (request.connection) |connection| connection.closing = true;
+            request.deinit();
+            if (is_again or !is_kept or !lost.allowsAgain(.GET, client.url.written())) return err;
+            log.debug("the server ended a kept connection before it answered: {t}; asking again on a new one", .{err});
+            is_again = true;
+            try client.dropKeptConnections();
+            continue;
+        };
         if (response.head.status.class() == .success) return response;
+        errdefer request.deinit();
         const status = @backingInt(response.head.status);
         client.body.clearRetainingCapacity();
         var transfer: [64]u8 = undefined;
@@ -3416,6 +3556,17 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
         }
         return err;
     }
+}
+
+fn openHead(request: *std.http.Client.Request, redirect_buffer: []u8, lost: *Lost) !std.http.Client.Response {
+    request.sendBodiless() catch |err| {
+        lost.* = .ofSend(request.connection.?);
+        return err;
+    };
+    return request.receiveHead(redirect_buffer) catch |err| {
+        if (request.connection) |connection| lost.* = .ofHead(connection, err);
+        return err;
+    };
 }
 
 /// Reads what the media repository allows.
@@ -3469,6 +3620,7 @@ const UploadEncryption = struct {
 
 fn postMedia(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, encryption: ?UploadEncryption) ![]const u8 {
     client.timed.has_timed_out = false;
+    try client.dropEndedConnections();
     return client.requestUpload(reader, size, options, encryption) catch |err| return client.failOrTimeout(err);
 }
 
@@ -3488,6 +3640,12 @@ fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: Upload
         },
     });
     defer request.deinit();
+    var is_whole = false;
+    // This runs before `deinit`: a connection that failed in the middle of
+    // the upload holds part of it, as in `exchange`.
+    defer if (!is_whole) if (request.connection) |connection| {
+        connection.closing = true;
+    };
     sendAtOnce(request.connection.?);
     request.transfer_encoding = .{ .content_length = size };
     var send_buffer: [media_buffer_len]u8 = undefined;
@@ -3509,6 +3667,7 @@ fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: Upload
         error.ReadFailed => return bodyFailure(&response),
         error.WriteFailed => return error.OutOfMemory,
     };
+    is_whole = true;
     if (response.head.status.class() != .success) return client.fail(@backingInt(response.head.status), client.body.written());
     return (try client.bodyString("content_uri")) orelse error.BadResponse;
 }
