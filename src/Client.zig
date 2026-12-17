@@ -577,6 +577,97 @@ pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth
     return client.fail(@backingInt(result.status), client.body.written());
 }
 
+/// Sends a request whose body holds a secret, such as a password, as
+/// `send` does, and leaves no copy of the secret in memory that the client
+/// can reach. `body` is a value whose `format` method writes the body, as
+/// for a value printed with `{f}`, and which writes the same bytes each
+/// time.
+///
+/// The body goes into a buffer of its own, sized up front by a first pass
+/// that counts its bytes, as `std.fmt.count` counts, so that no write grows
+/// the buffer and lets go of a block that holds the secret. After the
+/// response, on every path, the buffer and the connection's write buffer,
+/// which keeps the bytes it sent, are zeroed with `std.crypto.secureZero`.
+///
+/// Out of reach stay the copy on the stack from which a TLS connection
+/// encrypts each record, in `std.crypto.tls.Client.prepareCiphertextRecord`,
+/// and what the kernel keeps of the bytes it sent.
+pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth: Auth) !void {
+    const gpa = client.gpa;
+    // A buffer of no bytes, where `std.fmt.count` has one of 64, so that
+    // counting copies nothing.
+    var counter: Io.Writer.Discarding = .init(&.{});
+    body.format(&counter.writer) catch |err| switch (err) {
+        error.WriteFailed => unreachable,
+    };
+    const bytes = try gpa.alloc(u8, @intCast(counter.fullCount()));
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        // `free` would mark the zeroed bytes undefined, which a safe build
+        // writes over them, and a test could no longer see them zeroed.
+        if (bytes.len != 0) gpa.rawFree(bytes, .of(u8), @returnAddress());
+    }
+    var w: Io.Writer = .fixed(bytes);
+    body.format(&w) catch |err| switch (err) {
+        // The count made room for every byte.
+        error.WriteFailed => unreachable,
+    };
+    std.lang.assert(w.end == bytes.len);
+    try client.sendZeroing(method, bytes, auth);
+}
+
+/// Sends `payload` as `send` does, and zeroes the connection's write
+/// buffer after, on every path. It makes the request itself, as
+/// `std.http.Client.fetch` does, since `fetch` lets go of the connection
+/// before it returns.
+fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
+    client.body.clearRetainingCapacity();
+    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+    const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
+        .none => .omit,
+        .token => .{ .override = client.authorization orelse return error.NotLoggedIn },
+    };
+    var req = try client.http.request(method, uri, .{
+        // A request with a body follows no redirect, as in `fetch`.
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = authorization,
+            .content_type = .{ .override = "application/json" },
+        },
+    });
+    defer req.deinit();
+    // This runs before `deinit` gives the connection back to the pool.
+    defer if (req.connection) |connection| {
+        const w = connection.writer();
+        // Bytes that a failure left unsent would go out zeroed with the
+        // next request, so the connection closes instead.
+        if (w.end != 0) connection.closing = true;
+        std.crypto.secureZero(u8, w.buffer);
+    };
+    req.transfer_encoding = .{ .content_length = payload.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(payload);
+    try body.end();
+    try req.connection.?.flush();
+
+    var response = try req.receiveHead(&.{});
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd, .deflate, .gzip => client.decompress_buffer,
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    _ = reader.streamRemaining(&client.body.writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr().?,
+        else => |e| return e,
+    };
+    const status = response.head.status;
+    if (status.class() == .success) return;
+    return client.fail(@backingInt(status), client.body.written());
+}
+
 /// Lets go of the response body's buffer once a large response grew it,
 /// as `std.ArrayList.clearAndFree` lets go of a list's, so that memory
 /// after a first sync or a long page keeps no megabytes for the small
@@ -723,23 +814,12 @@ pub const LoginOptions = struct {
     device_id: ?[]const u8 = null,
 };
 
-/// Logs in with a password and keeps the session in the store.
+/// Logs in with a password and keeps the session in the store. The
+/// password goes out through `sendSecret`, which leaves no copy of it.
 pub fn login(client: *Client, options: LoginOptions) !void {
     _ = try client.beginUrl("/_matrix/client/v3/login");
-    client.payload.clearRetainingCapacity();
-    const w = &client.payload.writer;
-    w.writeAll("{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":") catch return error.OutOfMemory;
-    json.writeString(w, options.user) catch return error.OutOfMemory;
-    w.writeAll("},\"password\":") catch return error.OutOfMemory;
-    json.writeString(w, options.password) catch return error.OutOfMemory;
-    w.writeAll(",\"initial_device_display_name\":") catch return error.OutOfMemory;
-    json.writeString(w, client.options.device_display_name) catch return error.OutOfMemory;
-    if (options.device_id) |id| {
-        w.writeAll(",\"device_id\":") catch return error.OutOfMemory;
-        json.writeString(w, id) catch return error.OutOfMemory;
-    }
-    w.writeByte('}') catch return error.OutOfMemory;
-    try client.send(.POST, client.payload.written(), .none);
+    const body: LoginBody = .{ .options = options, .device_display_name = client.options.device_display_name };
+    try client.sendSecret(.POST, body, .none);
 
     var user_id: ?[]const u8 = null;
     var device_id: ?[]const u8 = null;
@@ -762,6 +842,26 @@ pub fn login(client: *Client, options: LoginOptions) !void {
     // A sync uploads the keys again when this fails.
     client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
 }
+
+/// The body of a password login, which `sendSecret` writes.
+const LoginBody = struct {
+    options: LoginOptions,
+    device_display_name: []const u8,
+
+    pub fn format(body: LoginBody, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeAll("{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":");
+        try json.writeString(w, body.options.user);
+        try w.writeAll("},\"password\":");
+        try json.writeString(w, body.options.password);
+        try w.writeAll(",\"initial_device_display_name\":");
+        try json.writeString(w, body.device_display_name);
+        if (body.options.device_id) |id| {
+            try w.writeAll(",\"device_id\":");
+            try json.writeString(w, id);
+        }
+        try w.writeByte('}');
+    }
+};
 
 /// Uses a session that an app kept itself, as after a login elsewhere.
 pub fn setSession(client: *Client, user_id: []const u8, device_id: []const u8, access_token: []const u8) !void {
