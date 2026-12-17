@@ -25,6 +25,10 @@ const bob = "@bob:fake.local";
 const carol = "@carol:fake.local";
 const dave = "@dave:fake.local";
 
+/// What the tests read for an inviter or a member's sender that is missing,
+/// so that a test fails on its value rather than on a null.
+const no_one = "no one";
+
 const Server = struct {
     world: fake.World,
     hs: *fake.Homeserver,
@@ -135,8 +139,8 @@ test "an invite names who sent it, in the sync of the one invited and after a re
     // The world's party is carol's, who invited alice.
     const party = a.getRoom(party_id).?;
     try expectEqual(Room.Membership.invite, party.membership);
-    try expectEqualStrings(carol, a.getInviter(party).?);
-    try expectEqualStrings(carol, party.members.get(alice).?.sender.?);
+    try expectEqualStrings(carol, a.getInviter(party) orelse no_one);
+    try expectEqualStrings(carol, party.members.get(alice).?.sender orelse no_one);
     // A room alice joined has no inviter.
     try expectEqual(@as(?[]const u8, null), a.getInviter(a.getRoom(garden_id).?));
 
@@ -145,14 +149,14 @@ test "an invite names who sent it, in the sync of the one invited and after a re
     const den_id = try gpa.dupe(u8, den.id);
     defer gpa.free(den_id);
     try a.invite(den, carol, null);
-    try expectEqualStrings(alice, den.members.get(carol).?.sender.?);
+    try expectEqualStrings(alice, den.members.get(carol).?.sender orelse no_one);
     {
         var c: Client = undefined;
         try s.startClient(&c, "carol", "singer", path);
         defer c.deinit();
         const invited = c.getRoom(den_id).?;
         try expectEqual(Room.Membership.invite, invited.membership);
-        try expectEqualStrings(alice, c.getInviter(invited).?);
+        try expectEqualStrings(alice, c.getInviter(invited) orelse no_one);
     }
     // The store keeps it: a restart reads it with the room's members.
     var c = try Client.init(gpa, io, .{ .store_path = path });
@@ -160,7 +164,7 @@ test "an invite names who sent it, in the sync of the one invited and after a re
     const stored = c.getRoom(den_id).?;
     try expectEqual(@as(?[]const u8, null), c.getInviter(stored));
     try c.load(stored);
-    try expectEqualStrings(alice, c.getInviter(stored).?);
+    try expectEqualStrings(alice, c.getInviter(stored) orelse no_one);
 
     // Once carol joins, she changed her membership herself.
     _ = try c.join(den_id, .{});
@@ -187,9 +191,9 @@ test "a member keeps who kicked or banned them" {
     _ = try a.sync(.{});
     const garden = a.getRoom(garden_id).?;
     try expectEqual(Room.Membership.ban, garden.members.get(carol).?.membership);
-    try expectEqualStrings(alice, garden.members.get(carol).?.sender.?);
+    try expectEqualStrings(alice, garden.members.get(carol).?.sender orelse no_one);
     try expectEqual(Room.Membership.leave, garden.members.get(bob).?.membership);
-    try expectEqualStrings(alice, garden.members.get(bob).?.sender.?);
+    try expectEqualStrings(alice, garden.members.get(bob).?.sender orelse no_one);
 }
 
 const den_levels =
