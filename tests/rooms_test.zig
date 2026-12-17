@@ -604,3 +604,41 @@ test "a forgotten room leaves the store and does not come back" {
     _ = try c.sync(.{});
     try expect(c.getRoom(garden_id) == null);
 }
+
+test "a room forgotten before the sync that brings its leave does not come back, nor after a restart" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try storePath(&tmp, "alice", &path_buffer);
+    {
+        // A leave and a forget with no sync between, as Element's "Forget
+        // room" does: the next sync brings the leave all the same, as
+        // Synapse sends it.
+        var c: Client = undefined;
+        try s.startClient(&c, "alice", "wonderland", .{});
+        defer c.deinit();
+        try c.leave(c.getRoom(garden_id).?, null);
+        try c.forget(c.getRoom(garden_id).?);
+        const changes = try c.sync(.{});
+        try expect(c.getRoom(garden_id) == null);
+        for (changes.rooms.items) |change| try expect(!std.mem.eql(u8, change.room.id, garden_id));
+    }
+    {
+        // A forget before a restart: the store keeps it for the sync after.
+        var c: Client = undefined;
+        try s.startClient(&c, "alice", "wonderland", .{ .store_path = path });
+        defer c.deinit();
+        try c.leave(c.getRoom(vault_id).?, null);
+        try c.forget(c.getRoom(vault_id).?);
+    }
+    var c = try Client.init(gpa, io, .{ .store_path = path, .homeserver = s.url() });
+    defer c.deinit();
+    _ = try c.sync(.{});
+    try expect(c.getRoom(vault_id) == null);
+    // A later leave of a room the user did not forget comes as before.
+    try c.leave(c.getRoom(party_id) orelse return error.NoParty, null);
+    _ = try c.sync(.{});
+    try expectEqual(Room.Membership.leave, c.getRoom(party_id).?.membership);
+}

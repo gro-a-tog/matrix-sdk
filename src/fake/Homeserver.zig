@@ -687,8 +687,10 @@ fn handleLeave(hs: *Homeserver, request: *http.Server.Request, session: World.Se
     return respond(request, "{}", .ok);
 }
 
-/// `POST /rooms/{roomId}/forget`: leaves a room the user has left out of
-/// their syncs.
+/// `POST /rooms/{roomId}/forget`, for a room the user has left. The fake
+/// keeps no record of it: a sync names a room the user left only in the
+/// first sync after the leave, which Synapse sends after a forget too, and
+/// the fake takes no filter with `include_leave`, which would name it again.
 fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.Session, room_id: []const u8) HandleError!void {
     const world = hs.lock();
     defer hs.unlock();
@@ -697,7 +699,6 @@ fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.S
     if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) {
         return respondError(request, .bad_request, "M_UNKNOWN", "Leave the room before you forget it");
     }
-    try world.forget(room, session.user_id);
     return respond(request, "{}", .ok);
 }
 

@@ -150,6 +150,12 @@ user_ids: std.ArrayList([]const u8) = .empty,
 /// membership as a change though the client set it already. The list is
 /// empty but for a call's room, and a sync reads it once, not each room.
 unsynced_rooms: std.ArrayList(*Room) = .empty,
+/// The rooms the user forgot since the last sync, by id, which the store
+/// keeps too. A leave after the sync's token comes in the next sync though
+/// the user forgot the room since, as Synapse sends it, and that sync files
+/// none of these leaves. The list is empty but after a forget, and the
+/// next sync empties it.
+forgotten_rooms: std.ArrayList([]const u8) = .empty,
 recipients: std.ArrayList(Machine.Recipient) = .empty,
 unshared: std.ArrayList(Machine.Recipient) = .empty,
 sent: std.ArrayList(Machine.Recipient) = .empty,
@@ -351,6 +357,8 @@ fn deinitMemory(client: *Client) void {
     client.checks.deinit(gpa);
     client.user_ids.deinit(gpa);
     client.unsynced_rooms.deinit(gpa);
+    for (client.forgotten_rooms.items) |id| gpa.free(id);
+    client.forgotten_rooms.deinit(gpa);
     client.recipients.deinit(gpa);
     client.unshared.deinit(gpa);
     client.sent.deinit(gpa);
@@ -410,6 +418,10 @@ fn loadSession(client: *Client) InitError!void {
         try client.next_batch.appendSlice(gpa, token);
         client.has_next_batch = true;
     }
+    if (try client.store.getValue(gpa, "forgotten_rooms")) |ids| {
+        defer gpa.free(ids);
+        try client.readForgottenRooms(ids);
+    }
     try client.store.loadAccountData(0, struct {
         client: *Client,
         pub fn accountData(v: @This(), event_type: []const u8, content: []const u8) !void {
@@ -417,6 +429,41 @@ fn loadSession(client: *Client) InitError!void {
         }
     }{ .client = client });
     try profile_.loadOwnProfile(client);
+}
+
+/// Reads the rooms forgotten since the last sync, a JSON array of their
+/// ids, as `saveForgottenRooms` writes it.
+fn readForgottenRooms(client: *Client, ids: []const u8) InitError!void {
+    const gpa = client.gpa;
+    defer _ = client.arena.reset(.retain_capacity);
+    var nesting: json.Nesting = .{};
+    var r = nesting.reader(ids, client.arena.allocator());
+    try r.beginArray();
+    while (try r.hasNextItem()) {
+        try client.forgotten_rooms.ensureUnusedCapacity(gpa, 1);
+        client.forgotten_rooms.appendAssumeCapacity(try gpa.dupe(u8, try r.string()));
+    }
+}
+
+/// Writes to the store the rooms forgotten since the last sync and the
+/// room `id`, which the caller adds to `forgotten_rooms` once the store
+/// has it.
+pub fn saveForgottenRooms(client: *Client, id: []const u8) !void {
+    client.scratch.clearRetainingCapacity();
+    const w = &client.scratch.writer;
+    w.writeByte('[') catch return error.OutOfMemory;
+    for (client.forgotten_rooms.items) |old| {
+        json.writeString(w, old) catch return error.OutOfMemory;
+        w.writeByte(',') catch return error.OutOfMemory;
+    }
+    json.writeString(w, id) catch return error.OutOfMemory;
+    w.writeByte(']') catch return error.OutOfMemory;
+    try client.store.putValue("forgotten_rooms", client.scratch.written());
+}
+
+fn isForgotten(client: *const Client, room_id: []const u8) bool {
+    for (client.forgotten_rooms.items) |id| if (std.mem.eql(u8, id, room_id)) return true;
+    return false;
 }
 
 fn loadRooms(client: *Client) InitError!void {
@@ -1075,7 +1122,13 @@ fn processSync(client: *Client) !*const Changes {
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try profile_.saveOwnProfile(client);
     try client.store.putValue("next_batch", next_batch);
+    const has_forgotten = client.forgotten_rooms.items.len != 0;
+    if (has_forgotten) try client.store.deleteValue("forgotten_rooms");
     try client.commit();
+    if (has_forgotten) {
+        for (client.forgotten_rooms.items) |id| gpa.free(id);
+        client.forgotten_rooms.clearRetainingCapacity();
+    }
     client.next_batch.clearRetainingCapacity();
     try client.next_batch.appendSlice(gpa, next_batch);
     client.has_next_batch = true;
@@ -1472,6 +1525,9 @@ fn applyAccountData(client: *Client, events: []const Event) !void {
 /// Files one room of a sync.
 fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
     const gpa = client.gpa;
+    if (update.membership == .leave or update.membership == .ban) {
+        if (client.forgotten_rooms.items.len != 0 and client.rooms.get(update.id) == null and client.isForgotten(update.id)) return;
+    }
     var what: Changes.What = .{};
     const r, const is_new = try client.getOrAddRoom(update.id);
     if (is_new or r.membership != update.membership) {

@@ -132,9 +132,6 @@ pub const Room = struct {
     notification_count: u32 = 0,
     highlight_count: u32 = 0,
     unread_pos: u64 = 0,
-    /// The users who forgot the room after they left it, whose syncs no
-    /// longer name it, until they join or are invited again.
-    forgotten: std.ArrayList([]const u8) = .empty,
 
     /// The current state event of `event_type` and `state_key`.
     pub fn getState(room: *const Room, event_type: []const u8, state_key: []const u8) ?*const Event {
@@ -159,11 +156,6 @@ pub const Room = struct {
         return null;
     }
 
-    pub fn isForgotten(room: *const Room, user_id: []const u8) bool {
-        for (room.forgotten.items) |u| if (std.mem.eql(u8, u, user_id)) return true;
-        return false;
-    }
-
     /// Whether the room's join rule lets anyone join.
     pub fn isPublic(room: *const Room) bool {
         const e = room.getState("m.room.join_rules", "") orelse return false;
@@ -171,7 +163,6 @@ pub const Room = struct {
     }
 
     fn deinit(room: *Room, gpa: Allocator) void {
-        room.forgotten.deinit(gpa);
         room.events.deinit(gpa);
         room.state.deinit(gpa);
         room.receipts.deinit(gpa);
@@ -915,9 +906,9 @@ pub fn hasNews(world: *const World, session: Session, since: u64) bool {
     for (world.rooms.items) |room| {
         const membership = room.membershipOf(user_id) orelse continue;
         if (!std.mem.eql(u8, membership, "join") and !std.mem.eql(u8, membership, "invite")) {
-            // A room the user left reports the leave once, unless they
-            // forgot it.
-            if (room.isForgotten(user_id)) continue;
+            // A room the user left reports the leave once, in the first
+            // sync after it, even when the user forgot the room since, as
+            // Synapse does.
             const e = room.getState("m.room.member", user_id).?;
             if (e.pos > since) return true;
             continue;
@@ -991,7 +982,7 @@ pub fn writeSync(world: *const World, w: *Writer, request: SyncRequest, scratch:
         const membership = room.membershipOf(user_id) orelse continue;
         if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) continue;
         const member = room.getState("m.room.member", user_id).?;
-        if (member.pos <= since or room.isForgotten(user_id)) continue;
+        if (member.pos <= since) continue;
         if (!first_room) try w.writeByte(',');
         first_room = false;
         try writeString(w, room.id);
@@ -1205,7 +1196,6 @@ pub fn createRoom(world: *World, local: []const u8, creator: []const u8) Allocat
 }
 
 pub fn join(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
-    remember(room, user_id);
     _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = try world.memberContent("join", user_id) });
 }
 
@@ -1233,7 +1223,6 @@ pub fn inviteWith(world: *World, room: *Room, sender: []const u8, user_id: []con
         writeString(w, r) catch return error.OutOfMemory;
     }
     w.writeByte('}') catch return error.OutOfMemory;
-    remember(room, user_id);
     _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = sender, .state_key = user_id, .content = content.written() });
 }
 
@@ -1250,21 +1239,6 @@ pub fn leave(world: *World, room: *Room, user_id: []const u8, reason: ?[]const u
     }
     w.writeByte('}') catch return error.OutOfMemory;
     _ = try world.addEvent(room, .{ .type = "m.room.member", .sender = user_id, .state_key = user_id, .content = content.written() });
-}
-
-/// Leaves `room` out of `user_id`'s syncs from now on, as `/forget` asks.
-pub fn forget(world: *World, room: *Room, user_id: []const u8) Allocator.Error!void {
-    if (room.isForgotten(user_id)) return;
-    try room.forgotten.append(world.gpa, try world.dupe(user_id));
-}
-
-/// Takes `user_id` out of the users who forgot `room`, as a new membership
-/// does.
-fn remember(room: *Room, user_id: []const u8) void {
-    for (room.forgotten.items, 0..) |u, i| if (std.mem.eql(u8, u, user_id)) {
-        _ = room.forgotten.swapRemove(i);
-        return;
-    };
 }
 
 /// What `POST /createRoom` asks for, as the homeserver read it.

@@ -132,21 +132,27 @@ fn setOwnMember(client: *Client, r: *Room, membership: Room.Membership) !void {
 
 /// Forgets `r`, which the user left: the server sends it no more, and the
 /// client drops it from memory and from the store, with its timeline,
-/// state and receipts. The room keys it received stay, as
-/// matrix-rust-sdk keeps them. `r` is freed, and so is its entry in the
-/// changes of the latest sync.
+/// state and receipts. The room keys it received stay, as matrix-rust-sdk
+/// keeps them. `r` is freed, and so is its entry in the changes of the
+/// latest sync. A leave that the next sync brings all the same, as
+/// Synapse sends one that came after the sync's token, the client skips.
 pub fn forget(client: *Client, r: *Room) !void {
     const w = try client.beginUrl("/_matrix/client/v3/rooms/");
     writeSegment(w, r.id) catch return error.OutOfMemory;
     w.writeAll("/forget") catch return error.OutOfMemory;
     try client.send(.POST, "{}", .token);
+    try client.forgotten_rooms.ensureUnusedCapacity(client.gpa, 1);
+    const id = try client.gpa.dupe(u8, r.id);
+    errdefer client.gpa.free(id);
     {
         try client.begin();
         errdefer client.rollback();
         if (client.crypto) |*m| try m.discardOutbound(&client.store, r.id);
         try client.store.deleteRoom(r.store_id);
+        try client.saveForgottenRooms(id);
         try client.commit();
     }
+    client.forgotten_rooms.appendAssumeCapacity(id);
     for (client.unsynced_rooms.items, 0..) |u, i| if (u == r) {
         _ = client.unsynced_rooms.swapRemove(i);
         break;
