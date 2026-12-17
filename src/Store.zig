@@ -203,6 +203,7 @@ pub const Query = enum {
     put_waiting,
     get_waiting,
     delete_waiting,
+    load_waiting_sessions,
     put_unchecked,
     load_unchecked,
     delete_unchecked,
@@ -325,6 +326,7 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     ,
     .get_waiting = "SELECT first_event, last_event FROM waiting_session WHERE room = ?1 AND session_id = ?2",
     .delete_waiting = "DELETE FROM waiting_session WHERE room = ?1 AND session_id = ?2",
+    .load_waiting_sessions = "SELECT room, session_id FROM waiting_session",
     // A room key from a device not known yet is the row of `value` whose
     // key is "unchecked:", its sender, a unit separator and its session,
     // and whose value is the room and the first and the last row of its
@@ -744,6 +746,16 @@ pub fn getWaiting(store: *Store, room: i64, session_id: []const u8) Error!?Waiti
 
 pub fn deleteWaiting(store: *Store, room: i64, session_id: []const u8) Error!void {
     return store.run(.delete_waiting, .{ room, session_id });
+}
+
+/// Calls `visitor.session(room, session_id)` for each Megolm session that
+/// events wait for, once for each room.
+pub fn loadWaitingSessions(store: *Store, visitor: anytype) !void {
+    const s = try store.statement(.load_waiting_sessions);
+    defer s.reset();
+    while (try s.step(&store.diagnostics)) {
+        try visitor.session(try s.getColumn(i64, 0), try s.getColumn([]const u8, 1));
+    }
 }
 
 /// Calls `visitor.event(row, event_id, json)` for each event of `room`

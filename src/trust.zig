@@ -54,15 +54,24 @@ fn machine(client: *Client) !*Machine {
 /// Sends `content` as a to-device event of `event_type`, in the clear, to
 /// the device `device_id` of `user_id`, or "*" for every one.
 fn sendToDevice(client: *Client, event_type: []const u8, user_id: []const u8, device_id: []const u8, content: []const u8) !void {
+    return sendToDevices(client, event_type, user_id, &.{device_id}, content);
+}
+
+/// Sends `content` as a to-device event of `event_type`, in the clear, to
+/// each of the devices `device_ids` of `user_id`, in one request.
+fn sendToDevices(client: *Client, event_type: []const u8, user_id: []const u8, device_ids: []const []const u8, content: []const u8) !void {
     client.payload.clearRetainingCapacity();
     const w = &client.payload.writer;
     w.writeAll("{\"messages\":{") catch return error.OutOfMemory;
     json.writeString(w, user_id) catch return error.OutOfMemory;
     w.writeByte(':') catch return error.OutOfMemory;
     w.writeByte('{') catch return error.OutOfMemory;
-    json.writeString(w, device_id) catch return error.OutOfMemory;
-    w.writeByte(':') catch return error.OutOfMemory;
-    w.writeAll(content) catch return error.OutOfMemory;
+    for (device_ids, 0..) |device_id, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        json.writeString(w, device_id) catch return error.OutOfMemory;
+        w.writeByte(':') catch return error.OutOfMemory;
+        w.writeAll(content) catch return error.OutOfMemory;
+    }
     w.writeAll("}}}") catch return error.OutOfMemory;
     try putToDevice(client, event_type);
 }
@@ -625,6 +634,7 @@ fn receiveIncoming(client: *Client, m: *Machine, item: Trust.Incoming, bytes: []
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (std.mem.eql(u8, event_type, "m.secret.request")) return answerSecretRequest(client, m, sender, content, arena);
+    if (std.mem.eql(u8, event_type, "m.room_key_request")) return answerKeyRequest(client, m, sender, content, arena);
     if (std.mem.eql(u8, event_type, "m.secret.send")) return receiveSecret(client, m, sender, item.sender_key, content, arena);
     const is_room = item.origin == .room;
     if (is_room and std.mem.eql(u8, event_type, "m.room.message")) {
@@ -790,6 +800,126 @@ fn receiveSecret(client: *Client, m: *Machine, sender: []const u8, sender_key: [
         signOwnDevice(client, m, m.device_id) catch |err| log.warn("could not sign this device: {t}", .{err});
     }
     if (std.mem.eql(u8, name, backup.secret_name)) _ = try useHeldBackup(client, m);
+}
+
+// Room key requests, as the Client-Server API's module of key sharing has
+// them, with matrix-rust-sdk's rule of whom to ask and to answer: the
+// user's own devices that this device verified, and no one else, so that
+// no key goes to, or comes from, a device that an attacker added.
+
+/// Asks the user's other verified devices for the room keys of the
+/// sessions that events began to wait for, once for each session, and
+/// tells them to drop the requests whose sessions came. The store keeps
+/// each request until its session comes, so that the answer counts in a
+/// later run of the program too, and a session is asked for only once.
+/// A device with no verified device to ask asks no one, and asks again
+/// for a session when a later event waits for it.
+pub fn sendKeyRequests(client: *Client) !void {
+    const m = try machine(client);
+    const gpa = client.gpa;
+    const store = &client.store;
+    defer {
+        client.key_wants.clearRetainingCapacity();
+        client.key_cancels.clearRetainingCapacity();
+    }
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancels: std.ArrayList(struct { key: Machine.KeyRequestKey, request_id: []const u8 }) = .empty;
+    for (client.key_cancels.items) |*session_id| {
+        const key = Machine.keyRequestKey(session_id);
+        const request_id = (try store.getValue(arena, &key)) orelse continue;
+        try cancels.append(arena, .{ .key = key, .request_id = request_id });
+    }
+    if (client.key_wants.items.len == 0 and cancels.items.len == 0) return;
+
+    const own = try m.getUser(store, m.user_id);
+    if (!own.is_tracked or own.is_outdated) _ = try queryKeys(client, &.{m.user_id});
+    var devices: std.ArrayList([]const u8) = .empty;
+    for ((try m.getUser(store, m.user_id)).devices.items) |d| {
+        if (std.mem.eql(u8, d.device_id, m.device_id)) continue;
+        if (try Trust.deviceTrust(m, store, m.user_id, d.device_id) == .verified) try devices.append(arena, try arena.dupe(u8, d.device_id));
+    }
+    var wants: std.ArrayList(Client.KeyWant) = .empty;
+    if (devices.items.len != 0) for (client.key_wants.items) |want| {
+        if (try store.getValue(arena, &Machine.keyRequestKey(&want.session_id)) != null) continue;
+        for (wants.items) |w| {
+            if (std.mem.eql(u8, &w.session_id, &want.session_id)) break;
+        } else try wants.append(arena, want);
+    };
+
+    var content: Writer.Allocating = .init(arena);
+    const w = &content.writer;
+    for (cancels.items) |cancel| {
+        // A device that no longer counts as verified hears the end of a
+        // request it got, which does no harm.
+        if (devices.items.len != 0) {
+            content.clearRetainingCapacity();
+            w.writeAll("{\"action\":\"request_cancellation\",\"request_id\":") catch return error.OutOfMemory;
+            json.writeString(w, cancel.request_id) catch return error.OutOfMemory;
+            w.writeAll(",\"requesting_device_id\":") catch return error.OutOfMemory;
+            json.writeString(w, m.device_id) catch return error.OutOfMemory;
+            w.writeByte('}') catch return error.OutOfMemory;
+            try sendToDevices(client, "m.room_key_request", m.user_id, devices.items, content.written());
+        }
+        try client.begin();
+        errdefer client.rollback();
+        try store.deleteValue(&cancel.key);
+        try client.commit();
+    }
+    if (devices.items.len == 0) return;
+    for (wants.items) |want| {
+        const room = for (client.rooms.values()) |r| {
+            if (r.store_id == want.room) break r;
+        } else continue;
+        var request_id: [16]u8 = undefined;
+        randomId(client.io, &request_id);
+        content.clearRetainingCapacity();
+        w.writeAll("{\"action\":\"request\",\"body\":{\"algorithm\":\"" ++ Machine.megolm_algorithm ++ "\",\"room_id\":") catch return error.OutOfMemory;
+        json.writeString(w, room.id) catch return error.OutOfMemory;
+        w.print(",\"session_id\":\"{s}\"}},\"request_id\":\"{s}\",\"requesting_device_id\":", .{ &want.session_id, &request_id }) catch return error.OutOfMemory;
+        json.writeString(w, m.device_id) catch return error.OutOfMemory;
+        w.writeByte('}') catch return error.OutOfMemory;
+        try sendToDevices(client, "m.room_key_request", m.user_id, devices.items, content.written());
+        try client.begin();
+        errdefer client.rollback();
+        try store.putValue(&Machine.keyRequestKey(&want.session_id), &request_id);
+        try client.commit();
+    }
+}
+
+/// Answers a request for a room key from another device of this user that
+/// this device verified, with the session encrypted for that device, when
+/// this device holds it and trusts it. Every other request goes
+/// unanswered.
+fn answerKeyRequest(client: *Client, m: *Machine, sender: []const u8, content: []const u8, arena: Allocator) !void {
+    const action = (try json.findString(content, &.{"action"}, arena)) orelse return;
+    if (!std.mem.eql(u8, action, "request")) return;
+    const device_id = (try json.findString(content, &.{"requesting_device_id"}, arena)) orelse return;
+    if (!std.mem.eql(u8, sender, m.user_id)) {
+        log.info("{s} asked for a room key of this user's; refused", .{sender});
+        return;
+    }
+    if (std.mem.eql(u8, device_id, m.device_id)) return;
+    if (try Trust.deviceTrust(m, &client.store, m.user_id, device_id) != .verified) {
+        log.info("device {s} asked for a room key but is not verified; refused", .{device_id});
+        return;
+    }
+    const algorithm = (try json.findString(content, &.{ "body", "algorithm" }, arena)) orelse return;
+    if (!std.mem.eql(u8, algorithm, Machine.megolm_algorithm)) return;
+    const room_id = (try json.findString(content, &.{ "body", "room_id" }, arena)) orelse return;
+    const session_text = (try json.findString(content, &.{ "body", "session_id" }, arena)) orelse return;
+    const session_id = Machine.sessionKey(session_text) orelse return;
+    var forwarded: Writer.Allocating = .init(client.gpa);
+    defer {
+        std.crypto.secureZero(u8, forwarded.writer.buffer);
+        forwarded.deinit();
+    }
+    if (!(m.writeForwardedKey(&client.store, &forwarded.writer, room_id, &session_id) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => |e| return e,
+    })) return;
+    try sendEncrypted(client, m, m.user_id, device_id, "m.forwarded_room_key", forwarded.written());
 }
 
 // Secret storage.
@@ -1277,6 +1407,8 @@ pub fn restoreBackup(client: *Client) !*const Changes {
         }
     }
     try client.commit();
+    // The other devices drop the requests for the keys that came.
+    if (client.key_cancels.items.len != 0) sendKeyRequests(client) catch |err| log.warn("could not cancel the requests for room keys: {t}", .{err});
     return &client.changes;
 }
 

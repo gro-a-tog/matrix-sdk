@@ -83,6 +83,11 @@ watched: std.ArrayList(Watched) = .empty,
 key_backup: KeyBackup = .{},
 /// Whether a room key came since the backup last took the new ones.
 has_new_sessions: bool = false,
+/// Counts the changes to what decides the trust of the user's own
+/// devices: their list, the user's identity, the private keys, and the
+/// verifications of the user's devices. The client asks the user's
+/// verified devices for the keys it lacks again when it moved.
+own_generation: u32 = 0,
 /// Added to the clock that the flows' timeouts read, so that a test can
 /// let a flow run out.
 now_offset_ms: i64 = 0,
@@ -227,6 +232,7 @@ fn clearIdentities(t: *Trust, gpa: Allocator) void {
     while (cache.next()) |k| gpa.free(k.*);
     t.verified_cache.clearRetainingCapacity();
     t.generation += 1;
+    t.own_generation +%= 1;
 }
 
 /// Forgets what the store may no longer have after a rollback: the
@@ -308,6 +314,7 @@ pub fn savePrivateKey(m: *Machine, store: *Store, usage: Usage, seed: [cross_sig
     try store.putValue(privateKeyName(usage), &sealed);
     m.trust.private.seeds.set(usage, seed);
     m.trust.generation += 1;
+    m.trust.own_generation +%= 1;
 }
 
 fn deletePrivateKeys(m: *Machine, store: *Store) !void {
@@ -315,6 +322,7 @@ fn deletePrivateKeys(m: *Machine, store: *Store) !void {
     m.trust.private.deinit();
     m.trust.is_private_loaded = true;
     m.trust.generation += 1;
+    m.trust.own_generation +%= 1;
 }
 
 /// The identity of `user_id`, from memory or the store, or null when the
@@ -364,6 +372,7 @@ fn putIdentity(m: *Machine, store: *Store, user_id: []const u8, identity: *Ident
     };
     gop.value_ptr.* = identity;
     t.generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) t.own_generation +%= 1;
 }
 
 fn addNotice(t: *Trust, gpa: Allocator, user_id: []const u8, kind: Changes.IdentityChange.Kind) Allocator.Error!void {
@@ -663,6 +672,7 @@ pub fn markDeviceVerified(m: *Machine, store: *Store, user_id: []const u8, devic
     defer key.deinit(gpa);
     try store.putValue(try deviceTrustKey(&key, gpa, user_id, device_id), &canonical_json.encodeKey(ed25519));
     m.trust.generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) m.trust.own_generation +%= 1;
 }
 
 /// Records that this device verified `user_id`'s master key `master`.
@@ -672,6 +682,7 @@ pub fn markMasterVerified(m: *Machine, store: *Store, user_id: []const u8, maste
     defer key.deinit(gpa);
     try store.putValue(try identityKey(&key, gpa, "trust:master:", user_id), &canonical_json.encodeKey(master));
     m.trust.generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) m.trust.own_generation +%= 1;
 }
 
 /// Pins the master key `user_id` has now, accepting its change.
@@ -743,9 +754,10 @@ fn addBytes(t: *Trust, gpa: Allocator, s: []const u8) Allocator.Error!Span {
 }
 
 /// Whether a to-device event in the clear is one the inbox takes: a step
-/// of a verification, or a request for a secret.
+/// of a verification, or a request for a secret or a room key.
 pub fn isTrustToDevice(event_type: []const u8) bool {
-    return Verification.Type.parse(event_type) != null or std.mem.eql(u8, event_type, "m.secret.request");
+    return Verification.Type.parse(event_type) != null or std.mem.eql(u8, event_type, "m.secret.request") or
+        std.mem.eql(u8, event_type, "m.room_key_request");
 }
 
 /// Keeps a to-device event in the clear for after the sync.

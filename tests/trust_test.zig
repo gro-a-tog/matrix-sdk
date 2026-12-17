@@ -483,6 +483,196 @@ test "a waiting event says why its key is missing, and decrypts or says anew whe
     try expectEqual(Missing.none, vault2.timeline.last().?.missing);
 }
 
+/// How many to-device messages `sender` sent to the device `device_id` of
+/// `user_id` whose JSON holds each of `parts`.
+fn countToDevice(s: *Server, sender: []const u8, user_id: []const u8, device_id: []const u8, parts: []const []const u8) usize {
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    var count: usize = 0;
+    next: for (world.to_device.items) |m| {
+        if (!std.mem.eql(u8, m.sender, sender) or !std.mem.eql(u8, m.user_id, user_id) or !std.mem.eql(u8, m.device_id, device_id)) continue;
+        for (parts) |part| if (std.mem.find(u8, m.json, part) == null) continue :next;
+        count += 1;
+    }
+    return count;
+}
+
+const encrypted: []const []const u8 = &.{"\"type\":\"m.room.encrypted\""};
+const key_request: []const []const u8 = &.{ "\"type\":\"m.room_key_request\"", "\"action\":\"request\"" };
+const key_cancel: []const []const u8 = &.{ "\"type\":\"m.room_key_request\"", "\"action\":\"request_cancellation\"" };
+
+/// The session id of the encrypted event at `index` of `room`.
+fn sessionOf(room: *const matrix.Room, index: usize, arena: std.mem.Allocator) ![]const u8 {
+    return (try matrix.json.findString(room.timeline.get(index).raw, &.{ "content", "session_id" }, arena)).?;
+}
+
+/// Sends, as `sender`, a request from the device `requesting` for the key
+/// of `session_id` of the vault to the device `device_id` of alice.
+fn requestKey(s: *Server, sender: []const u8, requesting: []const u8, device_id: []const u8, session_id: []const u8, request_id: []const u8) !void {
+    var content: std.Io.Writer.Allocating = .init(gpa);
+    defer content.deinit();
+    try content.writer.print("{{\"action\":\"request\",\"body\":{{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"room_id\":\"{s}\",\"session_id\":\"{s}\"}},\"request_id\":\"{s}\",\"requesting_device_id\":\"{s}\"}}", .{ vault_id, session_id, request_id, requesting });
+    const world = s.hs.lock();
+    defer s.hs.unlock();
+    try world.sendToDevice(sender, "m.room_key_request", alice, device_id, content.written());
+}
+
+test "a new device asks its user's verified devices for the key of an old message, reads it once forwarded, and cancels the request" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "before the new device", .{});
+    _ = try a1.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, a1.getRoom(vault_id).?.timeline.last().?.encryption);
+
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    const a1_device = a1.device_id.?;
+    const a2_device = a2.device_id.?;
+    const vault = a2.getRoom(vault_id).?;
+    const index = vault.timeline.len() - 1;
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault.timeline.get(index).encryption);
+    const session_id = try sessionOf(vault, index, arena.allocator());
+    // The vault holds older messages whose keys no one has, which a2 asks
+    // for too.
+    const request: []const []const u8 = &.{ key_request[0], key_request[1], session_id };
+    // a2 has verified no device, so it asks none.
+    try expectEqual(0, countToDevice(s, alice, alice, a1_device, request));
+
+    // Once a1 and a2 verified each other, a2 asks a1, which answers.
+    _ = try a1.queryKeys(&.{alice});
+    const v2 = try a2.requestVerification(alice, .{});
+    _ = try walk(&a2, v2, &a1);
+    try expectEqual(1, countToDevice(s, alice, alice, a1_device, request));
+    _ = try a1.sync(.{});
+    const changes = try a2.sync(.{});
+    try expect(changes.get(vault).?.what.decrypted);
+    const entry = vault.timeline.get(index);
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
+    try expectEqualStrings("before the new device", (try matrix.json.findString(entry.content, &.{"body"}, arena.allocator())).?);
+    // The key came, so a2 tells a1 to drop the request, and asks no more.
+    try expectEqual(1, countToDevice(s, alice, alice, a1_device, key_cancel));
+    _ = try a2.sync(.{});
+    try expectEqual(1, countToDevice(s, alice, alice, a1_device, request));
+
+    // a2 holds the session only as a1 forwarded it, unsigned, so it does
+    // not pass it on, though a1 is verified.
+    const answers = countToDevice(s, alice, alice, a1_device, encrypted);
+    try requestKey(s, alice, a1_device, a2_device, session_id, "fromA1");
+    _ = try a2.sync(.{});
+    try expectEqual(answers, countToDevice(s, alice, alice, a1_device, encrypted));
+}
+
+test "a device answers a request for a room key from its user's verified devices alone" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    var a3: Client = undefined;
+    try s.device(&a3, "alice", "wonderland");
+    defer a3.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "for alice alone", .{});
+    _ = try a1.sync(.{});
+    _ = try a1.queryKeys(&.{alice});
+    const vault = a1.getRoom(vault_id).?;
+    const session_id = try sessionOf(vault, vault.timeline.len() - 1, arena.allocator());
+    const a1_device = a1.device_id.?;
+    const a3_device = a3.device_id.?;
+    const b_device = b.device_id.?;
+
+    // A device of alice that a1 has not verified, and a device of bob,
+    // ask a1 for the session it holds, and hear nothing.
+    try requestKey(s, alice, a3_device, a1_device, session_id, "fromA3");
+    try requestKey(s, bob, b_device, a1_device, session_id, "fromBob");
+    _ = try a1.sync(.{});
+    try expectEqual(0, countToDevice(s, alice, alice, a3_device, encrypted));
+    try expectEqual(0, countToDevice(s, alice, bob, b_device, encrypted));
+
+    // Once a1 verified a3, the same request gets the key.
+    const v3 = try a3.requestVerification(alice, .{});
+    _ = try walk(&a3, v3, &a1);
+    const before = countToDevice(s, alice, alice, a3_device, encrypted);
+    try requestKey(s, alice, a3_device, a1_device, session_id, "fromA3again");
+    _ = try a1.sync(.{});
+    try expect(countToDevice(s, alice, alice, a3_device, encrypted) > before);
+    _ = try a3.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, a3.getRoom(vault_id).?.timeline.last().?.encryption);
+}
+
+/// Makes `truster` count the device of `trusted`, a device of the same
+/// user, as verified, as a verification by emoji does, on its side alone.
+fn trustOneWay(truster: *Client, trusted: *Client) !void {
+    const ed25519 = try matrix.crypto.canonical_json.decodeKey(trusted.identityKeys().?.ed25519);
+    try matrix.crypto.Trust.markDeviceVerified(&truster.crypto.?, &truster.store, trusted.user_id.?, trusted.device_id.?, ed25519);
+}
+
+test "a device takes a forwarded room key only from its user's devices it verified, and only for a session it asked for" {
+    const s = try Server.start();
+    defer s.stop();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.sendText(b.getRoom(vault_id).?, "before the new device", .{});
+    _ = try a1.sync(.{});
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    _ = try a1.queryKeys(&.{alice});
+    _ = try a2.queryKeys(&.{alice});
+    const a1_device = a1.device_id.?;
+    const a2_device = a2.device_id.?;
+    const vault = a2.getRoom(vault_id).?;
+    const index = vault.timeline.len() - 1;
+    const session_id = try sessionOf(vault, index, arena.allocator());
+    const asked = matrix.crypto.Machine.keyRequestKey(&matrix.crypto.Machine.sessionKey(session_id).?);
+    const answers = countToDevice(s, alice, alice, a2_device, encrypted);
+
+    // a1 verified a2, and a2 asked for the key, as its store says, but a2
+    // has not verified a1: a1 answers, and a2 drops what a1 sent.
+    try trustOneWay(&a1, &a2);
+    try a2.store.putValue(&asked, "planted");
+    try requestKey(s, alice, a2_device, a1_device, session_id, "first");
+    _ = try a1.sync(.{});
+    try expectEqual(answers + 1, countToDevice(s, alice, alice, a2_device, encrypted));
+    _ = try a2.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault.timeline.get(index).encryption);
+
+    // a2 verified a1 now, but had not asked when the key came: it drops
+    // it, asks after that sync, and takes a1's answer to its own request.
+    try a2.store.deleteValue(&asked);
+    try trustOneWay(&a2, &a1);
+    try requestKey(s, alice, a2_device, a1_device, session_id, "second");
+    _ = try a1.sync(.{});
+    try expectEqual(answers + 2, countToDevice(s, alice, alice, a2_device, encrypted));
+    _ = try a2.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault.timeline.get(index).encryption);
+    _ = try a1.sync(.{});
+    try expectEqual(answers + 3, countToDevice(s, alice, alice, a2_device, encrypted));
+    _ = try a2.sync(.{});
+    try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault.timeline.get(index).encryption);
+}
+
 /// Whether `identities` names `user_id` as one whose trust changed.
 fn hasTrustChange(identities: []const matrix.Changes.IdentityChange, user_id: []const u8) bool {
     for (identities) |c| if (c.kind == .trust_changed and std.mem.eql(u8, c.user_id, user_id)) return true;

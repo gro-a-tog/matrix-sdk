@@ -1013,8 +1013,12 @@ fn receivePayload(m: *Machine, store: *Store, sender: []const u8, sender_key: [3
     }
     if (std.mem.eql(u8, event_type, "m.forwarded_room_key")) {
         // A forwarded key is unsigned, so the device takes one only from
-        // its own user's devices.
+        // its own user's devices that it verified, and only for a session
+        // it asked for, as matrix-rust-sdk does: a device that an attacker
+        // added to the account passes on no key of its own making.
         if (!std.mem.eql(u8, sender, m.user_id)) return error.UntrustedForward;
+        const device = (try m.findDevice(store, sender, sender_key)) orelse return error.UntrustedForward;
+        if (try Trust.deviceTrust(m, store, sender, device.device_id) != .verified) return error.UntrustedForward;
         return m.receiveRoomKey(store, sender, sender_key, signing_key, content, true);
     }
     try Trust.noteOlmEvent(m, sender, sender_key, event_type, content);
@@ -1064,6 +1068,7 @@ fn receiveRoomKey(m: *Machine, store: *Store, sender: []const u8, olm_sender_key
     };
     errdefer session.deinit();
     if (!std.mem.eql(u8, &session.id(), &session_id)) return error.SessionIdMismatch;
+    if (is_forwarded and try store.getValue(arena, &keyRequestKey(&canonical_json.encodeKey(session_id))) == null) return error.UnrequestedForward;
     const sender_key = if (is_forwarded) canonical_json.decodeKey(c.sender_key orelse return error.BadEvent) catch return error.BadEvent else olm_sender_key;
     const signing_key = if (is_forwarded) canonical_json.decodeKey(c.sender_claimed_ed25519_key orelse return error.BadEvent) catch return error.BadEvent else olm_signing_key;
     const g = try m.addGroupSession(store, session, .{
@@ -1695,6 +1700,49 @@ fn readPlaintext(r: *json.Reader, d: *Decrypted, room_id: *?[]const u8) json.Err
     }
 }
 
+// Room key requests.
+
+const key_request_prefix = "key_request:";
+
+/// The store's key of this device's request for the room key of a
+/// session, whose value is the request's id.
+pub const KeyRequestKey = [key_request_prefix.len + @sizeOf(EncodedKey)]u8;
+
+/// The store's key of the request for the session `session_id`, as
+/// `trust.zig` keys its requests for secrets.
+pub fn keyRequestKey(session_id: *const EncodedKey) KeyRequestKey {
+    var key: KeyRequestKey = undefined;
+    @memcpy(key[0..key_request_prefix.len], key_request_prefix);
+    @memcpy(key[key_request_prefix.len..], session_id);
+    return key;
+}
+
+/// Writes the content of an `m.forwarded_room_key` that passes on the
+/// session `session_id` of `room_id`, exported at the first index the
+/// device knows, and returns whether the device had one to pass on. It
+/// passes on only a session it trusts: one it made, or one that came over
+/// Olm from a device it knows by the keys the session names. A session
+/// that came forwarded or from a backup, whose sender no Olm session
+/// proved, it keeps to itself.
+pub fn writeForwardedKey(m: *Machine, store: *Store, w: *Writer, room_id: []const u8, session_id: *const EncodedKey) !bool {
+    const g = (try m.getGroupSession(store, session_id)) orelse return false;
+    if (!std.mem.eql(u8, g.room_id, room_id) or g.is_imported) return false;
+    if (try m.senderDevice(store, g) != .known) return false;
+    var exported = g.session.exportAt(g.session.firstKnownIndex()) catch unreachable;
+    defer std.crypto.secureZero(u8, &exported);
+    var encoded: [olm.base64.encodedLength(olm.megolm.InboundSession.export_length)]u8 = undefined;
+    defer std.crypto.secureZero(u8, &encoded);
+    try w.writeAll("{\"algorithm\":\"" ++ megolm_algorithm ++ "\",\"forwarding_curve25519_key_chain\":[],\"room_id\":");
+    try json.writeString(w, room_id);
+    try w.print(",\"sender_claimed_ed25519_key\":\"{s}\",\"sender_key\":\"{s}\",\"session_id\":\"{s}\",\"session_key\":\"{s}\"}}", .{
+        &canonical_json.encodeKey(g.signing_key),
+        &canonical_json.encodeKey(g.sender_key),
+        session_id,
+        olm.base64.encode(&encoded, &exported),
+    });
+    return true;
+}
+
 // Withheld keys.
 
 /// What an `m.room_key.withheld` notice said: that the sender withheld the
@@ -1946,6 +1994,7 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
     }
     std.mem.swap(std.ArrayList(Device), &user.devices, &fresh);
     m.device_generation += 1;
+    if (std.mem.eql(u8, user_id, m.user_id)) m.trust.own_generation +%= 1;
     user.is_outdated = false;
     if (user.is_tracked) try store.putTrackedUser(user_id, false);
 }

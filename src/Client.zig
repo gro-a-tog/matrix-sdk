@@ -169,6 +169,15 @@ sent: std.ArrayList(Machine.Recipient) = .empty,
 no_olm: std.ArrayList(Machine.Recipient) = .empty,
 /// The devices whose sessions the client mends after a sync.
 wedged: std.ArrayList(Machine.Wedged) = .empty,
+/// The sessions that events began to wait for since the last request,
+/// whose keys the client asks the user's verified devices for.
+key_wants: std.ArrayList(KeyWant) = .empty,
+/// The sessions whose waiting events all decrypted since the last
+/// request, whose requests the client cancels.
+key_cancels: std.ArrayList(EncodedKey) = .empty,
+/// `Trust.own_generation` when the client last asked for the keys of
+/// every waiting event, or null before the first sync of the program.
+asked_own_generation: ?u32 = null,
 /// The content of an `m.room.encrypted` event being sent.
 encrypted: Io.Writer.Allocating,
 /// The sync filter, percent-encoded for the query.
@@ -393,6 +402,8 @@ fn deinitMemory(client: *Client) void {
     client.no_olm.deinit(gpa);
     for (client.wedged.items) |w| gpa.free(w.user_id);
     client.wedged.deinit(gpa);
+    client.key_wants.deinit(gpa);
+    client.key_cancels.deinit(gpa);
     client.encrypted.deinit();
     if (client.crypto) |*m| m.deinit();
     if (client.push_rules) |*rules| rules.deinit();
@@ -600,6 +611,8 @@ pub fn rollback(client: *Client) void {
     for (client.rooms.values()) |r| r.waiting_sessions.clearRetainingCapacity();
     client.unchecked.clearRetainingCapacity();
     client.unchecked_senders.clearRetainingCapacity();
+    client.key_wants.clearRetainingCapacity();
+    client.key_cancels.clearRetainingCapacity();
 }
 
 // Requests.
@@ -1298,6 +1311,13 @@ pub fn sync(client: *Client, options: SyncOptions) !*const Changes {
         if (m.wedged.items.len != 0) client.unwedge() catch |err| log.warn("could not mend a wedged session: {t}", .{err});
         m.trust.reportNotices(&client.changes);
         if (m.trust.hasWork()) trust.afterSync(client) catch |err| log.warn("could not carry on with trust: {t}", .{err});
+        // The devices to ask are those the user verified, which a sync
+        // may have just verified.
+        if (client.asked_own_generation != m.trust.own_generation) {
+            client.asked_own_generation = m.trust.own_generation;
+            client.wantWaitingKeys() catch |err| log.warn("could not read the sessions that events wait for: {t}", .{err});
+        }
+        if (client.key_wants.items.len != 0 or client.key_cancels.items.len != 0) trust.sendKeyRequests(client) catch |err| log.warn("could not ask for room keys: {t}", .{err});
     }
     return changes;
 }
@@ -1479,7 +1499,30 @@ fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey, row: i6
         return;
     };
     try r.waiting_sessions.append(client.gpa, .{ .session_id = session_id.*, .first_event = row, .last_event = row, .is_saved = false });
+    if (client.crypto != null) try client.key_wants.append(client.gpa, .{ .room = r.store_id, .session_id = session_id.* });
 }
+
+/// Notes every session that events wait for, as `noteWaiting` notes a new
+/// one, so that the client asks the user's verified devices for those it
+/// never asked for: the program started, or the devices it trusts
+/// changed, and a device that had none to ask may have one now.
+fn wantWaitingKeys(client: *Client) !void {
+    try client.store.loadWaitingSessions(struct {
+        client: *Client,
+        pub fn session(v: @This(), room: i64, session_id: []const u8) !void {
+            if (session_id.len != @sizeOf(EncodedKey)) return;
+            try v.client.key_wants.append(v.client.gpa, .{ .room = room, .session_id = session_id[0..@sizeOf(EncodedKey)].* });
+        }
+    }{ .client = client });
+}
+
+/// A session that events of a room began to wait for, whose key the
+/// client asks for after the sync or page that brought them.
+pub const KeyWant = struct {
+    /// The room's id in the store.
+    room: i64,
+    session_id: EncodedKey,
+};
 
 /// Records in the store, with one row for each session, what `noteWaiting`
 /// noted of `r` since the last time.
@@ -1715,6 +1758,7 @@ pub fn decryptWaiting(client: *Client, r: *Room, session_id: []const u8) !void {
     }
     try client.saveUnchecked(r);
     if (!still_waiting) {
+        if (session_id.len == @sizeOf(EncodedKey)) try client.key_cancels.append(gpa, session_id[0..@sizeOf(EncodedKey)].*);
         try client.store.deleteWaiting(r.store_id, session_id);
         for (r.waiting_sessions.items, 0..) |*w, i| if (std.mem.eql(u8, &w.session_id, session_id)) {
             _ = r.waiting_sessions.swapRemove(i);
@@ -2804,6 +2848,7 @@ pub fn paginateBack(client: *Client, r: *Room, limit: usize) !Page {
         }
         if (fetched.count == 0 and !fetched.merged) break;
     }
+    if (client.crypto != null and client.key_wants.items.len != 0) trust.sendKeyRequests(client) catch |err| log.warn("could not ask for room keys: {t}", .{err});
     return page;
 }
 
