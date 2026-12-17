@@ -1161,17 +1161,19 @@ fn trustPart(d: *Driver) !void {
     try d.want(try a1.deviceTrust(d.alice, a3.device_id.?) == .verified, "a1 to trust a3", .{});
     try d.want(try a1.deviceTrust(d.alice, a4.device_id.?) == .verified, "a1 to trust a4", .{});
 
-    try d.step("room keys backed up on one device, which then lacks none in the backup, are restored on a new one");
+    try d.step("room keys backed up on one device, which then lacks none in the backup, are restored on a new one, which said the message came before it");
     const br = b.getRoom(room_id).?;
     _ = try b.sendText(br, "before the new device", .{});
     try d.syncUntil(a1, HasBody{ .room_id = room_id, .body = "before the new device", .encryption = .decrypted });
     try a1.uploadBackup();
     try d.want(try a1.countUnbackedKeys() == 0, "no room key of a1 lacking in the backup, not {d}", .{try a1.countUnbackedKeys()});
     const a5 = try d.device(d.alice, .{});
-    try d.want(try (HasBody{ .room_id = room_id, .body = "before the new device", .encryption = .missing_session }).holds(a5) or
-        findBody(a5.getRoom(room_id).?, "before the new device") == null, "no key on the new device before the restore", .{});
+    const a5_room = a5.getRoom(room_id).?;
+    const waiting = a5_room.timeline.last().?;
+    try d.want(waiting.encryption == .missing_session and waiting.missing == .sent_before_device, "b's message to wait as sent before the new device, not {t}, {t}", .{ waiting.encryption, waiting.missing });
     try a5.openSecretStorage(.{ .recovery_key = key.text() });
-    _ = try a5.restoreBackup();
+    const restored = try a5.restoreBackup();
+    try d.want(if (restored.get(a5_room)) |change| change.what.decrypted else false, "the restore to say the room's events decrypted", .{});
     try d.want(try (HasBody{ .room_id = room_id, .body = "before the new device", .encryption = .decrypted }).holds(a5), "the message decrypted after the restore", .{});
 
     try d.step("the device that restored adds its own room keys to the backup, from which another new device reads its message");
@@ -1196,6 +1198,17 @@ fn trustPart(d: *Driver) !void {
     try d.syncUntil(a1, NamesTrustChange{ .user_id = d.alice });
     try d.want(try a1.deviceTrust(d.alice, a5_device) == .unknown, "a5 unknown, not {t}", .{try a1.deviceTrust(d.alice, a5_device)});
     try d.want(try a1.eventTrust(room, index) == .unknown, "a5's message from an unknown device, not {?t}", .{try a1.eventTrust(room, index)});
+
+    try d.step("a new device that alice verifies by emoji asks her verified devices for the key of an older message, and reads it once a1 forwards it");
+    _ = try b.sendText(br, "before a7", .{});
+    try d.syncUntil(a1, HasBody{ .room_id = room_id, .body = "before a7", .encryption = .decrypted });
+    const a7 = try d.device(d.alice, .{});
+    const before_a7 = a7.getRoom(room_id).?.timeline.last().?;
+    try d.want(before_a7.encryption == .missing_session and before_a7.missing == .sent_before_device, "b's message to wait as sent before a7, not {t}, {t}", .{ before_a7.encryption, before_a7.missing });
+    _ = try a1.queryKeys(&.{d.alice});
+    const v7 = try a7.requestVerification(d.alice, .{});
+    try walk(d, a7, v7, a1, d.alice);
+    try syncUntilWith(d, a7, &.{a1}, HasBody{ .room_id = room_id, .body = "before a7", .encryption = .decrypted });
 }
 
 fn media(d: *Driver) !void {
