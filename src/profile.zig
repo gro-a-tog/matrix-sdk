@@ -33,6 +33,10 @@ pub const OwnProfile = struct {
     /// The `origin_server_ts` of the newest join of the user's own that the
     /// client saw, in milliseconds since the epoch, or 0 before any.
     ts: i64 = 0,
+    /// Whether it changed since the store last had it. A sync writes it
+    /// once, at its end, however many joins of the user's own it brought,
+    /// as `std.Io.Writer` gathers bytes until a flush.
+    is_unsaved: bool = false,
 
     pub fn deinit(own: *OwnProfile, gpa: Allocator) void {
         if (own.profile.display_name) |s| gpa.free(s);
@@ -67,17 +71,18 @@ pub fn fetchProfile(client: *Client, user_id: []const u8) !Profile {
     }
     const me = client.user_id orelse return profile;
     if (!std.mem.eql(u8, me, user_id)) return profile;
+    _ = try keepOwnProfile(client, profile, null);
     try client.begin();
     errdefer client.rollback();
-    _ = try keepOwnProfile(client, profile, null);
+    try saveOwnProfile(client);
     try client.commit();
     return profile;
 }
 
 /// Keeps `profile` as the user's own when it is news: when `ts`, the time
 /// of the join it came in, is newer than that of every join before, or
-/// when it came from a profile call, for a null `ts`. Writes it to the
-/// store, in the caller's transaction, and returns whether it changed.
+/// when it came from a profile call, for a null `ts`. Returns whether it
+/// changed. `saveOwnProfile` writes it to the store.
 pub fn keepOwnProfile(client: *Client, profile: Profile, ts: ?i64) !bool {
     const gpa = client.gpa;
     const own = &client.profile;
@@ -91,20 +96,27 @@ pub fn keepOwnProfile(client: *Client, profile: Profile, ts: ?i64) !bool {
         // Only the time moved, which the store keeps, so that an older join
         // does not win after a restart.
         if (new_ts == own.ts) return false;
-        try writeOwnProfile(client, old, new_ts);
         own.ts = new_ts;
+        own.is_unsaved = true;
         return false;
     }
     const display_name = if (profile.display_name) |s| try gpa.dupe(u8, s) else null;
     errdefer if (display_name) |s| gpa.free(s);
     const avatar_url = if (profile.avatar_url) |s| try gpa.dupe(u8, s) else null;
     errdefer if (avatar_url) |s| gpa.free(s);
-    const new: Profile = .{ .display_name = display_name, .avatar_url = avatar_url };
-    try writeOwnProfile(client, new, new_ts);
     if (old.display_name) |s| gpa.free(s);
     if (old.avatar_url) |s| gpa.free(s);
-    own.* = .{ .profile = new, .ts = new_ts };
+    own.* = .{ .profile = .{ .display_name = display_name, .avatar_url = avatar_url }, .ts = new_ts, .is_unsaved = true };
     return true;
+}
+
+/// Writes the own profile to the store, in the caller's transaction, when
+/// it changed since the store last had it.
+pub fn saveOwnProfile(client: *Client) !void {
+    const own = &client.profile;
+    if (!own.is_unsaved) return;
+    try writeOwnProfile(client, own.profile, own.ts);
+    own.is_unsaved = false;
 }
 
 fn eqlOptional(a: ?[]const u8, b: ?[]const u8) bool {

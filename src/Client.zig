@@ -1073,6 +1073,7 @@ fn processSync(client: *Client) !*const Changes {
     if (client.unsynced_rooms.items.len != 0) client.reportUnsynced();
     if (client.must_reevaluate) try client.reevaluateSync();
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
+    try profile_.saveOwnProfile(client);
     try client.store.putValue("next_batch", next_batch);
     try client.commit();
     client.next_batch.clearRetainingCapacity();
