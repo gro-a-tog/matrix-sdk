@@ -206,14 +206,24 @@ pub fn bootstrapCrossSigning(client: *Client, options: BootstrapOptions) !void {
     const store = &client.store;
     var keys: cross_signing.PrivateKeys = .generate(client.io);
     defer keys.deinit();
-    writeDeviceSigning(client, m.user_id, &keys, null) catch |err| switch (err) {
+    try writeDeviceSigning(client, m.user_id, &keys);
+    _ = try client.beginUrl("/_matrix/client/v3/keys/device_signing/upload");
+    client.send(.POST, client.payload.written(), .token) catch |err| switch (err) {
         error.Unauthorized => {
             // The server asks who the user is: once more with the password
-            // and the session of its answer.
+            // and the session of its answer, through `sendSecret`, which
+            // leaves no copy of the password.
             const password = options.password orelse return err;
             const session = try gpa.dupe(u8, (try client.bodyString("session")) orelse return err);
             defer gpa.free(session);
-            try writeDeviceSigning(client, m.user_id, &keys, .{ .password = password, .session = session });
+            const upload = client.payload.written();
+            const body: PasswordUpload = .{
+                .keys = upload[0 .. upload.len - 1],
+                .user_id = m.user_id,
+                .password = password,
+                .session = session,
+            };
+            try client.sendSecret(.POST, body, .token);
         },
         else => return err,
     };
@@ -245,9 +255,31 @@ pub fn bootstrapCrossSigning(client: *Client, options: BootstrapOptions) !void {
     _ = try queryKeys(client, &.{m.user_id});
 }
 
-const Auth = struct { password: []const u8, session: []const u8 };
+/// The upload of cross-signing keys with the user's password, which
+/// `sendSecret` writes: `keys`, the upload that `writeDeviceSigning` wrote
+/// without its closing brace, so that nothing is signed twice, then the
+/// `auth` of `m.login.password`.
+const PasswordUpload = struct {
+    keys: []const u8,
+    user_id: []const u8,
+    password: []const u8,
+    session: []const u8,
 
-fn writeDeviceSigning(client: *Client, user_id: []const u8, keys: *const cross_signing.PrivateKeys, auth: ?Auth) !void {
+    pub fn format(upload: PasswordUpload, w: *Writer) Writer.Error!void {
+        try w.writeAll(upload.keys);
+        try w.writeAll(",\"auth\":{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":");
+        try json.writeString(w, upload.user_id);
+        try w.writeAll("},\"password\":");
+        try json.writeString(w, upload.password);
+        try w.writeAll(",\"session\":");
+        try json.writeString(w, upload.session);
+        try w.writeAll("}}");
+    }
+};
+
+/// Writes the upload of the public halves of `keys` into `client.payload`:
+/// the master key, and the self-signing and user-signing keys it signs.
+fn writeDeviceSigning(client: *Client, user_id: []const u8, keys: *const cross_signing.PrivateKeys) !void {
     const gpa = client.gpa;
     client.payload.clearRetainingCapacity();
     const w = &client.payload.writer;
@@ -264,18 +296,7 @@ fn writeDeviceSigning(client: *Client, user_id: []const u8, keys: *const cross_s
         w.print(",\"{s}\":", .{usage.section(.upload)}) catch return error.OutOfMemory;
         cross_signing.writeKey(w, user_id, usage, key, &.{signature}) catch return error.OutOfMemory;
     }
-    if (auth) |a| {
-        w.writeAll(",\"auth\":{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":") catch return error.OutOfMemory;
-        json.writeString(w, user_id) catch return error.OutOfMemory;
-        w.writeAll("},\"password\":") catch return error.OutOfMemory;
-        json.writeString(w, a.password) catch return error.OutOfMemory;
-        w.writeAll(",\"session\":") catch return error.OutOfMemory;
-        json.writeString(w, a.session) catch return error.OutOfMemory;
-        w.writeByte('}') catch return error.OutOfMemory;
-    }
     w.writeByte('}') catch return error.OutOfMemory;
-    _ = try client.beginUrl("/_matrix/client/v3/keys/device_signing/upload");
-    try client.send(.POST, client.payload.written(), .token);
 }
 
 /// Asks the server for the devices and cross-signing keys of `user_ids`,

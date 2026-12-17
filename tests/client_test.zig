@@ -7,6 +7,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 const fake = @import("fake");
+const ScanningAllocator = @import("ScanningAllocator.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -123,6 +124,34 @@ test "login, whoami and logout" {
     try c.setSession(alice, "OLD", token);
     try std.testing.expectError(error.Unauthorized, c.whoami());
     try expectEqualStrings("M_UNKNOWN_TOKEN", c.diagnostics.getErrcode());
+}
+
+/// A password with bytes that JSON escapes, so that its text and its JSON
+/// differ, and with nothing in common with what else the client keeps.
+const dodo_password = "caucus \"race\"\tall\\have\x01won, and all must have prizes";
+
+test "a login leaves no copy of the password, whether the server takes it or not" {
+    const s = try Server.start();
+    defer s.stop();
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        _ = try world.addUser("dodo", dodo_password);
+    }
+    var scanning: ScanningAllocator = try .init(gpa, dodo_password);
+    defer scanning.deinit();
+    var c = try matrix.Client.init(scanning.allocator(), io, .{ .homeserver = s.url() });
+    defer c.deinit();
+
+    // No such user, so the server refuses the password.
+    try std.testing.expectError(error.Forbidden, c.login(.{ .user = "lory", .password = dodo_password }));
+    try expectEqual(0, scanning.found);
+    try expectEqual(0, scanning.countHeld());
+
+    try c.login(.{ .user = "dodo", .password = dodo_password });
+    try expectEqualStrings("@dodo:fake.local", c.user_id.?);
+    try expectEqual(0, scanning.found);
+    try expectEqual(0, scanning.countHeld());
 }
 
 test "the first sync files rooms, state, members, receipts, typing, unread counts and account data" {
@@ -1892,4 +1921,6 @@ test "an event that decrypts to a mention highlights" {
 
 test {
     _ = @import("trust_test.zig");
+    _ = @import("rooms_test.zig");
+    _ = ScanningAllocator;
 }

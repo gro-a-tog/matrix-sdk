@@ -16,8 +16,13 @@
 # world with 20 writers in each room, whose 1,000 room keys come to the
 # device, and with a cross-signing identity for each other user: the
 # first sync, a backup of the room keys and its restore on a second
-# device, and a verification by emoji between the two devices. Each
-# side's lines go to OUT/results.txt with its name
+# device, and a verification by emoji between the two devices; and
+# bench-rooms runs the benchmark of rooms, in a world of ten users with
+# two devices each and a public room of 1,000 members: an encrypted room
+# made for the ten and its first message, which shares the room's key
+# with their twenty devices, and a join of the public room by its alias
+# with the sync that brings it. Each side's lines go to OUT/results.txt
+# with its name
 # and round in front; `uptime` goes before and after the rounds, and the
 # rival's version beside them. bench/summarize.py prints the table.
 #
@@ -45,6 +50,7 @@ case $world in
 bench) sync=sync open=open ;;
 bench-e2ee) sync=e2ee open=e2ee-open ;;
 bench-trust) sync=trust open= ;;
+bench-rooms) sync=rooms open= ;;
 *) echo "unknown world $world" >&2; exit 2 ;;
 esac
 mkdir -p "$out"

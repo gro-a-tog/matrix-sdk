@@ -25,7 +25,18 @@ MEASURES = [
 ]
 
 # The measures of the sync process, whose peak memory the table ends with.
-SYNC_MEASURES = {"initial_sync", "incremental_sync", "paginate_back", "decrypt_back", "send_100", "backup", "restore", "verification"}
+SYNC_MEASURES = {
+    "initial_sync",
+    "incremental_sync",
+    "paginate_back",
+    "decrypt_back",
+    "send_100",
+    "backup",
+    "restore",
+    "verification",
+    "create_room_send",
+    "join_1000",
+}
 
 MEASURES_E2EE = [
     ("initial_sync", "initial sync, 50 encrypted rooms, 5,000 events, 100 room keys"),
@@ -40,6 +51,11 @@ MEASURES_TRUST = [
     ("backup", "backing up 1,000 room keys, secret storage included"),
     ("restore", "restoring 1,000 room keys with the recovery key"),
     ("verification", "a verification by emoji, from request to done"),
+]
+
+MEASURES_ROOMS = [
+    ("create_room_send", "an encrypted room for 10 users and its first message, its key to their 20 devices"),
+    ("join_1000", "joining a room of 1,000 members by its alias, with the sync that brings it"),
 ]
 
 
@@ -75,10 +91,12 @@ def main():
         measures = MEASURES_E2EE
     elif "world: bench-trust" in machine:
         measures = MEASURES_TRUST
+    elif "world: bench-rooms" in machine:
+        measures = MEASURES_ROOMS
     else:
         measures = MEASURES
     values = read(out / "results.txt")
-    rounds = len(values[("zig", "initial_sync")]["wall_ns"])
+    rounds = len(values[("zig", measures[0][0])]["wall_ns"])
     print((out / "machine.txt").read_text().strip())
     print()
     print(f"Median (min–max) of {rounds} rounds. Ratio: matrix-rust-sdk's median over ours.")

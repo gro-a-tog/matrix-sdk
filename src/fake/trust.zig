@@ -27,6 +27,10 @@ pub const State = struct {
     backups: std.ArrayList(Backup) = .empty,
     /// The number of the latest backup version made.
     latest_version: u32 = 0,
+    /// Whether an upload of cross-signing keys must prove who the user is
+    /// with their password, as a server asks by interactive
+    /// authentication, in the session `uia_session`.
+    is_password_required: bool = false,
 
     pub fn deinit(state: *State, gpa: Allocator) void {
         state.identities.deinit(gpa);
@@ -156,6 +160,12 @@ fn noteKeyChange(world: *World, user_id: []const u8) Allocator.Error!void {
 
 fn uploadDeviceSigning(world: *World, arena: Allocator, user_id: []const u8, body: []const u8, w: *Writer) !Answer {
     const root = parseObject(arena, body) orelse return fail(.bad_request, "M_BAD_JSON", "Bad cross-signing keys");
+    if (world.trust.is_password_required and !isPasswordGiven(world, user_id, root)) {
+        // The answer of interactive authentication: the flow, and the
+        // session the retry names.
+        try w.writeAll("{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"params\":{},\"session\":\"" ++ uia_session ++ "\"}");
+        return .{ .status = .unauthorized };
+    }
     const identity = try getIdentity(world, user_id);
     const keep = world.arena.allocator();
     inline for (.{ .{ "master_key", "master" }, .{ "self_signing_key", "self_signing" }, .{ "user_signing_key", "user_signing" } }) |pair| {
@@ -167,6 +177,29 @@ fn uploadDeviceSigning(world: *World, arena: Allocator, user_id: []const u8, bod
     try noteKeyChange(world, user_id);
     try w.writeAll("{}");
     return .{ .status = .ok };
+}
+
+/// The session of the interactive authentication that an upload of
+/// cross-signing keys goes through.
+const uia_session = "cross-signing";
+
+/// Whether the `auth` of an upload gives `user_id`'s password with
+/// `m.login.password`, in the session `uia_session`.
+fn isPasswordGiven(world: *const World, user_id: []const u8, upload: std.json.ObjectMap) bool {
+    const auth = upload.get("auth") orelse return false;
+    if (auth != .object) return false;
+    const fields = [_][]const u8{ "type", "password", "session" };
+    var values: [fields.len][]const u8 = undefined;
+    for (fields, &values) |name, *value| {
+        const v = auth.object.get(name) orelse return false;
+        if (v != .string) return false;
+        value.* = v.string;
+    }
+    if (!std.mem.eql(u8, values[0], "m.login.password") or !std.mem.eql(u8, values[2], uia_session)) return false;
+    for (world.users.items) |u| {
+        if (std.mem.eql(u8, u.id, user_id)) return std.mem.eql(u8, u.password, values[1]);
+    }
+    return false;
 }
 
 /// The public key a cross-signing key's JSON names, as "ed25519:<key>".

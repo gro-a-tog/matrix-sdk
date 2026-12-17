@@ -45,7 +45,7 @@ const Handle = struct {
         const w = &h.error_text.writer;
         const d = &h.client.diagnostics;
         const from_server = switch (status) {
-            .unauthorized, .forbidden, .not_found, .rate_limited, .server => d.status != 0,
+            .unauthorized, .forbidden, .not_found, .rate_limited, .server, .bad_request, .room_in_use, .invalid_room_state, .unsupported_room_version => d.status != 0,
             else => false,
         };
         (if (from_server) w.print("{f}", .{d}) else w.writeAll(@errorName(err))) catch {};
@@ -74,6 +74,10 @@ pub const Status = enum(c_int) {
     wrong_key = 17,
     untrusted = 18,
     wrong_state = 19,
+    bad_request = 20,
+    room_in_use = 21,
+    invalid_room_state = 22,
+    unsupported_room_version = 23,
 };
 
 fn statusOf(err: anyerror) Status {
@@ -85,6 +89,10 @@ fn statusOf(err: anyerror) Status {
         error.Forbidden => .forbidden,
         error.NotFound, error.UnknownRoom => .not_found,
         error.RateLimited => .rate_limited,
+        error.BadRequest => .bad_request,
+        error.RoomInUse => .room_in_use,
+        error.InvalidRoomState => .invalid_room_state,
+        error.UnsupportedRoomVersion => .unsupported_room_version,
         error.ServerError, error.BadResponse, error.SyntaxError, error.UnexpectedEndOfInput, error.UnexpectedToken => .server,
         error.InvalidUrl => .invalid_argument,
         error.EncryptionUnavailable => .no_encryption,
@@ -485,6 +493,110 @@ fn redact(h: *Handle, room: *Room, event_id: [*:0]const u8, reason: ?[*:0]const 
 
 fn sendReadReceipt(h: *Handle, room: *Room, event_id: [*:0]const u8) callconv(.c) Status {
     h.client.sendReadReceipt(room, std.mem.span(event_id)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn setTyping(h: *Handle, room: *Room, is_typing: bool) callconv(.c) Status {
+    h.client.setTyping(room, is_typing) catch |err| return h.fail(err);
+    return .ok;
+}
+
+/// The `len` strings at `ptr` as slices in `arena`, or none for null.
+fn spans(arena: std.mem.Allocator, ptr: ?[*]const ?[*:0]const u8, len: usize) error{ OutOfMemory, InvalidArgument }![]const []const u8 {
+    const items = (ptr orelse return if (len == 0) &.{} else error.InvalidArgument)[0..len];
+    const out = try arena.alloc([]const u8, len);
+    for (out, items) |*o, item| o.* = std.mem.span(item orelse return error.InvalidArgument);
+    return out;
+}
+
+fn join(h: *Handle, id_or_alias: [*:0]const u8, via: ?[*]const ?[*:0]const u8, via_len: usize, reason: ?[*:0]const u8, room: ?**Room) callconv(.c) Status {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const servers = spans(arena.allocator(), via, via_len) catch |err| return h.fail(err);
+    const r = h.client.join(std.mem.span(id_or_alias), .{ .via = servers, .reason = optionalSpan(reason) }) catch |err| return h.fail(err);
+    if (room) |p| p.* = r;
+    return .ok;
+}
+
+fn leave(h: *Handle, room: *Room, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.leave(room, optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn invite(h: *Handle, room: *Room, user_id: [*:0]const u8, reason: ?[*:0]const u8) callconv(.c) Status {
+    h.client.invite(room, std.mem.span(user_id), optionalSpan(reason)) catch |err| return h.fail(err);
+    return .ok;
+}
+
+fn forget(h: *Handle, room: *Room) callconv(.c) Status {
+    h.client.forget(room) catch |err| return h.fail(err);
+    return .ok;
+}
+
+// A caller may pass any integer, which these read as an unknown tag.
+pub const Preset = enum(c_int) { private_chat = 0, trusted_private_chat = 1, public_chat = 2, _ };
+
+pub const RoomEncryption = enum(c_int) { default = 0, on = 1, off = 2, _ };
+
+pub const StateEvent = extern struct {
+    type: ?[*:0]const u8,
+    state_key: ?[*:0]const u8,
+    content: ?[*:0]const u8,
+};
+
+pub const CreateRoomOptions = extern struct {
+    size: usize = @sizeOf(CreateRoomOptions),
+    preset: Preset,
+    is_listed: bool,
+    name: ?[*:0]const u8,
+    topic: ?[*:0]const u8,
+    alias_name: ?[*:0]const u8,
+    invite: ?[*]const ?[*:0]const u8,
+    invite_len: usize,
+    is_direct: bool,
+    encryption: RoomEncryption,
+    initial_state: ?[*]const StateEvent,
+    initial_state_len: usize,
+    room_version: ?[*:0]const u8,
+};
+
+fn createRoom(h: *Handle, options: ?*const CreateRoomOptions, room: ?**Room) callconv(.c) Status {
+    const o = if (options) |p| readSized(CreateRoomOptions, p) orelse return .invalid_argument else std.mem.zeroes(CreateRoomOptions);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const invited = spans(arena.allocator(), o.invite, o.invite_len) catch |err| return h.fail(err);
+    const state = arena.allocator().alloc(Client.StateEvent, o.initial_state_len) catch return h.fail(error.OutOfMemory);
+    if (o.initial_state_len != 0) {
+        const events = (o.initial_state orelse return .invalid_argument)[0..o.initial_state_len];
+        for (state, events) |*out, e| out.* = .{
+            .type = std.mem.span(e.type orelse return .invalid_argument),
+            .state_key = optionalSpan(e.state_key) orelse "",
+            .content = std.mem.span(e.content orelse return .invalid_argument),
+        };
+    }
+    const r = h.client.createRoom(.{
+        .preset = switch (o.preset) {
+            .private_chat => .private_chat,
+            .trusted_private_chat => .trusted_private_chat,
+            .public_chat => .public_chat,
+            _ => return .invalid_argument,
+        },
+        .visibility = if (o.is_listed) .public else .private,
+        .name = optionalSpan(o.name),
+        .topic = optionalSpan(o.topic),
+        .alias_name = optionalSpan(o.alias_name),
+        .invite = invited,
+        .is_direct = o.is_direct,
+        .is_encrypted = switch (o.encryption) {
+            .default => null,
+            .on => true,
+            .off => false,
+            _ => return .invalid_argument,
+        },
+        .initial_state = state,
+        .room_version = optionalSpan(o.room_version),
+    }) catch |err| return h.fail(err);
+    if (room) |p| p.* = r;
     return .ok;
 }
 
@@ -1041,6 +1153,12 @@ comptime {
         .{ &react, "matrix_client_react" },
         .{ &redact, "matrix_client_redact" },
         .{ &sendReadReceipt, "matrix_client_send_read_receipt" },
+        .{ &setTyping, "matrix_client_set_typing" },
+        .{ &join, "matrix_client_join" },
+        .{ &leave, "matrix_client_leave" },
+        .{ &invite, "matrix_client_invite" },
+        .{ &forget, "matrix_client_forget" },
+        .{ &createRoom, "matrix_client_create_room" },
         .{ &download, "matrix_client_download" },
         .{ &downloadToBuffer, "matrix_client_download_to_buffer" },
         .{ &downloadToFile, "matrix_client_download_to_file" },

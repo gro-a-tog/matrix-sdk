@@ -7,6 +7,7 @@
 const std = @import("std");
 const matrix = @import("matrix");
 const fake = @import("fake");
+const ScanningAllocator = @import("ScanningAllocator.zig");
 
 const gpa = std.testing.allocator;
 const io = std.testing.io;
@@ -88,6 +89,34 @@ fn walk(x: *Client, vx: *Verification, y: *Client) !*Verification {
     _ = try x.sync(.{});
     _ = try y.sync(.{});
     return vy;
+}
+
+/// A password with bytes that JSON escapes, so that its text and its JSON
+/// differ, and with nothing in common with what else the client keeps.
+const dodo_password = "the Duchess's \"pepper\"\tsneeze\\baby\x02pig, and off with their heads";
+
+test "a cross-signing upload that asks for the password leaves no copy of it" {
+    const s = try Server.start();
+    defer s.stop();
+    const dodo = dodo: {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        world.trust.is_password_required = true;
+        break :dodo try world.addUser("dodo", dodo_password);
+    };
+    var scanning: ScanningAllocator = try .init(gpa, dodo_password);
+    defer scanning.deinit();
+    var c = try Client.init(scanning.allocator(), io, .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "dodo" });
+    defer c.deinit();
+    try c.login(.{ .user = "dodo", .password = dodo_password });
+    _ = try c.sync(.{});
+
+    // Without the password, the server's question stands.
+    try expectError(error.Unauthorized, c.bootstrapCrossSigning(.{}));
+    try c.bootstrapCrossSigning(.{ .password = dodo_password });
+    try expectEqual(UserTrust.verified, try c.userTrust(dodo));
+    try expectEqual(0, scanning.found);
+    try expectEqual(0, scanning.countHeld());
 }
 
 test "two devices of one user verify by emoji, and then trust each other" {

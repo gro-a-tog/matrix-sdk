@@ -1993,6 +1993,16 @@ pub fn outboundSession(m: *Machine, store: *Store, room_id: []const u8, settings
     return out;
 }
 
+/// Drops the room's Megolm session for sending, in memory and in the
+/// store, so that the next message there starts a new session, as when the
+/// user left the room: whoever joins it after must not read what the old
+/// session would send. The inbound half stays, so that the device still
+/// reads what it sent.
+pub fn discardOutbound(m: *Machine, store: *Store, room_id: []const u8) Store.Error!void {
+    if (m.outbound.fetchRemove(room_id)) |kv| kv.value.deinit(m.gpa);
+    try store.deleteOutboundGroupSession(room_id);
+}
+
 fn mustRotate(m: *Machine, out: *const Outbound, settings: RoomSettings, recipients: []const Recipient) bool {
     if (out.session.messageIndex() >= settings.rotation_period_msgs) return true;
     if (m.now() - out.created_ms >= @as(i64, @intCast(@min(settings.rotation_period_ms, std.math.maxInt(i63))))) return true;

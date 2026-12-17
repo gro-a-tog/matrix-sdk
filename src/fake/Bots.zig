@@ -562,7 +562,77 @@ pub fn fillWorld(bots: *Bots, world: *World, io: Io, options: Options) !void {
     try world.setAccountData(null, alice, "m.push_rules", "{\"global\":{}}");
 }
 
+/// The sizes of the rooms benchmark's world.
+pub const RoomsOptions = struct {
+    /// The users whom alice invites to the room she makes, each with
+    /// `devices_per_user` devices whose keys are on the server.
+    invitees: u32 = 10,
+    devices_per_user: u32 = 2,
+    one_time_keys: u32 = 4,
+    /// The members of the public room that alice joins.
+    crowd: u32 = 1000,
+    /// The messages of that room, in the clear, from its members.
+    messages: u32 = 150,
+    seed: u64 = 0x726f6f6d730a,
+};
+
+/// Fills `world` with the rooms benchmark: alice, whose password is
+/// "wonderland"; `invitees` users named invitee0 and on, with the devices
+/// that the key of a room she makes goes to; and the public room
+/// `#crowd:fake.local`, of `crowd` members and `messages` messages, which
+/// she joins.
+pub fn fillRoomsWorld(bots: *Bots, world: *World, io: Io, options: RoomsOptions) !void {
+    var prng: std.Random.DefaultPrng = .init(options.seed);
+    const random = prng.random();
+    _ = try world.addUser("alice", "wonderland");
+    for (0..options.invitees) |u| {
+        var name: [32]u8 = undefined;
+        const user_id = try world.addUser(try std.mem.print(&name, "invitee{d}", .{u}), "password");
+        for (0..options.devices_per_user) |k| {
+            var device_name: [32]u8 = undefined;
+            const device_id = try world.arena.allocator().dupe(u8, try std.mem.print(&device_name, "I{d}D{d}", .{ u, k }));
+            _ = try bots.addDevice(world, io, user_id, device_id, options.one_time_keys);
+        }
+    }
+
+    const arena = world.arena.allocator();
+    const members = try arena.alloc([]const u8, options.crowd);
+    for (members, 0..) |*m, i| {
+        var name: [32]u8 = undefined;
+        m.* = try world.userId(try std.mem.print(&name, "member{d}", .{i}));
+    }
+    const crowd = try world.createRoomAs(members[0], .{ .preset = .public_chat, .name = "The Crowd", .topic = "Everyone is here", .alias = "#crowd:fake.local" });
+    for (members[1..]) |m| try world.join(crowd, m);
+    var content: Writer.Allocating = .init(bots.gpa);
+    defer content.deinit();
+    for (0..options.messages) |_| {
+        content.clearRetainingCapacity();
+        const w = &content.writer;
+        try w.writeAll("{\"msgtype\":\"m.text\",\"body\":\"");
+        try writeSentence(random, w);
+        try w.writeAll("\"}");
+        _ = try world.addEvent(crowd, .{ .type = "m.room.message", .sender = members[random.uintLessThan(usize, members.len)], .content = content.written() });
+    }
+}
+
 const testing = std.testing;
+
+test fillRoomsWorld {
+    var world: World = .init(testing.allocator);
+    defer world.deinit();
+    var bots: Bots = .init(testing.allocator);
+    defer bots.deinit();
+    try bots.fillRoomsWorld(&world, testing.io, .{ .invitees = 2, .crowd = 30, .messages = 10 });
+    try testing.expectEqual(4, bots.devices.items.len);
+    const crowd = world.findAlias("#crowd:fake.local").?;
+    try testing.expect(crowd.isPublic());
+    var joined: usize = 0;
+    for (crowd.state.items) |i| {
+        const e = &crowd.events.items[i];
+        if (std.mem.eql(u8, e.type, "m.room.member") and std.mem.find(u8, e.head, "\"membership\":\"join\"") != null) joined += 1;
+    }
+    try testing.expectEqual(30, joined);
+}
 
 test fillWorld {
     var world: World = .init(testing.allocator);

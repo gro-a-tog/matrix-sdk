@@ -9,6 +9,8 @@
 //!     matrix-bench media URL DIR        a cached thumbnail, and 10 MiB encrypted up and down
 //!     matrix-bench trust URL DIR        a first sync among cross-signed users, a backup of
 //!                                       1,000 room keys and its restore, and a verification
+//!     matrix-bench rooms URL DIR        an encrypted room made for ten and its first message,
+//!                                       and a join of a room of 1,000 members
 //!
 //! and, as no measure, the steps of `.audit/probes/sdk-media/interop.sh`:
 //!
@@ -19,6 +21,12 @@
 //!                                       alice logs in, keeping her store in DIR
 //!     matrix-bench interop-media URL DIR
 //!                                       alice decrypts bob's picture and sends her own
+//!
+//! and of `.audit/probes/sdk-rooms/interop.sh`:
+//!
+//!     matrix-bench interop-rooms URL DIR
+//!                                       alice, a step for each line on stdin: a room
+//!                                       made and an invite taken, messages, a leave
 //!
 //! Both sides run with end-to-end encryption on, in every mode: the rival
 //! is built with matrix-sdk's `e2e-encryption`, and this side's client has
@@ -46,6 +54,15 @@
 //! the other, the last measure is a verification by emoji between the two,
 //! from the second device's request to both sides' done, each side
 //! syncing in turn and acting as soon as its flow allows.
+//!
+//! `rooms` runs against the fake's bench-rooms world. After logging in
+//! and a first sync, it measures making an encrypted room that invites
+//! ten users and sending its first message, which shares the room's key
+//! with their twenty devices: the members asked for, their devices'
+//! keys queried and one-time keys claimed, twenty Olm messages, and the
+//! message itself. Then it measures joining the public room of 1,000
+//! members by its alias, with the sync that brings the room, as a room
+//! list needs it.
 //!
 //! It prints one line for each measure:
 //!
@@ -79,14 +96,16 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 3 and (std.mem.eql(u8, args[1], "open") or std.mem.eql(u8, args[1], "e2ee-open"))) return bench.open(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "e2ee")) return bench.e2ee(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "trust")) return bench.trust(args[2], args[3]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "rooms")) return bench.createAndJoin(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "push")) return bench.evaluatePush(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "media")) return bench.media(args[2], args[3]);
     if (args.len == 3 and std.mem.eql(u8, args[1], "push-defaults")) return bench.writePushDefaults(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "push-decisions")) return bench.writePushDecisions(args[2]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-login")) return bench.interopLogin(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-media")) return bench.interopMedia(args[2], args[3]);
-    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | push URL DIR | media URL DIR" ++
-        " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR", .{args[0]});
+    if (args.len == 4 and std.mem.eql(u8, args[1], "interop-rooms")) return bench.interopRooms(args[2], args[3]);
+    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | rooms URL DIR | push URL DIR | media URL DIR" ++
+        " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR | interop-rooms URL DIR", .{args[0]});
 }
 
 /// The size of the encrypted attachment that `media` sends and fetches.
@@ -256,6 +275,29 @@ const Bench = struct {
         var body_buffer: [64]u8 = undefined;
         for (0..100) |i| _ = try client.sendText(crowd, try std.mem.print(&body_buffer, "message {d} to the crowd", .{i}), .{});
         try b.report("send_100", start, "sent=100", .{});
+        try b.out.print("to_device count={d}\n", .{try b.fetchCount(url, "/_fake/to-device-count?sender=%40alice%3Afake.local")});
+    }
+
+    fn createAndJoin(b: Bench, url: []const u8, dir: []const u8) !void {
+        var path_buffer: [512]u8 = undefined;
+        const path = try b.storePath(dir, &path_buffer);
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = path, .homeserver = url, .timeline_limit = 100, .pickle_key = pickle_key });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+
+        var names: [10][32]u8 = undefined;
+        var invitees: [10][]const u8 = undefined;
+        for (&invitees, &names, 0..) |*id, *name, i| id.* = try std.mem.print(name, "@invitee{d}:fake.local", .{i});
+        var start = try b.mark();
+        const room = try client.createRoom(.{ .name = "Ten of us", .invite = &invitees });
+        _ = try client.sendText(room, "the first message", .{});
+        try b.report("create_room_send", start, "invited={d}", .{invitees.len});
+
+        start = try b.mark();
+        const crowd = try client.join("#crowd:fake.local", .{});
+        _ = try client.sync(.{});
+        try b.report("join_1000", start, "members={d} events={d}", .{ crowd.joined_member_count, crowd.timeline.len() });
         try b.out.print("to_device count={d}\n", .{try b.fetchCount(url, "/_fake/to-device-count?sender=%40alice%3Afake.local")});
     }
 
@@ -588,6 +630,97 @@ const Bench = struct {
             },
         }, .{});
         try b.out.print("alice sent zig.png as {s}\n", .{event_id});
+    }
+
+    /// Alice, a step for each line on stdin, beside
+    /// `.audit/probes/sdk-rooms/interop.sh`, which drives bob in
+    /// matrix-rust-sdk and the fake: `create` makes an encrypted room that
+    /// invites bob; `accept ROOM` waits for bob's invite to ROOM and joins
+    /// it; `send TEXT` syncs and sends TEXT to the room; `read TEXT`
+    /// syncs until bob's TEXT decrypted there, printing each message of
+    /// bob's it sees; `leave` leaves the room; `check TEXT` syncs and says
+    /// whether bob's TEXT decrypted; `quit` ends. Each step prints a line
+    /// that starts with "alice" when it is done.
+    fn interopRooms(b: Bench, url: []const u8, dir: []const u8) !void {
+        const bob = "@bob:fake.local";
+        var path_buffer: [512]u8 = undefined;
+        var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = try interopStore(dir, &path_buffer), .homeserver = url, .pickle_key = pickle_key });
+        defer client.deinit();
+        try client.login(.{ .user = "alice", .password = "wonderland" });
+        _ = try client.sync(.{});
+        try b.out.print("alice logged in as device {s}\n", .{client.device_id.?});
+        try b.out.flush();
+        var room_buffer: [256]u8 = undefined;
+        var room_id: []const u8 = "";
+        var line_buffer: [1024]u8 = undefined;
+        var stdin = Io.File.stdin().readerStreaming(b.io, &line_buffer);
+        while (try stdin.interface.takeDelimiter('\n')) |line| {
+            const step, const text = std.mem.cutScalar(u8, line, ' ') orelse .{ line, "" };
+            if (std.mem.eql(u8, step, "create")) {
+                const room = try client.createRoom(.{ .name = "Made by matrix-sdk", .invite = &.{bob} });
+                room_id = try std.mem.print(&room_buffer, "{s}", .{room.id});
+                try b.out.print("alice made {s}, encrypted {}, and invited {s}\n", .{ room_id, room.isEncrypted(), bob });
+            } else if (std.mem.eql(u8, step, "accept")) {
+                room_id = try std.mem.print(&room_buffer, "{s}", .{text});
+                while (true) {
+                    if (client.getRoom(room_id)) |room| if (room.membership == .invite) break;
+                    _ = try client.sync(.{ .timeout_ms = 5000 });
+                }
+                const room = try client.join(room_id, .{});
+                _ = try client.sync(.{});
+                try b.out.print("alice's m.direct: {s}\n", .{client.account_data.get("m.direct") orelse "none"});
+                try b.out.print("alice joined {s}, encrypted {}\n", .{ room_id, room.isEncrypted() });
+            } else if (std.mem.eql(u8, step, "send")) {
+                _ = try client.sync(.{});
+                const room = client.getRoom(room_id) orelse return error.NoRoom;
+                const event_id = try client.sendText(room, text, .{});
+                try b.out.print("alice sent \"{s}\" as {s}\n", .{ text, event_id });
+            } else if (std.mem.eql(u8, step, "read")) {
+                var seen: usize = 0;
+                const deadline = Io.Clock.awake.now(b.io).toSeconds() + 120;
+                const found = while (Io.Clock.awake.now(b.io).toSeconds() < deadline) {
+                    _ = try client.sync(.{ .timeout_ms = 5000 });
+                    const room = client.getRoom(room_id) orelse return error.NoRoom;
+                    if (try b.showFrom(room, bob, &seen, text)) break true;
+                } else false;
+                try b.out.print("alice {s} \"{s}\"\n", .{ if (found) "read" else "did not read", text });
+            } else if (std.mem.eql(u8, step, "leave")) {
+                try client.leave(client.getRoom(room_id) orelse return error.NoRoom, null);
+                _ = try client.sync(.{});
+                try b.out.print("alice left {s}\n", .{room_id});
+            } else if (std.mem.eql(u8, step, "check")) {
+                _ = try client.sync(.{});
+                const room = client.getRoom(room_id) orelse return error.NoRoom;
+                var seen: usize = 0;
+                const found = try b.showFrom(room, bob, &seen, text);
+                try b.out.print("alice {s} \"{s}\" after she left\n", .{ if (found) "read" else "did not read", text });
+            } else if (std.mem.eql(u8, step, "quit")) {
+                break;
+            } else {
+                std.process.fatal("unknown step {s}", .{step});
+            }
+            try b.out.flush();
+        }
+    }
+
+    /// Prints each message of `sender` in `room`'s timeline from `seen.*`
+    /// on, as alice sees it, and returns whether one decrypted to `body`.
+    fn showFrom(b: Bench, room: *const matrix.Room, sender: []const u8, seen: *usize, body: []const u8) !bool {
+        var arena: std.heap.ArenaAllocator = .init(b.gpa);
+        defer arena.deinit();
+        var found = false;
+        while (seen.* < room.timeline.len()) : (seen.* += 1) {
+            const entry = room.timeline.get(seen.*);
+            if (!std.mem.eql(u8, entry.sender, sender) or !entry.isEncrypted()) continue;
+            if (entry.encryption != .decrypted) {
+                try b.out.print("alice cannot decrypt {s}'s {s}\n", .{ sender, entry.id });
+                continue;
+            }
+            const text = (try matrix.json.findString(entry.content, &.{"body"}, arena.allocator())) orelse continue;
+            try b.out.print("alice sees {s}: {s}\n", .{ sender, text });
+            if (std.mem.eql(u8, text, body)) found = true;
+        }
+        return found;
     }
 
     /// Downloads the file of the event at `index`, or its thumbnail, into

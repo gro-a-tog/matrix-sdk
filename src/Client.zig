@@ -49,6 +49,7 @@ const Changes = sync_.Changes;
 const Machine = @import("crypto/Machine.zig");
 const Trust = @import("crypto/Trust.zig");
 const trust = @import("trust.zig");
+const membership_ = @import("room/membership.zig");
 const EncodedKey = @import("crypto/canonical_json.zig").EncodedKey;
 const push = @import("push/root.zig");
 const media = @import("media/root.zig");
@@ -138,6 +139,11 @@ checks: std.ArrayList(Check) = .empty,
 /// The joined members of a room whose key is being shared, every device
 /// of theirs, those that lack the key, and those it went to.
 user_ids: std.ArrayList([]const u8) = .empty,
+/// The rooms that the user joined, left or made through the client since
+/// the last sync that brought them, so that the sync reports each one's
+/// membership as a change though the client set it already. The list is
+/// empty but for a call's room, and a sync reads it once, not each room.
+unsynced_rooms: std.ArrayList(*Room) = .empty,
 recipients: std.ArrayList(Machine.Recipient) = .empty,
 unshared: std.ArrayList(Machine.Recipient) = .empty,
 sent: std.ArrayList(Machine.Recipient) = .empty,
@@ -168,6 +174,10 @@ pub const Options = struct {
     lazy_load_members: bool = true,
     /// The name of the device that `login` creates.
     device_display_name: []const u8 = "matrix-sdk",
+    /// How long the server shows that the user types after `setTyping`
+    /// said so. While the user types, the client renews the notice once
+    /// half of this has passed.
+    typing_timeout_ms: u32 = 10_000,
     /// The key that encrypts the device's Olm account and sessions in the
     /// store, which the client copies. Null leaves end-to-end encryption
     /// off: encrypted events stay encrypted, and sending to an encrypted
@@ -220,6 +230,17 @@ pub const ApiError = error{
     NotFound,
     /// The server asks the client to wait before it asks again.
     RateLimited,
+    /// The server could not take the request as it was written: a field
+    /// missing or of the wrong kind, or a call the room's state does not
+    /// allow, such as forgetting a room the user is still in.
+    BadRequest,
+    /// The alias a new room asked for is taken.
+    RoomInUse,
+    /// The state a new room asked for is not allowed, such as its own
+    /// `m.room.create` event.
+    InvalidRoomState,
+    /// The server does not make rooms of the version asked for.
+    UnsupportedRoomVersion,
     /// The server failed, or answered in a way the client cannot read.
     ServerError,
     BadResponse,
@@ -323,6 +344,7 @@ fn deinitMemory(client: *Client) void {
     client.unchecked_senders.deinit(gpa);
     client.checks.deinit(gpa);
     client.user_ids.deinit(gpa);
+    client.unsynced_rooms.deinit(gpa);
     client.recipients.deinit(gpa);
     client.unshared.deinit(gpa);
     client.sent.deinit(gpa);
@@ -555,6 +577,97 @@ pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth
     return client.fail(@backingInt(result.status), client.body.written());
 }
 
+/// Sends a request whose body holds a secret, such as a password, as
+/// `send` does, and leaves no copy of the secret in memory that the client
+/// can reach. `body` is a value whose `format` method writes the body, as
+/// for a value printed with `{f}`, and which writes the same bytes each
+/// time.
+///
+/// The body goes into a buffer of its own, sized up front by a first pass
+/// that counts its bytes, as `std.fmt.count` counts, so that no write grows
+/// the buffer and lets go of a block that holds the secret. After the
+/// response, on every path, the buffer and the connection's write buffer,
+/// which keeps the bytes it sent, are zeroed with `std.crypto.secureZero`.
+///
+/// Out of reach stay the copy on the stack from which a TLS connection
+/// encrypts each record, in `std.crypto.tls.Client.prepareCiphertextRecord`,
+/// and what the kernel keeps of the bytes it sent.
+pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth: Auth) !void {
+    const gpa = client.gpa;
+    // A buffer of no bytes, where `std.fmt.count` has one of 64, so that
+    // counting copies nothing.
+    var counter: Io.Writer.Discarding = .init(&.{});
+    body.format(&counter.writer) catch |err| switch (err) {
+        error.WriteFailed => unreachable,
+    };
+    const bytes = try gpa.alloc(u8, @intCast(counter.fullCount()));
+    defer {
+        std.crypto.secureZero(u8, bytes);
+        // `free` would mark the zeroed bytes undefined, which a safe build
+        // writes over them, and a test could no longer see them zeroed.
+        if (bytes.len != 0) gpa.rawFree(bytes, .of(u8), @returnAddress());
+    }
+    var w: Io.Writer = .fixed(bytes);
+    body.format(&w) catch |err| switch (err) {
+        // The count made room for every byte.
+        error.WriteFailed => unreachable,
+    };
+    std.lang.assert(w.end == bytes.len);
+    try client.sendZeroing(method, bytes, auth);
+}
+
+/// Sends `payload` as `send` does, and zeroes the connection's write
+/// buffer after, on every path. It makes the request itself, as
+/// `std.http.Client.fetch` does, since `fetch` lets go of the connection
+/// before it returns.
+fn sendZeroing(client: *Client, method: std.http.Method, payload: []const u8, auth: Auth) !void {
+    client.body.clearRetainingCapacity();
+    const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
+    const authorization: std.http.Client.Request.Headers.Value = switch (auth) {
+        .none => .omit,
+        .token => .{ .override = client.authorization orelse return error.NotLoggedIn },
+    };
+    var req = try client.http.request(method, uri, .{
+        // A request with a body follows no redirect, as in `fetch`.
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .authorization = authorization,
+            .content_type = .{ .override = "application/json" },
+        },
+    });
+    defer req.deinit();
+    // This runs before `deinit` gives the connection back to the pool.
+    defer if (req.connection) |connection| {
+        const w = connection.writer();
+        // Bytes that a failure left unsent would go out zeroed with the
+        // next request, so the connection closes instead.
+        if (w.end != 0) connection.closing = true;
+        std.crypto.secureZero(u8, w.buffer);
+    };
+    req.transfer_encoding = .{ .content_length = payload.len };
+    var body = try req.sendBodyUnflushed(&.{});
+    try body.writer.writeAll(payload);
+    try body.end();
+    try req.connection.?.flush();
+
+    var response = try req.receiveHead(&.{});
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd, .deflate, .gzip => client.decompress_buffer,
+        .compress => return error.UnsupportedCompressionMethod,
+    };
+    var transfer_buffer: [64]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+    _ = reader.streamRemaining(&client.body.writer) catch |err| switch (err) {
+        error.ReadFailed => return response.bodyErr().?,
+        else => |e| return e,
+    };
+    const status = response.head.status;
+    if (status.class() == .success) return;
+    return client.fail(@backingInt(status), client.body.written());
+}
+
 /// Lets go of the response body's buffer once a large response grew it,
 /// as `std.ArrayList.clearAndFree` lets go of a list's, so that memory
 /// after a first sync or a long page keeps no megabytes for the small
@@ -585,10 +698,17 @@ fn fail(client: *Client, status: u16, body: []const u8) ApiError {
     if (std.mem.eql(u8, errcode, "M_FORBIDDEN")) return error.Forbidden;
     if (std.mem.eql(u8, errcode, "M_LIMIT_EXCEEDED")) return error.RateLimited;
     if (std.mem.eql(u8, errcode, "M_NOT_FOUND") or status == 404) return error.NotFound;
+    if (std.mem.eql(u8, errcode, "M_ROOM_IN_USE")) return error.RoomInUse;
+    if (std.mem.eql(u8, errcode, "M_INVALID_ROOM_STATE")) return error.InvalidRoomState;
+    if (std.mem.eql(u8, errcode, "M_UNSUPPORTED_ROOM_VERSION")) return error.UnsupportedRoomVersion;
     if (status == 401) return error.Unauthorized;
     if (status == 403) return error.Forbidden;
     if (status == 429) return error.RateLimited;
     if (status >= 500) return error.ServerError;
+    // `M_BAD_JSON`, `M_NOT_JSON`, `M_MISSING_PARAM`, `M_INVALID_PARAM` and
+    // `M_UNKNOWN` come with 400. A route the server does not know is no
+    // fault of the request's, and the media calls read it as such.
+    if (status == 400 and !std.mem.eql(u8, errcode, "M_UNRECOGNIZED")) return error.BadRequest;
     return error.BadResponse;
 }
 
@@ -694,23 +814,12 @@ pub const LoginOptions = struct {
     device_id: ?[]const u8 = null,
 };
 
-/// Logs in with a password and keeps the session in the store.
+/// Logs in with a password and keeps the session in the store. The
+/// password goes out through `sendSecret`, which leaves no copy of it.
 pub fn login(client: *Client, options: LoginOptions) !void {
     _ = try client.beginUrl("/_matrix/client/v3/login");
-    client.payload.clearRetainingCapacity();
-    const w = &client.payload.writer;
-    w.writeAll("{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":") catch return error.OutOfMemory;
-    json.writeString(w, options.user) catch return error.OutOfMemory;
-    w.writeAll("},\"password\":") catch return error.OutOfMemory;
-    json.writeString(w, options.password) catch return error.OutOfMemory;
-    w.writeAll(",\"initial_device_display_name\":") catch return error.OutOfMemory;
-    json.writeString(w, client.options.device_display_name) catch return error.OutOfMemory;
-    if (options.device_id) |id| {
-        w.writeAll(",\"device_id\":") catch return error.OutOfMemory;
-        json.writeString(w, id) catch return error.OutOfMemory;
-    }
-    w.writeByte('}') catch return error.OutOfMemory;
-    try client.send(.POST, client.payload.written(), .none);
+    const body: LoginBody = .{ .options = options, .device_display_name = client.options.device_display_name };
+    try client.sendSecret(.POST, body, .none);
 
     var user_id: ?[]const u8 = null;
     var device_id: ?[]const u8 = null;
@@ -733,6 +842,26 @@ pub fn login(client: *Client, options: LoginOptions) !void {
     // A sync uploads the keys again when this fails.
     client.uploadKeys() catch |err| log.warn("could not upload the device's keys: {t}", .{err});
 }
+
+/// The body of a password login, which `sendSecret` writes.
+const LoginBody = struct {
+    options: LoginOptions,
+    device_display_name: []const u8,
+
+    pub fn format(body: LoginBody, w: *Io.Writer) Io.Writer.Error!void {
+        try w.writeAll("{\"type\":\"m.login.password\",\"identifier\":{\"type\":\"m.id.user\",\"user\":");
+        try json.writeString(w, body.options.user);
+        try w.writeAll("},\"password\":");
+        try json.writeString(w, body.options.password);
+        try w.writeAll(",\"initial_device_display_name\":");
+        try json.writeString(w, body.device_display_name);
+        if (body.options.device_id) |id| {
+            try w.writeAll(",\"device_id\":");
+            try json.writeString(w, id);
+        }
+        try w.writeByte('}');
+    }
+};
 
 /// Uses a session that an app kept itself, as after a login elsewhere.
 pub fn setSession(client: *Client, user_id: []const u8, device_id: []const u8, access_token: []const u8) !void {
@@ -857,6 +986,24 @@ pub const enableBackup = trust.enableBackup;
 pub const uploadBackup = trust.uploadBackup;
 pub const restoreBackup = trust.restoreBackup;
 
+// Joining, leaving, inviting, making and forgetting rooms, whose requests
+// are in `room/membership.zig`.
+
+pub const JoinOptions = membership_.JoinOptions;
+pub const CreateOptions = membership_.CreateOptions;
+pub const Preset = membership_.Preset;
+pub const Visibility = membership_.Visibility;
+pub const StateEvent = membership_.StateEvent;
+pub const join = membership_.join;
+pub const leave = membership_.leave;
+pub const invite = membership_.invite;
+pub const forget = membership_.forget;
+pub const createRoom = membership_.createRoom;
+
+test {
+    _ = membership_;
+}
+
 // Sync.
 
 pub const SyncOptions = struct {
@@ -907,6 +1054,7 @@ fn processSync(client: *Client) !*const Changes {
     errdefer client.rollback();
     const result = try client.parser.parse(gpa, &r, SyncSink{ .client = client });
     const next_batch = result.next_batch orelse return error.BadResponse;
+    if (client.unsynced_rooms.items.len != 0) client.reportUnsynced();
     if (client.must_reevaluate) try client.reevaluateSync();
     if (client.crypto) |*m| m.noteKeyCounts(result.one_time_keys, result.has_unused_fallback);
     try client.store.putValue("next_batch", next_batch);
@@ -915,6 +1063,36 @@ fn processSync(client: *Client) !*const Changes {
     try client.next_batch.appendSlice(gpa, next_batch);
     client.has_next_batch = true;
     return &client.changes;
+}
+
+/// Notes that a call of the user's set the membership of `r`, for the next
+/// sync to report. The caller reserved the room's place in
+/// `unsynced_rooms` before its request, so that nothing fails after the
+/// server said yes.
+pub fn noteUnsynced(client: *Client, r: *Room) void {
+    for (client.unsynced_rooms.items) |u| if (u == r) return;
+    client.unsynced_rooms.appendAssumeCapacity(r);
+}
+
+/// Reports the membership of each room in `unsynced_rooms` that the sync
+/// being processed brought, and keeps the others for a later sync.
+fn reportUnsynced(client: *Client) void {
+    var kept: usize = 0;
+    for (client.unsynced_rooms.items) |r| {
+        const i = r.change_index orelse {
+            client.unsynced_rooms.items[kept] = r;
+            kept += 1;
+            continue;
+        };
+        const what = &client.changes.rooms.items[i].what;
+        switch (r.membership) {
+            .join => what.joined = true,
+            .invite => what.invited = true,
+            .leave, .ban => what.left = true,
+            .knock => {},
+        }
+    }
+    client.unsynced_rooms.shrinkRetainingCapacity(kept);
 }
 
 /// Records that `room` changed in the sync being processed.
@@ -1283,7 +1461,10 @@ fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
         switch (update.membership) {
             .join => what.joined = true,
             .invite => what.invited = true,
-            .leave, .ban => what.left = true,
+            .leave, .ban => {
+                what.left = true;
+                if (!is_new) try client.noteLeft(r);
+            },
             .knock => {},
         }
     }
@@ -1321,10 +1502,37 @@ fn applyRoom(client: *Client, update: *const sync_.RoomUpdate) !void {
         const latest = if (new_events != 0) update.timeline[update.timeline.len - 1].raw else null;
         try client.writeRoom(r, latest);
     }
+    // Only a change of the room's members or state brings someone new to
+    // follow, and most syncs bring neither.
+    if (what.joined or what.members or what.state) if (client.crypto) |*m| {
+        if (r.membership == .join and r.isEncrypted()) try client.trackMembers(m, r);
+    };
     try client.noteChange(r, what, new_events);
 }
 
-fn getOrAddRoom(client: *Client, room_id: []const u8) !struct { *Room, bool } {
+/// Forgets what the client keeps for sending in a room the user left: its
+/// Megolm session, which must not reach whoever joins after, and its
+/// member list, which it asks for again before it next shares a key there.
+pub fn noteLeft(client: *Client, r: *Room) !void {
+    r.has_all_members = false;
+    r.typing_notice_until = 0;
+    if (client.crypto) |*m| try m.discardOutbound(&client.store, r.id);
+}
+
+/// Follows the devices of the members of an encrypted room the user is in,
+/// the joined and the invited, whom its key goes to, so that the syncs
+/// report changes to their devices from the first one on.
+fn trackMembers(client: *Client, m: *Machine, r: *const Room) !void {
+    client.user_ids.clearRetainingCapacity();
+    for (r.members.keys(), r.members.values()) |user_id, member| {
+        if (member.membership == .join or member.membership == .invite) try client.user_ids.append(client.gpa, user_id);
+    }
+    if (!m.isTracking(client.user_ids.items)) try m.trackUsers(&client.store, client.user_ids.items);
+}
+
+/// The room of `room_id`, and whether the client added it now. A new room
+/// takes the next row of the store, which the sync that brings it writes.
+pub fn getOrAddRoom(client: *Client, room_id: []const u8) !struct { *Room, bool } {
     const gpa = client.gpa;
     if (client.rooms.get(room_id)) |r| return .{ r, false };
     try client.rooms.ensureUnusedCapacity(gpa, 1);
@@ -1336,8 +1544,9 @@ fn getOrAddRoom(client: *Client, room_id: []const u8) !struct { *Room, bool } {
     return .{ r, true };
 }
 
-/// Writes the row of `r` to the store.
-fn writeRoom(client: *Client, r: *Room, latest_event: ?[]const u8) !void {
+/// Writes the row of `r` to the store, with `latest_event` as its newest
+/// event, or the one it has for null.
+pub fn writeRoom(client: *Client, r: *Room, latest_event: ?[]const u8) !void {
     client.scratch.clearRetainingCapacity();
     const w = &client.scratch.writer;
     w.writeByte('[') catch return error.OutOfMemory;
@@ -1864,8 +2073,11 @@ fn encryptFor(client: *Client, r: *Room, event_type: []const u8, content: []cons
 }
 
 /// Makes sure that the room's Megolm session for sending went to every
-/// device of its joined members, as the devices' signed keys name them, and
-/// returns it. The session changes first when the room's settings or a
+/// device of its joined and invited members, as the devices' signed keys
+/// name them, and returns it. Invited members get it as matrix-rust-sdk
+/// gives it to them, so that one who joins reads what was sent while the
+/// invite waited, unless the room's history is visible only to the
+/// joined. The session changes first when the room's settings or a
 /// departed member call for it. A device for which the server holds no
 /// one-time key gets the session with a later message.
 ///
@@ -1880,8 +2092,18 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
     const settings = r.encryption_settings orelse try client.readEncryptionSettings(r);
 
     client.user_ids.clearRetainingCapacity();
+    var has_invited = false;
+    // The joined come first, so that a room with no invite pending costs
+    // what it cost before invitees got the key.
     for (r.members.keys(), r.members.values()) |user_id, member| {
-        if (member.membership == .join) try client.user_ids.append(gpa, user_id);
+        if (member.membership == .join) {
+            try client.user_ids.append(gpa, user_id);
+        } else if (member.membership == .invite) has_invited = true;
+    }
+    if (has_invited and try client.isHistoryShared(r)) {
+        for (r.members.keys(), r.members.values()) |user_id, member| {
+            if (member.membership == .invite) try client.user_ids.append(gpa, user_id);
+        }
     }
     // A message after the first in a room finds every member followed and
     // the session current, and opens no transaction for either.
@@ -2075,6 +2297,16 @@ fn fetchMembers(client: *Client, r: *Room) !void {
     r.has_all_members = true;
 }
 
+/// Whether the room's history is visible to its invited members, as its
+/// `m.room.history_visibility` in the store says: from the invite on, or
+/// all of it. Only `joined` hides it from them.
+fn isHistoryShared(client: *Client, r: *const Room) !bool {
+    defer _ = client.arena.reset(.retain_capacity);
+    if (!try client.store.getState(r.store_id, "m.room.history_visibility", "", client.gpa, &client.stored_json)) return true;
+    const visibility = json.findString(client.stored_json.items, &.{ "content", "history_visibility" }, client.arena.allocator()) catch return true;
+    return !std.mem.eql(u8, visibility orelse return true, "joined");
+}
+
 /// Reads how often the room's session changes from its `m.room.encryption`
 /// event in the store, and keeps it in the room.
 fn readEncryptionSettings(client: *Client, r: *Room) !Machine.RoomSettings {
@@ -2146,6 +2378,36 @@ pub fn sendReadReceipt(client: *Client, r: *Room, event_id: []const u8) !void {
     w.writeAll("/receipt/m.read/") catch return error.OutOfMemory;
     writeSegment(w, event_id) catch return error.OutOfMemory;
     try client.send(.POST, "{}", .token);
+}
+
+/// Tells the server whether the user types in `r`, which the other members
+/// see. The caller says so on each change to the draft and the client
+/// decides when to ask: while the user types, it renews the notice once
+/// half of `Options.typing_timeout_ms` has passed and sends nothing in
+/// between, and it says the user stopped only while a notice it sent has
+/// not lapsed. A request that fails changes nothing, so the next call
+/// tries again.
+pub fn setTyping(client: *Client, r: *Room, is_typing: bool) !void {
+    const now = Io.Clock.awake.now(client.io).toMilliseconds();
+    const timeout: i64 = client.options.typing_timeout_ms;
+    if (is_typing) {
+        if (r.typing_notice_until - now > @divTrunc(timeout, 2)) return;
+    } else if (r.typing_notice_until <= now) {
+        r.typing_notice_until = 0;
+        return;
+    }
+    const user_id = client.user_id orelse return error.NotLoggedIn;
+    const w = try client.beginUrl("/_matrix/client/v3/rooms/");
+    writeSegment(w, r.id) catch return error.OutOfMemory;
+    w.writeAll("/typing/") catch return error.OutOfMemory;
+    writeSegment(w, user_id) catch return error.OutOfMemory;
+    client.payload.clearRetainingCapacity();
+    const p = &client.payload.writer;
+    if (is_typing) {
+        p.print("{{\"typing\":true,\"timeout\":{d}}}", .{timeout}) catch return error.OutOfMemory;
+    } else p.writeAll("{\"typing\":false}") catch return error.OutOfMemory;
+    try client.send(.PUT, client.payload.written(), .token);
+    r.typing_notice_until = if (is_typing) now + timeout else 0;
 }
 
 // Paging back.

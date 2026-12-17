@@ -48,6 +48,12 @@ bots: ?*Bots = null,
 is_legacy_media: bool = false,
 /// How many files and thumbnails it has served.
 media_requests: u32 = 0,
+/// Whether the next request with an access token is answered 429
+/// `M_LIMIT_EXCEEDED`, as `POST /_fake/limit-next` asks.
+limit_next: bool = false,
+/// How many typing notices it took, and the timeout of the latest.
+typing_requests: u32 = 0,
+last_typing_timeout_ms: ?u64 = null,
 
 const Connection = struct {
     stream: Io.net.Stream,
@@ -205,6 +211,22 @@ const Target = struct {
         return .{ .path = target[0..q], .query = target[q + 1 ..] };
     }
 
+    /// Whether one of the values of `name` in the query is `value`, as for
+    /// a parameter given more than once, such as `via`.
+    fn hasValue(t: Target, name: []const u8, value: []const u8) bool {
+        var it = std.mem.splitScalar(u8, t.query, '&');
+        while (it.next()) |pair| {
+            const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+            if (!std.mem.eql(u8, pair[0..eq], name)) continue;
+            var buffer: [256]u8 = undefined;
+            const raw = pair[eq + 1 ..];
+            if (raw.len > buffer.len) continue;
+            @memcpy(buffer[0..raw.len], raw);
+            if (std.mem.eql(u8, std.Uri.percentDecodeInPlace(buffer[0..raw.len]), value)) return true;
+        }
+        return false;
+    }
+
     /// The value of `name` in the query, percent-decoded into `buffer`.
     fn param(t: Target, name: []const u8, buffer: []u8) ?[]const u8 {
         var it = std.mem.splitScalar(u8, t.query, '&');
@@ -314,11 +336,25 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
         return hs.handleMedia(request, parts, target);
     };
 
+    // An alias resolves with no access token, as the spec allows, and
+    // matrix-rust-sdk asks it so before it joins by an alias.
+    if (method == .GET) if (segments(path, "/_matrix/client/v3/directory/room/", &seg_out, &seg_buffer)) |parts| {
+        if (parts.len != 1) return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
+        hs.mutex.lockUncancelable(io);
+        defer hs.mutex.unlock(io);
+        const room = hs.world.findAlias(parts[0]) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Room alias not found");
+        try w.print("{{\"room_id\":\"{s}\",\"servers\":[\"fake.local\"]}}", .{room.id});
+        return respond(request, response.written(), .ok);
+    };
+
     // Everything else needs a session.
     hs.mutex.lockUncancelable(io);
     const session = if (token) |t| hs.world.findSession(t) else null;
     hs.mutex.unlock(io);
     const s = session orelse return respondError(request, .unauthorized, "M_UNKNOWN_TOKEN", "Unknown access token");
+    if (hs.takeLimit()) {
+        return respond(request, "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"Too many requests\",\"retry_after_ms\":2000}", .too_many_requests);
+    }
 
     if (std.mem.eql(u8, path, "/_matrix/client/v3/account/whoami")) {
         try w.print("{{\"user_id\":\"{s}\",\"device_id\":\"{s}\"}}", .{ s.user_id, s.device_id });
@@ -338,7 +374,18 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     if (segments(path, "/_matrix/client/v3/sendToDevice/", &seg_out, &seg_buffer)) |parts| {
         return hs.handleSendToDevice(request, s, parts, body);
     }
+    if (segments(path, "/_matrix/client/v3/join/", &seg_out, &seg_buffer)) |parts| {
+        if (parts.len == 1 and method == .POST) return hs.handleJoin(request, target, s, parts[0], response);
+    }
+    if (std.mem.eql(u8, path, "/_matrix/client/v3/createRoom") and method == .POST) return hs.handleCreateRoom(request, s, body, response);
     if (segments(path, "/_matrix/client/v3/rooms/", &seg_out, &seg_buffer)) |parts| {
+        // The routes that change the user's own membership, which a user
+        // who is not joined may ask.
+        if (parts.len == 2 and method == .POST) {
+            if (std.mem.eql(u8, parts[1], "join")) return hs.handleJoin(request, target, s, parts[0], response);
+            if (std.mem.eql(u8, parts[1], "leave")) return hs.handleLeave(request, s, parts[0], body);
+            if (std.mem.eql(u8, parts[1], "forget")) return hs.handleForget(request, s, parts[0]);
+        }
         return hs.handleRoom(request, target, s, parts, body, response);
     }
     if (segments(path, "/_matrix/client/v1/media/", &seg_out, &seg_buffer)) |parts| {
@@ -367,6 +414,16 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     if (std.mem.startsWith(u8, path, "/_matrix/client/v3/profile/")) return respond(request, "{}", .ok);
     if (std.mem.eql(u8, path, "/_matrix/client/v3/capabilities")) return respond(request, "{\"capabilities\":{}}", .ok);
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized request");
+}
+
+/// Whether the next request is to be refused as too many, which it then
+/// no longer is.
+fn takeLimit(hs: *Homeserver) bool {
+    hs.mutex.lockUncancelable(hs.io);
+    defer hs.mutex.unlock(hs.io);
+    const is_limited = hs.limit_next;
+    hs.limit_next = false;
+    return is_limited;
 }
 
 fn respond(request: *http.Server.Request, body: []const u8, status: http.Status) HandleError!void {
@@ -504,6 +561,34 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         hs.changed.broadcast(io);
         return respond(request, response.written(), .ok);
     }
+    if (parts.len == 2 and std.mem.eql(u8, parts[1], "invite") and request.head.method == .POST) {
+        const Invite = struct { user_id: []const u8, reason: ?[]const u8 = null };
+        const parsed = std.json.parseFromSlice(Invite, hs.gpa, body, .{ .ignore_unknown_fields = true }) catch
+            return respondError(request, .bad_request, "M_BAD_JSON", "An invite names a user_id");
+        defer parsed.deinit();
+        const user_id = parsed.value.user_id;
+        if (!hs.world.hasUser(user_id)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown user");
+        const theirs = room.membershipOf(user_id) orelse "leave";
+        if (std.mem.eql(u8, theirs, "join")) return respondError(request, .forbidden, "M_FORBIDDEN", "The user is already in the room");
+        if (std.mem.eql(u8, theirs, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "The user is banned from the room");
+        if (!std.mem.eql(u8, theirs, "invite")) {
+            try hs.world.inviteWith(room, session.user_id, user_id, .{ .reason = parsed.value.reason });
+            hs.changed.broadcast(io);
+        }
+        return respond(request, "{}", .ok);
+    }
+    if (parts.len == 3 and std.mem.eql(u8, parts[1], "typing") and request.head.method == .PUT) {
+        if (!std.mem.eql(u8, parts[2], session.user_id)) return respondError(request, .forbidden, "M_FORBIDDEN", "You may set only your own typing");
+        const Typing = struct { typing: bool, timeout: ?u64 = null };
+        const parsed = std.json.parseFromSlice(Typing, hs.gpa, body, .{ .ignore_unknown_fields = true }) catch
+            return respondError(request, .bad_request, "M_BAD_JSON", "Say whether the user is typing");
+        defer parsed.deinit();
+        hs.typing_requests += 1;
+        hs.last_typing_timeout_ms = parsed.value.timeout;
+        try hs.world.setUserTyping(room, session.user_id, parsed.value.typing);
+        hs.changed.broadcast(io);
+        return respond(request, "{}", .ok);
+    }
     if (parts.len == 4 and std.mem.eql(u8, parts[1], "receipt")) {
         try hs.world.addReceipt(room, session.user_id, parts[3]);
         hs.changed.broadcast(io);
@@ -539,7 +624,153 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         try w.writeAll("]}");
         return respond(request, response.written(), .ok);
     }
+    if ((parts.len == 3 or parts.len == 4) and std.mem.eql(u8, parts[1], "state") and request.head.method == .GET) {
+        const state_key = if (parts.len == 4) parts[3] else "";
+        const e = room.getState(parts[2], state_key) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Event not found");
+        const from = (std.mem.find(u8, e.head, "\"content\":") orelse return respondError(request, .internal_server_error, "M_UNKNOWN", "No content")) + "\"content\":".len;
+        const to = std.mem.findPos(u8, e.head, from, ",\"origin_server_ts\":") orelse return respondError(request, .internal_server_error, "M_UNKNOWN", "No content");
+        return respond(request, e.head[from..to], .ok);
+    }
     return respondError(request, .not_found, "M_UNRECOGNIZED", "Unrecognized room request");
+}
+
+/// `POST /join/{roomIdOrAlias}` and `POST /rooms/{roomId}/join`: joins a
+/// room the user is invited to or that anyone may join, as named by its id
+/// or an alias. A room on another server takes a `via` (or the older
+/// `server_name`) that names this one, as the only server in it.
+fn handleJoin(hs: *Homeserver, request: *http.Server.Request, target: Target, session: World.Session, id_or_alias: []const u8, response: *Io.Writer.Allocating) HandleError!void {
+    const world = hs.lock();
+    defer hs.unlock();
+    const is_alias = id_or_alias.len != 0 and id_or_alias[0] == '#';
+    const room = (if (is_alias) world.findAlias(id_or_alias) else world.findRoom(id_or_alias)) orelse
+        return respondError(request, .not_found, "M_NOT_FOUND", if (is_alias) "Room alias not found" else "Unknown room");
+    if (!is_alias) {
+        const server = if (std.mem.findScalar(u8, id_or_alias, ':')) |colon| id_or_alias[colon + 1 ..] else "";
+        if (!std.mem.eql(u8, server, world.server_name) and !target.hasValue("via", world.server_name) and !target.hasValue("server_name", world.server_name)) {
+            return respondError(request, .not_found, "M_NOT_FOUND", "No known servers");
+        }
+    }
+    const membership = room.membershipOf(session.user_id) orelse "leave";
+    if (std.mem.eql(u8, membership, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "You are banned from this room");
+    const is_member = std.mem.eql(u8, membership, "join");
+    if (!is_member and !std.mem.eql(u8, membership, "invite") and !room.isPublic()) {
+        return respondError(request, .forbidden, "M_FORBIDDEN", "You are not invited to this room");
+    }
+    if (!is_member) try world.join(room, session.user_id);
+    response.clearRetainingCapacity();
+    try response.writer.writeAll("{\"room_id\":");
+    try std.json.Stringify.encodeJsonString(room.id, .{}, &response.writer);
+    try response.writer.writeByte('}');
+    return respond(request, response.written(), .ok);
+}
+
+/// `POST /rooms/{roomId}/leave`: leaves a room, or declines its invite.
+fn handleLeave(hs: *Homeserver, request: *http.Server.Request, session: World.Session, room_id: []const u8, body: []const u8) HandleError!void {
+    const Leave = struct { reason: ?[]const u8 = null };
+    const parsed = std.json.parseFromSlice(Leave, hs.gpa, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
+        return respondError(request, .bad_request, "M_BAD_JSON", "Bad leave");
+    defer parsed.deinit();
+    const world = hs.lock();
+    defer hs.unlock();
+    const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+    const membership = room.membershipOf(session.user_id) orelse return respondError(request, .forbidden, "M_FORBIDDEN", "You are not in this room");
+    if (std.mem.eql(u8, membership, "ban")) return respondError(request, .forbidden, "M_FORBIDDEN", "You are banned from this room");
+    if (!std.mem.eql(u8, membership, "leave")) try world.leave(room, session.user_id, parsed.value.reason);
+    return respond(request, "{}", .ok);
+}
+
+/// `POST /rooms/{roomId}/forget`: leaves a room the user has left out of
+/// their syncs.
+fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.Session, room_id: []const u8) HandleError!void {
+    const world = hs.lock();
+    defer hs.unlock();
+    const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+    const membership = room.membershipOf(session.user_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "You were never in this room");
+    if (std.mem.eql(u8, membership, "join") or std.mem.eql(u8, membership, "invite")) {
+        return respondError(request, .bad_request, "M_UNKNOWN", "Leave the room before you forget it");
+    }
+    try world.forget(room, session.user_id);
+    return respond(request, "{}", .ok);
+}
+
+/// `POST /createRoom`: reads the request as the specification names its
+/// fields and makes the room, or answers with the error the specification
+/// gives: `M_ROOM_IN_USE` for an alias that is taken,
+/// `M_UNSUPPORTED_ROOM_VERSION`, `M_INVALID_ROOM_STATE` for an
+/// `initial_state` that sets the room's creation or a member, and
+/// `M_NOT_JSON` or `M_BAD_JSON` for a body that is no such request.
+fn handleCreateRoom(hs: *Homeserver, request: *http.Server.Request, session: World.Session, body: []const u8, response: *Io.Writer.Allocating) HandleError!void {
+    var arena_state: std.heap.ArenaAllocator = .init(hs.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, if (body.len == 0) "{}" else body, .{}) catch
+        return respondError(request, .bad_request, "M_NOT_JSON", "The body is not JSON");
+    if (parsed != .object) return respondError(request, .bad_request, "M_BAD_JSON", "The body is no object");
+    const fields = parsed.object;
+    var options: World.CreateOptions = .{};
+    const visibility = stringField(fields, "visibility") orelse "private";
+    options.preset = if (std.mem.eql(u8, visibility, "public")) .public_chat else .private_chat;
+    if (fields.get("preset")) |p| {
+        if (p != .string) return respondError(request, .bad_request, "M_BAD_JSON", "The preset is a string");
+        options.preset = std.meta.stringToEnum(World.CreateOptions.Preset, p.string) orelse
+            return respondError(request, .bad_request, "M_BAD_JSON", "Unknown preset");
+    }
+    options.name = stringField(fields, "name");
+    options.topic = stringField(fields, "topic");
+    options.is_direct = if (fields.get("is_direct")) |d| d == .bool and d.bool else false;
+    if (stringField(fields, "room_version")) |v| {
+        const supported = [_][]const u8{ "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11" };
+        for (supported) |known| {
+            if (std.mem.eql(u8, known, v)) break;
+        } else return respondError(request, .bad_request, "M_UNSUPPORTED_ROOM_VERSION", "Unsupported room version");
+        options.room_version = v;
+    }
+    var invite: std.ArrayList([]const u8) = .empty;
+    if (fields.get("invite")) |list| {
+        if (list != .array) return respondError(request, .bad_request, "M_BAD_JSON", "invite is a list of user ids");
+        for (list.array.items) |u| {
+            if (u != .string) return respondError(request, .bad_request, "M_BAD_JSON", "invite is a list of user ids");
+            try invite.append(arena, u.string);
+        }
+    }
+    options.invite = invite.items;
+    var state: std.ArrayList(World.CreateOptions.StateEvent) = .empty;
+    if (fields.get("initial_state")) |list| {
+        if (list != .array) return respondError(request, .bad_request, "M_BAD_JSON", "initial_state is a list of events");
+        for (list.array.items) |e| {
+            if (e != .object) return respondError(request, .bad_request, "M_BAD_JSON", "initial_state is a list of events");
+            const event_type = stringField(e.object, "type") orelse return respondError(request, .bad_request, "M_BAD_JSON", "A state event has a type");
+            const content = e.object.get("content") orelse return respondError(request, .bad_request, "M_BAD_JSON", "A state event has a content");
+            if (std.mem.eql(u8, event_type, "m.room.create") or std.mem.eql(u8, event_type, "m.room.member")) {
+                return respondError(request, .bad_request, "M_INVALID_ROOM_STATE", "initial_state sets neither the creation nor a member");
+            }
+            try state.append(arena, .{
+                .type = event_type,
+                .state_key = stringField(e.object, "state_key") orelse "",
+                .content = try std.json.Stringify.valueAlloc(arena, content, .{}),
+            });
+        }
+    }
+    options.initial_state = state.items;
+    const world = hs.lock();
+    defer hs.unlock();
+    for (options.invite) |u| if (!world.hasUser(u)) return respondError(request, .not_found, "M_NOT_FOUND", "Unknown user");
+    if (stringField(fields, "room_alias_name")) |name| {
+        const alias = try std.fmt.allocPrint(arena, "#{s}:{s}", .{ name, world.server_name });
+        if (world.findAlias(alias) != null) return respondError(request, .bad_request, "M_ROOM_IN_USE", "Room alias already taken");
+        options.alias = alias;
+    }
+    const room = try world.createRoomAs(session.user_id, options);
+    response.clearRetainingCapacity();
+    try response.writer.writeAll("{\"room_id\":");
+    try std.json.Stringify.encodeJsonString(room.id, .{}, &response.writer);
+    try response.writer.writeByte('}');
+    return respond(request, response.written(), .ok);
+}
+
+fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {
+    const value = object.get(name) orelse return null;
+    return if (value == .string) value.string else null;
 }
 
 /// `/keys/upload`, `/keys/query` and `/keys/claim`, whose bodies are read
@@ -764,7 +995,9 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
 /// device parts, and `POST /_fake/share-room-keys?user=ID` sends the
 /// room keys of the encrypted benchmark world to each device of the user
 /// that has uploaded its keys, `GET /_fake/to-device-count?sender=ID`
-/// counts the to-device messages the user has sent,
+/// counts the to-device messages the user has sent, and with `&user=ID`
+/// those it sent to one user, `GET /_fake/last-session?room=ID` names the
+/// Megolm session of the room's newest encrypted event,
 /// `GET /_fake/media-requests` counts the files and thumbnails it served,
 /// `POST /_fake/replay?room=ID` sends the room's newest message again
 /// under a new event id, as a hostile server may,
@@ -782,6 +1015,8 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
 /// `PUT /_fake/account-data?user=ID&type=TYPE` sets the user's global
 /// account data of the type to its body. `GET /_fake/backup-count?user=ID`
 /// counts the room keys of the user's current key backup.
+/// `POST /_fake/limit-next` answers the next request that has an access
+/// token with 429 `M_LIMIT_EXCEEDED`.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8, body: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/event")) {
@@ -828,6 +1063,12 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
         try world.inject(events, rooms);
         return respond(request, "{}", .ok);
     }
+    if (std.mem.eql(u8, path, "/_fake/limit-next")) {
+        _ = hs.lock();
+        defer hs.unlock();
+        hs.limit_next = true;
+        return respond(request, "{}", .ok);
+    }
     if (std.mem.eql(u8, path, "/_fake/drop-next-sync")) {
         _ = hs.lock();
         defer hs.unlock();
@@ -852,10 +1093,20 @@ fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, pa
     if (std.mem.eql(u8, path, "/_fake/to-device-count")) {
         var user_buffer: [256]u8 = undefined;
         const sender = target.param("sender", &user_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the sender");
-        const count = hs.lock().countToDevice(sender);
+        var recipient_buffer: [256]u8 = undefined;
+        const count = hs.lock().countToDeviceFor(sender, target.param("user", &recipient_buffer));
         hs.unlock();
         var response: [64]u8 = undefined;
         return respond(request, std.mem.print(&response, "{{\"count\":{d}}}", .{count}) catch unreachable, .ok);
+    }
+    if (std.mem.eql(u8, path, "/_fake/last-session")) {
+        var room_buffer: [256]u8 = undefined;
+        const room_id = target.param("room", &room_buffer) orelse return respondError(request, .bad_request, "M_MISSING_PARAM", "Name the room");
+        const world = hs.lock();
+        defer hs.unlock();
+        const room = world.findRoom(room_id) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Unknown room");
+        var response: [128]u8 = undefined;
+        return respond(request, std.mem.print(&response, "{{\"session_id\":\"{s}\"}}", .{World.lastSessionId(room) orelse ""}) catch unreachable, .ok);
     }
     if (std.mem.eql(u8, path, "/_fake/backup-count")) {
         var user_buffer: [256]u8 = undefined;

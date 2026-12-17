@@ -7,7 +7,9 @@
 # tests/c/media.c, which sends a picture, downloads thumbnails and reads
 # a highlight, and runs it; then builds tests/c/verify.c, in which two
 # devices verify each other by emoji and print the emoji they show, and
-# runs it. Run it from
+# runs it; then builds tests/c/rooms.c, in which alice makes an
+# encrypted room, invites bob, who joins, reads her, leaves and forgets
+# it, and runs it. Run it from
 # the repository's root; any arguments go to `zig build`. The binaries go
 # to .zig-cache/c-smoke.
 set -eu
@@ -28,6 +30,8 @@ zig cc -o "$out/e2ee" tests/c/e2ee.c $(pkg-config --cflags --libs "$pc") -Wl,-rp
 zig cc -o "$out/media" tests/c/media.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 # shellcheck disable=SC2046
 zig cc -o "$out/verify" tests/c/verify.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
+# shellcheck disable=SC2046
+zig cc -o "$out/rooms" tests/c/rooms.c $(pkg-config --cflags --libs "$pc") -Wl,-rpath,"$lib"
 
 fifo="$out/fake.out"
 rm -f "$fifo"
@@ -51,3 +55,5 @@ mkdir -p "$out/media-files"
 "$out/media" "$url" "$out/media-files"
 echo "== verify: two devices verify each other by emoji"
 "$out/verify" "$url"
+echo "== rooms: a room made, an invite taken, a message read, a leave and a forget"
+"$out/rooms" "$url"

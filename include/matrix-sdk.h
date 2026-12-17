@@ -81,7 +81,20 @@ typedef enum matrix_status {
      * the client lacks its key. */
     MATRIX_ERROR_UNTRUSTED = 18,
     /* The step does not fit the verification's state. */
-    MATRIX_ERROR_WRONG_STATE = 19
+    MATRIX_ERROR_WRONG_STATE = 19,
+    /* The server could not take the request as written: a field missing
+     * or of the wrong kind (M_BAD_JSON, M_INVALID_PARAM and their kin), or
+     * a call the room's state does not allow, such as forgetting a room
+     * the user is still in. */
+    MATRIX_ERROR_BAD_REQUEST = 20,
+    /* M_ROOM_IN_USE: the alias a new room asked for is taken. */
+    MATRIX_ERROR_ROOM_IN_USE = 21,
+    /* M_INVALID_ROOM_STATE: the state a new room asked for is not
+     * allowed, such as its own m.room.create. */
+    MATRIX_ERROR_INVALID_ROOM_STATE = 22,
+    /* M_UNSUPPORTED_ROOM_VERSION: the server does not make rooms of the
+     * version asked for. */
+    MATRIX_ERROR_UNSUPPORTED_ROOM_VERSION = 23
 } matrix_status;
 
 typedef struct matrix_string {
@@ -359,6 +372,101 @@ matrix_status matrix_client_react(matrix_client *client, matrix_room *room, cons
 /* reason may be NULL. */
 matrix_status matrix_client_redact(matrix_client *client, matrix_room *room, const char *event_id, const char *reason, matrix_string *redaction_id);
 matrix_status matrix_client_send_read_receipt(matrix_client *client, matrix_room *room, const char *event_id);
+
+/* Tells the server whether the user types in the room, which the other
+ * members see. Call it on each change to the draft; the client decides
+ * when to ask. While the user types, it renews the notice after five
+ * seconds and sends nothing in between, so the notice of ten seconds never
+ * lapses while the user types; it says the user stopped only while a
+ * notice it sent has not lapsed. */
+matrix_status matrix_client_set_typing(matrix_client *client, matrix_room *room, bool is_typing);
+
+/* Rooms: joining, leaving, inviting, making and forgetting. Each call
+ * changes what the client holds of the room as far as the server's answer
+ * says; the next sync brings the rest, the room's state and timeline, and
+ * reports the membership as a change. */
+
+/* Joins the room id_or_alias, such as "!abc:example.org" or
+ * "#lobby:example.org", or accepts the invite to it. via lists via_len
+ * servers in the room to join through, for a room the user's server is
+ * not in, and may be NULL when via_len is 0. reason may be NULL. *room,
+ * when room is not NULL, gets the room. When the invite called the room a
+ * direct chat, the room goes into the user's m.direct under the user who
+ * invited. */
+matrix_status matrix_client_join(matrix_client *client, const char *id_or_alias, const char *const *via, size_t via_len, const char *reason, matrix_room **room);
+/* Leaves the room, or declines the invite to it. reason may be NULL. The
+ * room's Megolm session for sending goes at once, so that a message after
+ * a return starts a new one. The room stays, as left, until
+ * matrix_client_forget. */
+matrix_status matrix_client_leave(matrix_client *client, matrix_room *room, const char *reason);
+/* Invites user_id. reason may be NULL. In an encrypted room the user gets
+ * the room's key with the next message. */
+matrix_status matrix_client_invite(matrix_client *client, matrix_room *room, const char *user_id, const char *reason);
+/* Forgets a room the user left: the server sends it no more, and the
+ * client drops it and its timeline from memory and the store. The room is
+ * freed, and the indexes of the rooms after it and of the changes of the
+ * latest sync after its own move down by one. */
+matrix_status matrix_client_forget(matrix_client *client, matrix_room *room);
+
+/* Who may join a new room and see its history. */
+typedef enum matrix_preset {
+    /* Those invited join, and see the history from their invite on. */
+    MATRIX_PRESET_PRIVATE_CHAT = 0,
+    /* As private, and those invited have the creator's power. */
+    MATRIX_PRESET_TRUSTED_PRIVATE_CHAT = 1,
+    /* Anyone joins, and sees the history from their join on. */
+    MATRIX_PRESET_PUBLIC_CHAT = 2
+} matrix_preset;
+
+/* Whether a new room's messages are encrypted. An m.room.encryption among
+ * the options' initial_state encrypts the room whatever this says. */
+typedef enum matrix_room_encryption {
+    /* Encrypted unless the preset is public, as Element does. */
+    MATRIX_ROOM_ENCRYPTION_DEFAULT = 0,
+    MATRIX_ROOM_ENCRYPTION_ON = 1,
+    MATRIX_ROOM_ENCRYPTION_OFF = 2
+} matrix_room_encryption;
+
+/* A state event that a new room starts with. */
+typedef struct matrix_state_event {
+    const char *type;
+    /* NULL means "". */
+    const char *state_key;
+    /* The content as JSON. */
+    const char *content;
+} matrix_state_event;
+
+/* What a new room is. It starts with its size, as matrix_attachment does,
+ * and zero, or NULL, for a field means its default. */
+typedef struct matrix_create_room_options {
+    size_t size;
+    matrix_preset preset;
+    /* Lists the room in the server's room directory. */
+    bool is_listed;
+    const char *name;
+    const char *topic;
+    /* The local part of the room's alias, such as "lobby" for
+     * "#lobby:example.org". */
+    const char *alias_name;
+    /* The users to invite. */
+    const char *const *invite;
+    size_t invite_len;
+    /* The room is a direct chat with those invited, and goes into the
+     * user's m.direct under each of them. */
+    bool is_direct;
+    matrix_room_encryption encryption;
+    /* More state the room starts with. */
+    const matrix_state_event *initial_state;
+    size_t initial_state_len;
+    /* NULL means the server's default. */
+    const char *room_version;
+} matrix_create_room_options;
+
+/* Makes a room, with the user joined and those named invited, and puts it
+ * in *room when room is not NULL. options may be NULL for a private,
+ * encrypted room. An encrypted room carries m.room.encryption from its
+ * creation, and its first message goes out encrypted. */
+matrix_status matrix_client_create_room(matrix_client *client, const matrix_create_room_options *options, matrix_room **room);
 
 /* Media. Downloads go through a cache on disk, which keeps each file and
  * thumbnail under a size limit and drops the one used longest ago. A
