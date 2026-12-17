@@ -1413,11 +1413,12 @@ fn saveUnchecked(client: *Client, r: *const Room) !void {
 /// it.
 const Check = struct { session_id: EncodedKey, unchecked: Store.Unchecked };
 
-/// Asks for the devices of the users `Machine.queries` names, and checks
-/// each room key that came from a device of theirs the client did not
-/// know: the events a key decrypted take the device the answer shows
-/// holding its keys, or fail as `mismatched` when the answer shows the
-/// key forged. Both are changes of their rooms.
+/// Asks for the devices of the users `Machine.queries` names, notes those
+/// whose trust the answer changed, and checks each room key that came
+/// from a device of theirs the client did not know: the events a key
+/// decrypted take the device the answer shows holding its keys, or fail
+/// as `mismatched` when the answer shows the key forged. Both are changes
+/// of their rooms.
 fn checkDevices(client: *Client, m: *Machine) !void {
     const store = &client.store;
     client.payload.clearRetainingCapacity();
@@ -1432,6 +1433,7 @@ fn checkDevices(client: *Client, m: *Machine) !void {
     // devices names them in a later sync.
     try m.trackUsers(store, m.queries.items);
     if (is_asking) try m.receiveKeysQuery(store, client.body.written());
+    try Trust.noteTrustChanges(m, store);
     // A check may put its sender among the queries again, so the list is
     // read by index.
     var i: usize = 0;

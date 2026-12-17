@@ -1798,25 +1798,23 @@ pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !voi
 }
 
 /// Marks the device lists of the users a sync names in
-/// `device_lists.changed` or `left` as out of date, when the client
-/// follows them, and puts among `queries` those from whom a room key
+/// `device_lists.changed` or `left` as out of date, and puts among
+/// `queries` those the client follows, whose trust it notes first so that
+/// the answer can tell whether it changed, and those from whom a room key
 /// waits for its check, since the change may be the device it came from.
 pub fn markChanged(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
-        if (try store.hasUnchecked(user_id)) {
-            const user = try m.getUser(store, user_id);
-            if (user.is_tracked and !user.is_outdated) try store.putTrackedUser(user_id, true);
-            user.is_outdated = true;
-            try m.addQuery(user_id);
-            continue;
-        }
+        const has_unchecked = try store.hasUnchecked(user_id);
         const user = if (m.users.get(user_id)) |u| u else blk: {
-            if (try store.getTrackedUser(user_id) == null) continue;
+            if (!has_unchecked and try store.getTrackedUser(user_id) == null) continue;
             break :blk try m.getUser(store, user_id);
         };
-        if (!user.is_tracked or user.is_outdated) continue;
+        if (user.is_tracked) {
+            try Trust.watchTrust(m, store, user_id);
+            if (!user.is_outdated) try store.putTrackedUser(user_id, true);
+        } else if (!has_unchecked) continue;
         user.is_outdated = true;
-        try store.putTrackedUser(user_id, true);
+        try m.addQuery(user_id);
     }
 }
 

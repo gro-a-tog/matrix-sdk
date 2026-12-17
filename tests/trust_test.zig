@@ -427,6 +427,67 @@ test "a device that signed out reads as unknown, and so does the message it sent
     try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, "NEVERSEEN"));
 }
 
+/// Whether `identities` names `user_id` as one whose trust changed.
+fn hasTrustChange(identities: []const matrix.Changes.IdentityChange, user_id: []const u8) bool {
+    for (identities) |c| if (c.kind == .trust_changed and std.mem.eql(u8, c.user_id, user_id)) return true;
+    return false;
+}
+
+test "a sync names each user whose trust, or a device's, changed elsewhere" {
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    const recovery = try a1.enableSecretStorage(.{});
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    try b.bootstrapCrossSigning(.{});
+    _ = try a2.queryKeys(&.{bob});
+    try expectEqual(UserTrust.unverified, try a2.userTrust(bob));
+    _ = try a2.sync(.{});
+
+    // The first device verifies bob, and the second hears of it from its
+    // next sync alone.
+    const va = try a1.requestVerification(bob, .{ .room = a1.getRoom(vault_id).? });
+    _ = try walk(&a1, va, &b);
+    try expectEqual(UserTrust.verified, try a1.userTrust(bob));
+    var changes = try a2.sync(.{});
+    try expectEqual(UserTrust.verified, try a2.userTrust(bob));
+    try expect(hasTrustChange(changes.identities, bob));
+    // Bob's signature of alice's identity is his alone to see, so her
+    // trust reads as before.
+    try expect(!hasTrustChange(changes.identities, alice));
+    changes = try a2.sync(.{});
+    try expectEqual(0, changes.identities.len);
+
+    // A new device of alice comes, unverified, and then signs itself.
+    var a3: Client = undefined;
+    try s.device(&a3, "alice", "wonderland");
+    defer a3.deinit();
+    changes = try a2.sync(.{});
+    try expectEqual(DeviceTrust.unverified, try a2.deviceTrust(alice, a3.device_id.?));
+    try expect(hasTrustChange(changes.identities, alice));
+    try a3.openSecretStorage(.{ .recovery_key = recovery.text() });
+    changes = try a2.sync(.{});
+    try expectEqual(DeviceTrust.verified, try a2.deviceTrust(alice, a3.device_id.?));
+    try expect(hasTrustChange(changes.identities, alice));
+
+    // Bob's device signs out.
+    var device_buffer: [32]u8 = undefined;
+    const device_id = try std.mem.print(&device_buffer, "{s}", .{b.device_id.?});
+    try b.logout();
+    changes = try a2.sync(.{});
+    try expectEqual(DeviceTrust.unknown, try a2.deviceTrust(bob, device_id));
+    try expect(hasTrustChange(changes.identities, bob));
+}
+
 test "a message of this device's own session names this device, and reads as verified once it is" {
     const s = try Server.start();
     defer s.stop();

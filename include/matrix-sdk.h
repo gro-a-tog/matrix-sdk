@@ -772,7 +772,11 @@ typedef enum matrix_identity_change_kind {
     MATRIX_IDENTITY_MASTER_KEY_CHANGED = 0,
     /* A signature between the user's master key and one of its keys or
      * devices does not hold. */
-    MATRIX_IDENTITY_BROKEN_CHAIN = 1
+    MATRIX_IDENTITY_BROKEN_CHAIN = 1,
+    /* The trust of the user, or of one of the user's devices, reads
+     * otherwise than before: another device verified the user, the user's
+     * self-signing key signed a device, or a device came or went. */
+    MATRIX_IDENTITY_TRUST_CHANGED = 2
 } matrix_identity_change_kind;
 
 typedef struct matrix_identity_change {

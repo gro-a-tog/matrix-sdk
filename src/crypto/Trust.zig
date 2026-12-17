@@ -77,6 +77,9 @@ notices: std.ArrayList(Changes.IdentityChange) = .empty,
 notice_bytes: std.ArrayList(u8) = .empty,
 reported: std.ArrayList(Changes.IdentityChange) = .empty,
 reported_bytes: std.ArrayList(u8) = .empty,
+/// The users whose keys a sync named as changed, with a digest of their
+/// trust before, which `noteTrustChanges` compares once their keys come.
+watched: std.ArrayList(Watched) = .empty,
 key_backup: KeyBackup = .{},
 /// Whether a room key came since the backup last took the new ones.
 has_new_sessions: bool = false,
@@ -88,6 +91,7 @@ now_offset_ms: i64 = 0,
 sync_now_ms: i64 = 0,
 
 const Cached = struct { generation: u64, is_verified: bool };
+const Watched = struct { user_id: []u8, digest: u64 };
 
 /// The backup the device uploads room keys to.
 pub const KeyBackup = struct {
@@ -203,6 +207,8 @@ pub fn deinit(t: *Trust, gpa: Allocator) void {
     t.notice_bytes.deinit(gpa);
     t.reported.deinit(gpa);
     t.reported_bytes.deinit(gpa);
+    t.clearWatched(gpa);
+    t.watched.deinit(gpa);
     t.key_backup.clear(gpa);
     t.* = undefined;
 }
@@ -238,6 +244,7 @@ pub fn forget(t: *Trust, gpa: Allocator) void {
     t.query_devices.clearRetainingCapacity();
     t.notices.clearRetainingCapacity();
     t.notice_bytes.clearRetainingCapacity();
+    t.clearWatched(gpa);
     t.key_backup.clear(gpa);
 }
 
@@ -363,6 +370,64 @@ fn addNotice(t: *Trust, gpa: Allocator, user_id: []const u8, kind: Changes.Ident
     const start = t.notice_bytes.items.len;
     try t.notice_bytes.appendSlice(gpa, user_id);
     try t.notices.append(gpa, .{ .user_id = t.notice_bytes.items[start..], .kind = kind });
+}
+
+fn hasNotice(t: *const Trust, user_id: []const u8) bool {
+    // A user id is read from its offset, as in `reportNotices`.
+    var offset: usize = 0;
+    for (t.notices.items) |n| {
+        if (std.mem.eql(u8, t.notice_bytes.items[offset..][0..n.user_id.len], user_id)) return true;
+        offset += n.user_id.len;
+    }
+    return false;
+}
+
+/// Notes how the trust of `user_id` and of each of the user's devices
+/// reads now, before the client asks for the user's keys again, so that
+/// `noteTrustChanges` can tell whether the answer changed it.
+pub fn watchTrust(m: *Machine, store: *Store, user_id: []const u8) !void {
+    const gpa = m.gpa;
+    const t = &m.trust;
+    for (t.watched.items) |w| if (std.mem.eql(u8, w.user_id, user_id)) return;
+    const digest = try trustDigest(m, store, user_id);
+    try t.watched.ensureUnusedCapacity(gpa, 1);
+    t.watched.appendAssumeCapacity(.{ .user_id = try gpa.dupe(u8, user_id), .digest = digest });
+}
+
+/// Notes a change for each watched user whose trust, or a device's, reads
+/// otherwise than when `watchTrust` saw it, unless a change of identity
+/// names the user already, and stops watching them all.
+pub fn noteTrustChanges(m: *Machine, store: *Store) !void {
+    const gpa = m.gpa;
+    const t = &m.trust;
+    defer t.clearWatched(gpa);
+    for (t.watched.items) |w| {
+        if (try trustDigest(m, store, w.user_id) == w.digest) continue;
+        if (t.hasNotice(w.user_id)) continue;
+        try t.addNotice(gpa, w.user_id, .trust_changed);
+    }
+}
+
+fn clearWatched(t: *Trust, gpa: Allocator) void {
+    for (t.watched.items) |w| gpa.free(w.user_id);
+    t.watched.clearRetainingCapacity();
+}
+
+/// A number that changes when the trust of `user_id`, or of one of the
+/// user's devices, reads otherwise, or a device comes or goes. Each device
+/// adds its own hash, so that their order does not count.
+fn trustDigest(m: *Machine, store: *Store, user_id: []const u8) !u64 {
+    const Hash = std.hash.Wyhash;
+    const user_trust = try userTrust(m, store, user_id);
+    var digest = Hash.hash(@intFromEnum(user_trust), user_id);
+    const user = try m.getUser(store, user_id);
+    for (user.devices.items) |d| {
+        digest +%= Hash.hash(@intFromEnum(try deviceTrust(m, store, user_id, d.device_id)), d.device_id);
+    }
+    if (std.mem.eql(u8, user_id, m.user_id)) {
+        digest +%= Hash.hash(@intFromEnum(try deviceTrust(m, store, user_id, m.device_id)), m.device_id);
+    }
+    return digest;
 }
 
 /// Moves the changes of identities noted since the latest sync into the
