@@ -229,8 +229,8 @@ fn decodeBase64(comptime text: []const u8) [olm.base64.decodedLength(std.mem.tri
 
 test "a recovery key reads as matrix-rust-sdk's test reads it, with any whitespace" {
     const expected = [32]u8{
-        159, 189, 70,  187, 52,  81,  113, 198, 246, 2,  44,  154, 37,  213, 104, 27,
-        165, 78,  236, 106, 108, 73,  83,  243, 173, 192, 185, 110, 157, 145, 173, 163,
+        159, 189, 70,  187, 52,  81, 113, 198, 246, 2,   44,  154, 37,  213, 104, 27,
+        165, 78,  236, 106, 108, 73, 83,  243, 173, 192, 185, 110, 157, 145, 173, 163,
     };
     const key = try Key.fromRecoveryKey("EsT           pRvZTnjck8    YrhRAtw XLS84Nr2r9S9LGAWDaExVAPBvLRK   ");
     try testing.expectEqualSlices(u8, &expected, &key.bytes);

@@ -581,10 +581,10 @@ pub const RoomRow = struct {
 /// when it is not null.
 pub fn putRoom(store: *Store, id: i64, row: RoomRow, latest_event: ?[]const u8) Error!void {
     return store.run(.put_room, .{
-        id,                 row.room_id,    row.membership, row.name,
-        row.topic,          row.avatar_url, row.canonical_alias, row.encryption,
-        row.heroes,         row.joined,     row.invited,    row.notifications,
-        row.highlights,     row.latest_ts,  latest_event,   row.chunk,
+        id,             row.room_id,    row.membership,      row.name,
+        row.topic,      row.avatar_url, row.canonical_alias, row.encryption,
+        row.heroes,     row.joined,     row.invited,         row.notifications,
+        row.highlights, row.latest_ts,  latest_event,        row.chunk,
         row.next_index,
     });
 }
@@ -625,9 +625,9 @@ pub fn loadRooms(store: *Store, visitor: anytype) !void {
 pub fn deleteRoom(store: *Store, room: i64) Error!void {
     // What an event decrypted to goes before the event that names it.
     const queries = [_]Query{
-        .delete_room_clears,  .delete_room_events,       .delete_room_chunks,
-        .delete_room_state,   .delete_room_receipts,     .delete_room_account_data,
-        .delete_room_waiting, .delete_room_unchecked,    .delete_room,
+        .delete_room_clears,  .delete_room_events,    .delete_room_chunks,
+        .delete_room_state,   .delete_room_receipts,  .delete_room_account_data,
+        .delete_room_waiting, .delete_room_unchecked, .delete_room,
     };
     for (queries) |query| try store.run(query, .{room});
 }
@@ -1194,9 +1194,21 @@ test Store {
     try store.begin();
     const room: i64 = 1;
     try store.putRoom(room, .{
-        .room_id = "!r:x",   .membership = 0, .name = "Garden", .topic = null, .avatar_url = null,
-        .canonical_alias = null, .encryption = null, .heroes = "[]", .joined = 2, .invited = 0,
-        .notifications = 1,  .highlights = 0, .latest_ts = 5,    .chunk = 0,   .next_index = 0,
+        .room_id = "!r:x",
+        .membership = 0,
+        .name = "Garden",
+        .topic = null,
+        .avatar_url = null,
+        .canonical_alias = null,
+        .encryption = null,
+        .heroes = "[]",
+        .joined = 2,
+        .invited = 0,
+        .notifications = 1,
+        .highlights = 0,
+        .latest_ts = 5,
+        .chunk = 0,
+        .next_index = 0,
     }, null);
     const older = try store.newChunk(room, "p1");
     try std.testing.expect(try store.putEvent(room, older, 0, "$a", "{\"event_id\":\"$a\"}", .{}) != null);
@@ -1251,9 +1263,21 @@ test deleteRoom {
     var store: Store = try .open(":memory:", .{});
     defer store.close();
     const row: RoomRow = .{
-        .room_id = undefined,   .membership = 2, .name = null, .topic = null, .avatar_url = null,
-        .canonical_alias = null, .encryption = null, .heroes = "[]", .joined = 0, .invited = 0,
-        .notifications = 0,     .highlights = 0, .latest_ts = 0, .chunk = 0,  .next_index = 0,
+        .room_id = undefined,
+        .membership = 2,
+        .name = null,
+        .topic = null,
+        .avatar_url = null,
+        .canonical_alias = null,
+        .encryption = null,
+        .heroes = "[]",
+        .joined = 0,
+        .invited = 0,
+        .notifications = 0,
+        .highlights = 0,
+        .latest_ts = 0,
+        .chunk = 0,
+        .next_index = 0,
     };
     try store.begin();
     for ([_]i64{ 1, 2 }, [_][]const u8{ "!gone:x", "!kept:x" }) |room, room_id| {

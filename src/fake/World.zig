@@ -1559,11 +1559,11 @@ pub const BenchOptions = struct {
 };
 
 const words = [_][]const u8{
-    "the",    "garden", "is",     "quiet",   "tonight", "and",    "we",    "should", "meet",    "at",
-    "noon",   "maybe",  "bring",  "coffee",  "build",   "fails",  "on",    "master", "again",   "fixed",
-    "it",     "with",   "a",      "patch",   "review",  "please", "looks", "good",   "to",      "me",
-    "ship",   "release", "notes", "tomorrow", "lunch",  "anyone", "rain",  "sun",    "weekend", "plans",
-    "zig",    "matrix", "rooms",  "sync",    "faster",  "than",   "rust",  "really", "nice",    "work",
+    "the",  "garden",  "is",    "quiet",    "tonight", "and",    "we",    "should", "meet",    "at",
+    "noon", "maybe",   "bring", "coffee",   "build",   "fails",  "on",    "master", "again",   "fixed",
+    "it",   "with",    "a",     "patch",    "review",  "please", "looks", "good",   "to",      "me",
+    "ship", "release", "notes", "tomorrow", "lunch",   "anyone", "rain",  "sun",    "weekend", "plans",
+    "zig",  "matrix",  "rooms", "sync",     "faster",  "than",   "rust",  "really", "nice",    "work",
 };
 
 fn sentence(world: *World, random: std.Random, w: *Writer) !void {

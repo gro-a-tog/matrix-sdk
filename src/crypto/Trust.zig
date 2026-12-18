@@ -429,13 +429,13 @@ fn clearWatched(t: *Trust, gpa: Allocator) void {
 fn trustDigest(m: *Machine, store: *Store, user_id: []const u8) !u64 {
     const Hash = std.hash.Wyhash;
     const user_trust = try userTrust(m, store, user_id);
-    var digest = Hash.hash(@intFromEnum(user_trust), user_id);
+    var digest = Hash.hash(@backingInt(user_trust), user_id);
     const user = try m.getUser(store, user_id);
     for (user.devices.items) |d| {
-        digest +%= Hash.hash(@intFromEnum(try deviceTrust(m, store, user_id, d.device_id)), d.device_id);
+        digest +%= Hash.hash(@backingInt(try deviceTrust(m, store, user_id, d.device_id)), d.device_id);
     }
     if (std.mem.eql(u8, user_id, m.user_id)) {
-        digest +%= Hash.hash(@intFromEnum(try deviceTrust(m, store, user_id, m.device_id)), m.device_id);
+        digest +%= Hash.hash(@backingInt(try deviceTrust(m, store, user_id, m.device_id)), m.device_id);
     }
     return digest;
 }

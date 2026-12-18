@@ -3601,13 +3601,15 @@ fn openMedia(client: *Client, request: *std.http.Client.Request, server: []const
         const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
         try client.dropEndedConnections();
         const is_kept = client.http.connection_pool.free_len != 0;
-        request.* = try client.http.request(.GET, uri, .{ .headers = .{
-            // The old routes take no access token.
-            .authorization = if (is_legacy) .omit else .{ .override = client.authorization orelse return error.NotLoggedIn },
-            // The bytes as the server keeps them, which the hash of an
-            // encrypted file is of.
-            .accept_encoding = .omit,
-        } });
+        request.* = try client.http.request(.GET, uri, .{
+            .headers = .{
+                // The old routes take no access token.
+                .authorization = if (is_legacy) .omit else .{ .override = client.authorization orelse return error.NotLoggedIn },
+                // The bytes as the server keeps them, which the hash of an
+                // encrypted file is of.
+                .accept_encoding = .omit,
+            },
+        });
         var lost: Lost = .no;
         var response = openHead(request, &client.redirect_buffer, &lost) catch |err| {
             // The connection may hold the request in part, as in `exchange`.

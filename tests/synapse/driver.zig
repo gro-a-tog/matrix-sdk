@@ -272,7 +272,6 @@ const Driver = struct {
         }
         try c.send(method, body, .token);
     }
-
 };
 
 // Conditions that `syncUntil` waits for.
