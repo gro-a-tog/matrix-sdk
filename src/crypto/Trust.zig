@@ -514,7 +514,7 @@ fn checkSubkey(m: *Machine, p: *Pending, object: ?[]const u8, usage: Usage, aren
             return null;
         },
     };
-    if (!try cross_signing.isSignedBy(o, p.user_id, p.master.?, arena, &m.scratch)) {
+    if (!try cross_signing.isSignedBy(&m.valid_signatures, m.gpa, o, p.user_id, p.master.?, arena, &m.scratch)) {
         log.warn("the {t} key of {s} carries no valid signature of the master key", .{ usage, p.user_id });
         p.has_broken_chain = true;
         return null;
@@ -556,7 +556,7 @@ fn checkDevice(m: *Machine, d: QueryDevice, arena: Allocator) !void {
     var name_buffer: [8 + 43]u8 = undefined;
     const key_name = cross_signing.keyName(&name_buffer, ssk);
     if ((try json.findString(d.object, &.{ "signatures", d.user_id, key_name }, arena)) == null) return;
-    if (!try cross_signing.isSignedBy(d.object, d.user_id, ssk, arena, &m.scratch)) {
+    if (!try cross_signing.isSignedBy(&m.valid_signatures, m.gpa, d.object, d.user_id, ssk, arena, &m.scratch)) {
         log.warn("device {s} of {s} carries a bad signature of the self-signing key", .{ d.device_id, d.user_id });
         p.has_broken_chain = true;
         return;
@@ -735,7 +735,7 @@ fn checkUserVerified(m: *Machine, store: *Store, user_id: []const u8, identity: 
     const usk = own.user_signing orelse return false;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    return cross_signing.isSignedBy(identity.master_object, m.user_id, usk, arena.allocator(), &m.scratch);
+    return cross_signing.isSignedBy(&m.valid_signatures, gpa, identity.master_object, m.user_id, usk, arena.allocator(), &m.scratch);
 }
 
 /// The master key of this user's identity when it is verified, which a
@@ -1132,7 +1132,7 @@ pub fn isBackupTrusted(m: *Machine, store: *Store, auth_data: []const u8) !bool 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     if (try verifiedOwnMaster(m, store)) |master| {
-        if (try cross_signing.isSignedBy(auth_data, m.user_id, master, arena, &m.scratch)) return true;
+        if (try cross_signing.isSignedBy(&m.valid_signatures, gpa, auth_data, m.user_id, master, arena, &m.scratch)) return true;
     }
     // The device names of the signatures, each tried against the device.
     var nesting: json.Nesting = .{};

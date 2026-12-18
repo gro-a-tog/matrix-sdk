@@ -122,6 +122,9 @@ plaintext: std.ArrayList(u8) = .empty,
 pickle_buffer: std.ArrayList(u8) = .empty,
 /// Canonical JSON while its signature is checked.
 scratch: Writer.Allocating,
+/// The signatures of devices and cross-signing keys found valid, which an
+/// answer that brings them again unchanged need not check.
+valid_signatures: canonical_json.ValidSignatures = .empty,
 /// Strings with escapes, and the keys canonical JSON sorts. Reset after
 /// each call that reads a document.
 arena: std.heap.ArenaAllocator,
@@ -409,6 +412,7 @@ pub fn deinit(m: *Machine) void {
     m.pickle_buffer.deinit(gpa);
     m.trust.deinit(gpa);
     m.scratch.deinit();
+    m.valid_signatures.deinit(gpa);
     m.arena.deinit();
     m.* = undefined;
 }
@@ -1912,7 +1916,8 @@ pub fn writeKeysQuery(m: *Machine, store: *Store, w: *Writer, user_ids: []const 
 }
 
 /// Files the devices of a `/keys/query` answer, keeping those whose keys
-/// carry their own valid signature.
+/// carry their own valid signature. A device whose keys come as they came
+/// before, byte for byte, keeps the check they passed then.
 pub fn receiveKeysQuery(m: *Machine, store: *Store, body: []const u8) !void {
     defer _ = m.arena.reset(.retain_capacity);
     const arena = m.arena.allocator();
@@ -1967,7 +1972,7 @@ fn receiveUserDevices(m: *Machine, store: *Store, user_id: []const u8, r: *json.
         var key_id: std.ArrayList(u8) = .empty;
         try key_id.appendSlice(arena, "ed25519:");
         try key_id.appendSlice(arena, device_id);
-        canonical_json.verify(object, user_id, key_id.items, ed25519, arena, &m.scratch) catch |err| switch (err) {
+        m.valid_signatures.verify(gpa, object, user_id, key_id.items, ed25519, arena, &m.scratch) catch |err| switch (err) {
             error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
             else => {
                 log.warn("device {s} of {s} has a bad signature: {t}", .{ device_id, user_id, err });

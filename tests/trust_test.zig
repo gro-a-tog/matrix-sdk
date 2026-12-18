@@ -284,6 +284,54 @@ test "a broken signature chain, and a changed master key, are reported and trust
     try expectEqual(DeviceTrust.cross_signed, try a.deviceTrust(bob, b.device_id.?));
 }
 
+test "a device's keys that come again with their own signature forged drop the device, though the same keys passed before" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try a.queryKeys(&.{bob});
+    _ = try a.queryKeys(&.{bob});
+    try expectEqual(DeviceTrust.unverified, try a.deviceTrust(bob, b.device_id.?));
+
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try breakLastSignature(world, &world.findDevice(bob, b.device_id.?).?.keys);
+    }
+    _ = try a.queryKeys(&.{bob});
+    try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, b.device_id.?));
+}
+
+test "a device's keys that come again with the self-signing key's signature forged break the chain, though the same keys passed before" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.device(&a, "alice", "wonderland");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    try b.bootstrapCrossSigning(.{});
+    try expectEqual(@as(usize, 0), (try a.queryKeys(&.{bob})).len);
+    try expectEqual(@as(usize, 0), (try a.queryKeys(&.{bob})).len);
+    try expectEqual(DeviceTrust.cross_signed, try a.deviceTrust(bob, b.device_id.?));
+
+    // The self-signing key's signature comes after the device's own.
+    {
+        const world = s.hs.lock();
+        defer s.hs.unlock();
+        try breakLastSignature(world, &world.findDevice(bob, b.device_id.?).?.keys);
+    }
+    const broken = try a.queryKeys(&.{bob});
+    try expectEqual(@as(usize, 1), broken.len);
+    try expectEqual(matrix.Changes.IdentityChange.Kind.broken_chain, broken[0].kind);
+    try expectEqual(DeviceTrust.unverified, try a.deviceTrust(bob, b.device_id.?));
+}
+
 test "a cancelled verification ends with m.user" {
     const s = try Server.start();
     defer s.stop();

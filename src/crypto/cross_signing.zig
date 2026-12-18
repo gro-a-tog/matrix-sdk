@@ -163,10 +163,11 @@ pub fn writeSignatures(w: *Writer, signatures: []const Signature) Writer.Error!v
 }
 
 /// Whether `object` carries a valid signature by `signer`'s cross-signing
-/// key `key`.
-pub fn isSignedBy(object: []const u8, signer: []const u8, key: [32]u8, arena: Allocator, scratch: *Writer.Allocating) Allocator.Error!bool {
+/// key `key`. A signature that `valid` holds is not checked again, and a
+/// valid one joins it.
+pub fn isSignedBy(valid: *canonical_json.ValidSignatures, gpa: Allocator, object: []const u8, signer: []const u8, key: [32]u8, arena: Allocator, scratch: *Writer.Allocating) Allocator.Error!bool {
     var name_buffer: [8 + 43]u8 = undefined;
-    canonical_json.verify(object, signer, keyName(&name_buffer, key), key, arena, scratch) catch |err| switch (err) {
+    valid.verify(gpa, object, signer, keyName(&name_buffer, key), key, arena, scratch) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
         else => return false,
     };
@@ -359,11 +360,15 @@ test "a key object reads back as written, and signs and checks" {
     try testing.expectError(error.BadKeyObject, readKey(object.written(), "@a:x", .master, arena));
     var scratch: Writer.Allocating = .init(testing.allocator);
     defer scratch.deinit();
-    try testing.expect(try isSignedBy(object.written(), "@a:x", master, arena, &scratch));
-    try testing.expect(!try isSignedBy(object.written(), "@a:x", ssk, arena, &scratch));
-    // A changed field breaks the signature.
+    var valid: canonical_json.ValidSignatures = .empty;
+    defer valid.deinit(testing.allocator);
+    try testing.expect(try isSignedBy(&valid, testing.allocator, object.written(), "@a:x", master, arena, &scratch));
+    try testing.expect(!try isSignedBy(&valid, testing.allocator, object.written(), "@a:x", ssk, arena, &scratch));
+    // A changed field breaks the signature, though the object signed
+    // before is known.
     const forged = try std.mem.replaceOwned(u8, arena, object.written(), "self_signing", "user_signing");
-    try testing.expect(!try isSignedBy(forged, "@a:x", master, arena, &scratch));
+    try testing.expect(!try isSignedBy(&valid, testing.allocator, forged, "@a:x", master, arena, &scratch));
+    try testing.expect(try isSignedBy(&valid, testing.allocator, object.written(), "@a:x", master, arena, &scratch));
 }
 
 test "an identity reads back as the store keeps it" {

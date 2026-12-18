@@ -9,6 +9,8 @@
 //! exist and `\u00xx` in lower case otherwise. The document is read as
 //! `src/json.zig` reads one, with `std.json.Scanner` and no tree.
 
+const canonical_json = @This();
+
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -108,6 +110,51 @@ pub fn verify(object: []const u8, signer: []const u8, key_id: []const u8, public
     try write(&scratch.writer, object, arena, .{ .omit = unsigned_keys });
     try olm.verifyEd25519(public_key, scratch.written(), signature);
 }
+
+/// The signatures that `verify` found valid, so that an object that comes
+/// again byte for byte is not checked again: a `/keys/query` answer brings
+/// the same devices and cross-signing keys each time the client asks for
+/// a user anew, as it does whenever a sync names the user as changed.
+///
+/// Each is kept as a SHA-256 of all that `verify` reads, each part after
+/// its length as `std.Build.Cache.HashHelper.addBytes` adds bytes, so that
+/// any other byte, signer, key name or key is checked in full. Only a
+/// valid signature is kept, so one that failed fails again each time.
+/// Modelled on `std.Build.Cache`, which keys what it knows by a digest of
+/// its inputs, with SHA-256 where it uses SipHash: a server chooses the
+/// objects, and a collision would pass one that no key signed.
+pub const ValidSignatures = struct {
+    digests: std.hash_map.Auto(Digest, void) = .empty,
+
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    pub const Digest = [Sha256.digest_length]u8;
+
+    /// How many it keeps. A full set forgets them all and starts again,
+    /// which costs only the checks; 4,096 digests take under 0.3 MiB.
+    pub const max_count = 4096;
+
+    pub const empty: ValidSignatures = .{};
+
+    pub fn deinit(vs: *ValidSignatures, gpa: Allocator) void {
+        vs.digests.deinit(gpa);
+        vs.* = undefined;
+    }
+
+    /// Checks the signature as `verify` does, unless one that `vs` holds
+    /// covers the same `object`, `signer`, `key_id` and `public_key`.
+    pub fn verify(vs: *ValidSignatures, gpa: Allocator, object: []const u8, signer: []const u8, key_id: []const u8, public_key: [32]u8, arena: Allocator, scratch: *Writer.Allocating) VerifyError!void {
+        var sha: Sha256 = .init(.{});
+        for ([_][]const u8{ signer, key_id, &public_key, object }) |part| {
+            sha.update(std.mem.asBytes(&part.len));
+            sha.update(part);
+        }
+        const digest = sha.finalResult();
+        if (vs.digests.contains(digest)) return;
+        try canonical_json.verify(object, signer, key_id, public_key, arena, scratch);
+        if (vs.digests.count() >= max_count) vs.digests.clearRetainingCapacity();
+        try vs.digests.put(gpa, digest, {});
+    }
+};
 
 /// Decodes unpadded base64, as Matrix writes keys and signatures, and also
 /// a padded encoding, which some servers and clients send.
@@ -242,6 +289,63 @@ test verify {
         \\{"two": "Three", "one": 1, "signatures": {"domain": {"ed25519:1": "KqmLSbO39/Bzb0QIYE82zqLwsA+PDzYIpIRA2sRQ4sL53+sN6/fpNSoqE7BP7vBZhG6kYdD13EIMJpvhJI+6Bw"}}}
     ;
     try testing.expectError(error.SignatureVerificationFailed, verify(forged, "domain", "ed25519:1", public_key, arena.allocator(), &scratch));
+}
+
+test ValidSignatures {
+    const gpa = testing.allocator;
+    // The vector of `test verify`.
+    var seed: [olm.Account.seed_length]u8 = @splat(0);
+    _ = try olm.base64.decodeLax(seed[0..32], "YJDBA9Xnr2sVqXD9Vj7XVUnmFZcZrlw8Md7kMW+3XA1");
+    var account = olm.Account.generateDeterministic(seed);
+    defer account.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var scratch: Writer.Allocating = .init(gpa);
+    defer scratch.deinit();
+    const object =
+        \\{"two": "Two", "one": 1, "unsigned": {"age_ts": 1}, "signatures": {"domain": {"ed25519:1": "KqmLSbO39/Bzb0QIYE82zqLwsA+PDzYIpIRA2sRQ4sL53+sN6/fpNSoqE7BP7vBZhG6kYdD13EIMJpvhJI+6Bw"}}}
+    ;
+    const public_key = account.identityKeys().ed25519;
+    var valid: ValidSignatures = .empty;
+    defer valid.deinit(gpa);
+    try valid.verify(gpa, object, "domain", "ed25519:1", public_key, arena, &scratch);
+    try testing.expectEqual(1, valid.digests.count());
+
+    // The same bytes again pass without a check, which would write their
+    // canonical form.
+    scratch.clearRetainingCapacity();
+    try scratch.writer.writeAll("untouched");
+    try valid.verify(gpa, object, "domain", "ed25519:1", public_key, arena, &scratch);
+    try testing.expectEqualStrings("untouched", scratch.written());
+
+    // Another key name, signer, key or byte is checked in full, and what
+    // fails is not kept.
+    try testing.expectError(error.MissingSignature, valid.verify(gpa, object, "domain", "ed25519:2", public_key, arena, &scratch));
+    try testing.expectError(error.MissingSignature, valid.verify(gpa, object, "other", "ed25519:1", public_key, arena, &scratch));
+    // The same characters split otherwise between signer and key name.
+    try testing.expectError(error.MissingSignature, valid.verify(gpa, object, "domaine", "d25519:1", public_key, arena, &scratch));
+    var other_key = public_key;
+    other_key[0] ^= 1;
+    try testing.expectError(error.SignatureVerificationFailed, valid.verify(gpa, object, "domain", "ed25519:1", other_key, arena, &scratch));
+    const forged =
+        \\{"two": "Three", "one": 1, "unsigned": {"age_ts": 1}, "signatures": {"domain": {"ed25519:1": "KqmLSbO39/Bzb0QIYE82zqLwsA+PDzYIpIRA2sRQ4sL53+sN6/fpNSoqE7BP7vBZhG6kYdD13EIMJpvhJI+6Bw"}}}
+    ;
+    try testing.expectError(error.SignatureVerificationFailed, valid.verify(gpa, forged, "domain", "ed25519:1", public_key, arena, &scratch));
+    try testing.expectError(error.SignatureVerificationFailed, valid.verify(gpa, forged, "domain", "ed25519:1", public_key, arena, &scratch));
+    try testing.expectEqual(1, valid.digests.count());
+
+    // A full set forgets what it held before it keeps another.
+    var digest: ValidSignatures.Digest = @splat(0);
+    while (valid.digests.count() < ValidSignatures.max_count) {
+        std.mem.writeInt(u32, digest[0..4], valid.digests.count(), .little);
+        try valid.digests.put(gpa, digest, {});
+    }
+    const unsigned_only =
+        \\{"two": "Two", "one": 1, "unsigned": {"age_ts": 2}, "signatures": {"domain": {"ed25519:1": "KqmLSbO39/Bzb0QIYE82zqLwsA+PDzYIpIRA2sRQ4sL53+sN6/fpNSoqE7BP7vBZhG6kYdD13EIMJpvhJI+6Bw"}}}
+    ;
+    try valid.verify(gpa, unsigned_only, "domain", "ed25519:1", public_key, arena, &scratch);
+    try testing.expectEqual(1, valid.digests.count());
 }
 
 test decodeKey {
