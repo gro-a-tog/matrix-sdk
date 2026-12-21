@@ -1,18 +1,9 @@
-//! Profiles: the display name and avatar of any user, as
-//! `GET /_matrix/client/v3/profile/{userId}` gives them, and the user's own,
-//! which the client keeps in `Client.profile` and in the store.
-//!
-//! The own profile follows what is newest: a profile call for the user, or
-//! a join of the user's own that is newer than every one the client saw,
-//! since the server tells of a change of the profile with a member event
-//! in every room the user is in. A display name the user set for one room
-//! alone comes the same way, and the client takes it until the next
-//! profile call or change.
-//!
-//! The functions take the client and are its methods, as those of
-//! `room/membership.zig` are: `Client` names each. A request is written
-//! into the client's buffers and read with `json.Reader`, as
-//! `Client.mediaConfig` reads its answer.
+//! Profiles: the display name and avatar of a user, from
+//! `GET /_matrix/client/v3/profile/{userId}`, and the user's own, kept in
+//! `Client.profile` and the store. The own profile follows the newest of a
+//! profile call and the user's own joins, through which the server reports a
+//! change. A display name for one room comes the same way and holds until the
+//! next call or change. The functions are methods of `Client`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -33,9 +24,8 @@ pub const OwnProfile = struct {
     /// The `origin_server_ts` of the newest join of the user's own that the
     /// client saw, in milliseconds since the epoch, or 0 before any.
     ts: i64 = 0,
-    /// Whether it changed since the store last had it. A sync writes it
-    /// once, at its end, however many joins of the user's own it brought,
-    /// as `std.Io.Writer` gathers bytes until a flush.
+    /// Whether it changed since the store last had it. A sync writes it once,
+    /// at its end.
     is_unsaved: bool = false,
 
     pub fn deinit(own: *OwnProfile, gpa: Allocator) void {

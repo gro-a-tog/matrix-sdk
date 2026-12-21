@@ -1,20 +1,10 @@
-//! The secrets the command line needs: the password of `login` and
-//! `cross-signing --password`, and the passphrase or recovery key of
-//! `secrets`. Each is read from the terminal with its echo off, or, when
-//! stdin is no terminal, from stdin up to the first line feed, so that a
-//! script can pipe it in. A secret in the program's arguments would show
-//! to every process on the machine in `/proc/PID/cmdline`, and stay in the
-//! shell's history.
+//! Reads the secrets the command line needs (passwords, passphrases and
+//! recovery keys) from the terminal with its echo off, or from stdin up to
+//! the first line feed when stdin is not a terminal. A secret in the
+//! arguments would show in `/proc/PID/cmdline` and the shell's history.
 //!
-//! The secret lives in a buffer of its own, the reader's, which `deinit`
-//! zeroes with `std.crypto.secureZero` and frees, as `Client.sendSecret`
-//! does with the body that carries it.
-//!
-//! Modelled on getpass(3), with what std offers for it: `std.Io.File.isTty`
-//! to tell a terminal, `std.posix.tcgetattr` and `std.posix.tcsetattr`
-//! (`std/posix.zig`) to turn the echo off and back on, and
-//! `std.Io.Reader.takeDelimiter` (`std/Io/Reader.zig`) to read the line.
-//! std has no function that reads a password, so this is one.
+//! Modelled on getpass(3). `deinit` zeroes the buffer with
+//! `std.crypto.secureZero` before freeing it.
 
 const std = @import("std");
 const builtin = @import("builtin");

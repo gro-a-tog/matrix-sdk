@@ -1,16 +1,10 @@
-//! An allocator that looks for a secret in what it hands out: in each
-//! block as it is let go of, or moved by `remap`, and, when asked, in every
-//! block still held. It looks for each run of `window` bytes of the secret,
-//! and of the secret as the characters of a JSON string, as a request
-//! carries it, so that a part of a copy counts too.
+//! An allocator that looks for a secret in each block as it is freed or
+//! moved by `remap`, and on request in every block still held. It matches
+//! each run of `window` bytes of the secret, raw and as a JSON string.
 //!
-//! `std.mem.Allocator.free` marks a block undefined before the allocator
-//! sees it, which a safe build writes over, so a block let go of through
-//! `free` shows nothing here. A block let go of with `rawFree`, or moved,
-//! shows what it held.
-//!
-//! Modelled on `std.testing.FailingAllocator`, an allocator that wraps
-//! another to watch what passes through it.
+//! `std.mem.Allocator.free` marks a block undefined first, which a safe build
+//! overwrites, so only a block freed with `rawFree`, or moved, shows what it
+//! held. Modelled on `std.testing.FailingAllocator`.
 
 const ScanningAllocator = @This();
 
@@ -135,22 +129,19 @@ test ScanningAllocator {
     defer scanning.deinit();
     const gpa = scanning.allocator();
 
-    // Part of the secret, held and then let go of. `free` writes over the
-    // block in a safe build before the allocator sees it, so whether it
-    // counts as found depends on the build.
+    // `free` overwrites the block in a safe build, so whether it counts as
+    // found depends on the build.
     const kept = try gpa.dupe(u8, "the \"quoted\" one");
     try std.testing.expectEqual(1, scanning.countHeld());
     gpa.free(kept);
     try std.testing.expectEqual(0, scanning.countHeld());
     const found = scanning.found;
 
-    // The secret as JSON, let go of as it was.
     const sent = try gpa.dupe(u8, "{\"password\":\"a \\\"quoted\\\" secret\"}");
     try std.testing.expectEqual(1, scanning.countHeld());
     gpa.rawFree(sent, .of(u8), @returnAddress());
     try std.testing.expectEqual(found + 1, scanning.found);
 
-    // The secret, zeroed before it is let go of.
     const zeroed = try gpa.dupe(u8, "a \"quoted\" secret");
     std.crypto.secureZero(u8, zeroed);
     gpa.rawFree(zeroed, .of(u8), @returnAddress());

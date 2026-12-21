@@ -122,12 +122,10 @@ pub const Event = struct {
 pub const megolm_algorithm = "m.megolm.v1.aes-sha2";
 
 /// What the content of an `m.room.encrypted` event names: enough to find
-/// the session that decrypts it and to decrypt it, which the reader notes
-/// in passing so that decrypting reads the content no second time. The
-/// slices point where the event's do. The deprecated `sender_key`, which
-/// only a notice that withholds every key of a device needs, is read from
-/// the content when a session is new to the machine, so that the events a
-/// page holds do not each carry it.
+/// its session and decrypt it, noted as the reader passes so that decrypting
+/// reads the content no second time. The slices point where the event's do.
+/// The deprecated `sender_key` is read from the content only when a session
+/// is new to the machine.
 pub const Encrypted = struct {
     /// Whether `algorithm` is `m.megolm.v1.aes-sha2`.
     is_megolm: bool = false,
@@ -450,7 +448,6 @@ test Encrypted {
         try std.testing.expectEqualStrings("Id", e.encrypted.session_id);
         try std.testing.expectEqualStrings("AwgA", e.encrypted.ciphertext);
     }
-    // Any other event names nothing.
     var r: json.Reader = .init(gpa, "{\"type\":\"m.room.message\",\"content\":" ++ content ++ "}", stack, arena.allocator());
     const plain = try Event.read(&r);
     stack = r.finish();
