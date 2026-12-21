@@ -340,7 +340,7 @@ picks the measures:
 | `bench-trust` | A first sync with 1,000 room keys among cross-signed users, backing up those keys and restoring them, and a verification by emoji. |
 | `bench-rooms` | An encrypted room made for 10 users with its first message, and joining a room of 1,000 members. |
 
-The [benchmark results](.audit/probes/sdk-core/README.md) come from an
+The [benchmark results](bench/results/2026-12-02.md) come from an
 earlier run of the `bench` world, with encryption off on both sides. They
 cover the sync, paging back and opening from the store, and record the
 machine and its load.

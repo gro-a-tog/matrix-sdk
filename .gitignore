@@ -3,3 +3,8 @@ zig-out/
 .verify/
 zig-pkg/
 target/
+
+# Local notes and tools, kept out of the published repository.
+.audit/
+.claude/
+.githooks/
