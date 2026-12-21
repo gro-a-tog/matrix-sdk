@@ -1,21 +1,11 @@
 //! Server-side key backup, `m.megolm_backup.v1.curve25519-aes-sha2`: each
-//! room key goes to the server encrypted to the backup's public key with
-//! libolm's PK encryption, and only the holder of its private key, kept in
-//! secret storage, reads it back.
-//!
-//! A backup version's `auth_data` names the public key and carries
-//! signatures; a device trusts the version only when one of them is its
-//! user's verified master key or a verified device of its user, as
-//! matrix-rust-sdk's `BackupMachine::verify_backup` decides, since a server
-//! could otherwise make a backup to a key of its own and read every room
-//! key a device uploads.
-//!
-//! Nothing here makes a request or keeps state: `Client` does both. The
-//! plaintext of a backed-up key is the JSON of the specification's
-//! `BackedUpSessionData`, with the session exported at its first known
-//! index, as libolm's `olm_export_inbound_group_session` writes it.
-//! Modelled on `std.crypto.aead` for encrypting into a buffer the caller
-//! gives, with the owner's `olm.pk` doing the encryption.
+//! room key is encrypted to the backup's public key with libolm's PK
+//! encryption, and only the holder of the private key, kept in secret
+//! storage, can read it back. A device trusts a backup version only when its
+//! `auth_data` is signed by its user's verified master key or a verified own
+//! device, as in matrix-rust-sdk's `BackupMachine::verify_backup`; otherwise a
+//! server could back up to a key of its own. Nothing here makes a request or
+//! keeps state. Modelled on `std.crypto.aead`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

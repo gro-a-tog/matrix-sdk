@@ -1,15 +1,10 @@
-//! The power levels of a room: the level of each user and the level each
-//! action needs, as the room's `m.room.power_levels` sets them and the
-//! specification's defaults fill in, with the room's creators from its
-//! `m.room.create`. In room version 12 the creators rank above every level;
-//! before it, a room with no `m.room.power_levels` gives its creator 100.
-//!
-//! `parse` reads both events into one block of memory: this header, then
-//! its lists, then the strings they name, as `std.array_hash_map` keeps an
-//! `IndexHeader` and its indexes in one allocation. `deinit` frees the
-//! block, whose size the lists give, as `IndexHeader.free` computes its
-//! own. The lists are sorted by name, so that a user's level is a binary
-//! search, with `std.sort.binarySearch`.
+//! The power levels of a room: each user's level and the level each action
+//! needs, from the room's `m.room.power_levels` and the specification's
+//! defaults, with the creators from its `m.room.create`. In room version 12
+//! the creators rank above every level; before it, a room with no
+//! `m.room.power_levels` gives its creator 100. `parse` packs both into one
+//! block, as `std.array_hash_map` keeps an `IndexHeader` and its indexes,
+//! with the lists sorted by name for `std.sort.binarySearch`.
 
 const PowerLevels = @This();
 
@@ -99,9 +94,8 @@ pub const Source = struct {
 };
 
 /// The room versions whose creators rank above every level: 12, and
-/// `org.matrix.hydra.11`, its name before it was stable. Others, among
-/// them the versions the client does not know, follow version 11, as
-/// matrix-rust-sdk does.
+/// `org.matrix.hydra.11`, its unstable name. Others, unknown ones included,
+/// follow version 11, as in matrix-rust-sdk.
 const privileged_versions = [_][]const u8{ "12", "org.matrix.hydra.11" };
 
 /// Reads the levels of `source` into one block of `gpa`, which `deinit`
@@ -221,8 +215,8 @@ fn readMap(r: *json.Reader, list: *std.ArrayList(Level), arena: Allocator) ReadE
 }
 
 /// Reads a level: an integer, or a string of one, which rooms before
-/// version 10 allow, as `push.PowerLevels` read them. Anything else, and a
-/// number past the specification's bounds, is no level.
+/// version 10 allow. Anything else, and a number past the specification's
+/// bounds, is no level.
 fn readLevel(r: *json.Reader) json.Error!?i64 {
     const level = switch (try r.peek()) {
         .number => try r.optionalInt(i64),
@@ -458,7 +452,6 @@ test getActionLevel {
     try testing.expectEqual(@as(?i64, 70), levels.getActionLevel(.{ .notify = "room" }));
     try testing.expectEqual(@as(?i64, 3), levels.getActionLevel(.{ .notify = "other" }));
     try testing.expectEqual(@as(?i64, null), levels.getActionLevel(.{ .notify = "unknown" }));
-    // `users` that is no object names no one.
     try testing.expectEqual(@as(usize, 0), levels.users.len);
 }
 

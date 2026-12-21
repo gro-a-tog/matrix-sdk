@@ -1,17 +1,9 @@
-//! The glob patterns of push rules, matched as the specification and
-//! matrix-rust-sdk match them: case-insensitively, `*` for any run of
-//! characters and `?` for one character, against the whole value, or for
-//! `content.body` against words of it.
-//!
-//! Both the pattern and the value are folded to lower case as they are
-//! compared, so a match allocates nothing, and a pattern such as a display
-//! name needs no copy. Folding covers ASCII only, where ruma folds all of
-//! Unicode; a value that differs from a pattern only in the case of a
-//! letter beyond ASCII does not match here.
-//!
-//! The search for a pattern's first byte is modelled on
-//! `std.mem.findScalarPos`, a block of bytes compared at once, and the
-//! rest on `std.ascii.findIgnoreCasePos`.
+//! The glob patterns of push rules, matched as matrix-rust-sdk matches them:
+//! case-insensitively, `*` for any run of characters and `?` for one, against
+//! the whole value, or for `content.body` against words of it. Case is folded
+//! during the compare, so a match allocates nothing. Folding covers ASCII
+//! only, where ruma folds all of Unicode. The search is modelled on
+//! `std.mem.findScalarPos` and `std.ascii.findIgnoreCasePos`.
 
 const std = @import("std");
 
@@ -93,11 +85,9 @@ fn isWordEnd(value: []const u8, i: usize) bool {
     return i == value.len or i == 0 or !isWordChar(value[i]) or !isWordChar(value[i - 1]);
 }
 
-/// `matchesWords` for a pattern with no `*` or `?`, which a caller that
-/// keeps the pattern has checked once: the literal search of ruma's
-/// `matches_word`, the first place the pattern occurs, and when that is
-/// inside a word, the search again from the next word. It is kept as ruma
-/// has it, so that both libraries give the same answer for the same rules.
+/// `matchesWords` for a pattern with no `*` or `?`: ruma's `matches_word`,
+/// which takes the first occurrence and, when that lies inside a word,
+/// searches again from the next word. Kept as ruma has it, so both agree.
 pub fn matchesLiteralWords(pattern: []const u8, value: []const u8) bool {
     if (pattern.len == 0) return value.len == 0;
     var rest = value;
@@ -142,12 +132,9 @@ fn eqlFolded(pattern: []const u8, value: []const u8) bool {
 }
 
 /// Finds `pattern` in `value` from `start`, ignoring the case of ASCII
-/// letters. The candidates are found sixteen places at a time, by the
-/// pattern's first two bytes together, as the "packed pair" searches of
-/// memchr libraries do, so that a common first letter, such as the `a` of
-/// "alice", costs no compare of the rest at each place it occurs. A byte
-/// ORed with 0x20 equals a lower-case letter only when it is that letter
-/// in either case.
+/// letters. Candidates are found sixteen places at a time by the pattern's
+/// first two bytes, as the "packed pair" searches of memchr libraries do. A
+/// byte ORed with 0x20 equals a lower-case letter only when it is that letter.
 pub fn findFolded(value: []const u8, start: usize, pattern: []const u8) ?usize {
     if (pattern.len == 0) return start;
     if (pattern.len > value.len) return null;
@@ -224,8 +211,6 @@ test findFolded {
     try std.testing.expectEqual(@as(?usize, 53), findFolded(long, 0, "ALICE"));
     try std.testing.expectEqual(@as(?usize, null), findFolded(long, 0, "bob"));
     try std.testing.expectEqual(@as(?usize, 1), findFolded("x@room", 0, "@room"));
-    // Each length from below one block to past two, with the pattern at
-    // each place, and in no place.
     var buffer: [40]u8 = undefined;
     for (2..buffer.len) |len| {
         @memset(buffer[0..len], 'x');

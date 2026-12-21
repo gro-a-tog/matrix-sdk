@@ -1,18 +1,9 @@
-//! What `Client` does to the user's place in rooms: it joins rooms and
-//! accepts invites, leaves rooms and declines invites, invites, kicks, bans
-//! and unbans others, makes rooms, and forgets the rooms the user left.
-//!
-//! The functions take the client and are its methods: `Client` names each
-//! (`pub const join = membership.join`), as it names the calls of
-//! `trust.zig`. Each call changes what the client holds of the room as far
-//! as the server's answer says, and writes the room's row, so that a send
-//! right after it works; the next sync brings the rest, the room's state
-//! and timeline, and reports the membership as a change.
-//!
-//! Modelled on `Client.zig`: each request is written into the client's
-//! buffers, and each change to the store is one transaction. The options
-//! follow `std.http.Client.FetchOptions`: one struct a call, each field
-//! with its default.
+//! Changes to the user's place in rooms: joining and accepting invites,
+//! leaving and declining them, inviting, kicking, banning and unbanning
+//! others, making rooms, and forgetting rooms the user left. The functions
+//! are methods of `Client`. Each updates the room as far as the server's
+//! answer says and writes its row, so that a send right after it works; the
+//! next sync brings the rest.
 
 const std = @import("std");
 const Io = std.Io;
@@ -104,33 +95,30 @@ pub fn invite(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u
 }
 
 /// Kicks `user_id` out of `r`, or takes back their invite, with a reason
-/// that the member event carries. The server refuses with
-/// `error.Forbidden` a user whose power level is below the kick level or
-/// not above the target's, which `PowerLevels.allows` with `.kick` tells
-/// beforehand, and a target who is not in the room. In an encrypted room
-/// the next message starts a new Megolm session, which the target does not
-/// get.
+/// the member event carries. The server refuses with `error.Forbidden` a
+/// user below the kick level or not above the target, as
+/// `PowerLevels.allows` with `.kick` tells, and a target not in the room. In
+/// an encrypted room the next message starts a Megolm session the target
+/// does not get.
 pub fn kick(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
     try sendMembership(client, r, "/kick", user_id, reason);
     try setOtherMember(client, r, user_id, .leave);
 }
 
 /// Bans `user_id` from `r`, whether or not they are in it, with a reason
-/// that the member event carries, so that they cannot join until unbanned.
-/// The server refuses with `error.Forbidden` a user whose power level is
-/// below the ban level or not above the target's, as `PowerLevels.allows`
-/// with `.ban` tells. In an encrypted room the next message starts a new
-/// Megolm session, which the target does not get.
+/// the member event carries. The server refuses with `error.Forbidden` a
+/// user below the ban level or not above the target, as `PowerLevels.allows`
+/// with `.ban` tells. In an encrypted room the next message starts a Megolm
+/// session the target does not get.
 pub fn ban(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
     try sendMembership(client, r, "/ban", user_id, reason);
     try setOtherMember(client, r, user_id, .ban);
 }
 
-/// Lifts the ban of `user_id` from `r`, with a reason that the member
-/// event carries, so that they may join again as anyone may. The server
-/// refuses with `error.Forbidden` a user whose power level is below the
-/// ban or the kick level or not above the target's, as `PowerLevels.allows`
-/// with `.unban` tells, and a target who is not banned.
+/// Lifts the ban of `user_id` from `r`, with a reason the member event
+/// carries. The server refuses with `error.Forbidden` a user below the ban
+/// or the kick level or not above the target, as `PowerLevels.allows` with
+/// `.unban` tells, and a target who is not banned.
 pub fn unban(client: *Client, r: *Room, user_id: []const u8, reason: ?[]const u8) !void {
     try sendMembership(client, r, "/unban", user_id, reason);
     try setOtherMember(client, r, user_id, .leave);

@@ -1,13 +1,8 @@
-//! End-to-end encryption on the owner's Olm library: the device's keys,
-//! Olm sessions with other devices over to-device messages, and Megolm
-//! sessions that encrypt and decrypt each room's events. `Client` drives
-//! it; `Machine` holds its state and keeps it in the store.
-//!
-//! On them rests trust: cross-signing (`cross_signing`), secret storage
-//! behind a recovery key (`secret_storage`), whose recovery key is base58
-//! (`base58`), server-side key backup (`backup`), and verification by
-//! emoji (`Verification`); `Trust` keeps what the device knows of them
-//! and decides whom it trusts.
+//! End-to-end encryption on Olm: the device's keys, Olm sessions over
+//! to-device messages, and Megolm sessions for room events. `Client` drives
+//! it and `Machine` keeps its state in the store. Cross-signing, secret
+//! storage, key backup and emoji verification build trust on top, and
+//! `Trust` decides whom the device trusts.
 
 pub const Machine = @import("crypto/Machine.zig");
 pub const canonical_json = @import("crypto/canonical_json.zig");

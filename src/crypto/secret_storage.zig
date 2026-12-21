@@ -1,20 +1,10 @@
-//! Secret storage's cipher, `m.secret_storage.v1.aes-hmac-sha2`, and the
-//! two ways a person holds its key: a recovery key in base58, or a
-//! passphrase that PBKDF2 stretches.
-//!
-//! A secret, such as a cross-signing private key, lives in the user's
-//! account data encrypted under a key that the server never sees. HKDF
-//! derives an AES key and an HMAC key from that key and the secret's name,
-//! AES-256 in counter mode encrypts, and HMAC-SHA-256 authenticates the
-//! ciphertext. The key's own description in account data carries the MAC
-//! of 32 zero bytes encrypted under the name "", which tells a key that
-//! fits from one that does not, as the specification has it and as
-//! matrix-rust-sdk's `SecretStorageKey` checks it.
-//!
-//! Nothing here allocates or makes a request: `Client` reads and writes the
-//! account data. Modelled on `std.crypto.aead.aes_gcm` for `encrypt` and
-//! `decrypt` into buffers the caller gives, with std's HKDF, HMAC, AES,
-//! counter mode and PBKDF2.
+//! Secret storage's cipher, `m.secret_storage.v1.aes-hmac-sha2`, and the two
+//! forms of its key: a recovery key in base58, or a passphrase that PBKDF2
+//! stretches. HKDF derives an AES key and an HMAC key from the key and the
+//! secret's name; AES-256 in counter mode encrypts and HMAC-SHA-256
+//! authenticates. A key's description carries the MAC of 32 zero bytes
+//! encrypted under the name "", which tells whether a key fits. Nothing here
+//! allocates or makes a request. Modelled on `std.crypto.aead.aes_gcm`.
 
 const std = @import("std");
 const crypto = std.crypto;
