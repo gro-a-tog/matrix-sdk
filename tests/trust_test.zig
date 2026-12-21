@@ -194,6 +194,73 @@ test "a secret that comes after the device that asked for it restarts still coun
     try expect(keys.has(.user_signing));
 }
 
+test "the private keys a device keeps come back after a restart with their public halves, and sign" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/a1.db", .{tmp.sub_path}, 0);
+    const options: Client.Options = .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "alice", .store_path = path };
+    const Usage = matrix.crypto.cross_signing.Usage;
+    var public: std.enums.EnumArray(Usage, [32]u8) = .initUndefined();
+    {
+        var a1 = try Client.init(gpa, io, options);
+        defer a1.deinit();
+        try a1.login(.{ .user = "alice", .password = "wonderland" });
+        try a1.bootstrapCrossSigning(.{});
+        const keys = try matrix.crypto.Trust.privateKeys(&a1.crypto.?, &a1.store);
+        for (std.enums.values(Usage)) |u| public.set(u, keys.publicKey(u).?);
+    }
+
+    var a1 = try Client.init(gpa, io, options);
+    defer a1.deinit();
+    // The user's own keys come again, and their master key is the one the
+    // private keys hold, so the device keeps them and trusts the user.
+    _ = try a1.queryKeys(&.{alice});
+    const keys = try matrix.crypto.Trust.privateKeys(&a1.crypto.?, &a1.store);
+    for (std.enums.values(Usage)) |u| try expectEqual(@as(?[32]u8, public.get(u)), keys.publicKey(u));
+    try expectEqual(UserTrust.verified, try a1.userTrust(alice));
+
+    // The self-signing key signs a new device that it verifies, and bob
+    // reads that signature as valid.
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    const v2 = try a2.requestVerification(alice, .{ .device_id = a1.device_id.? });
+    _ = try walk(&a2, v2, &a1);
+    try expectEqual(Verification.State.done, v2.state);
+    var b: Client = undefined;
+    try s.device(&b, "bob", "builder");
+    defer b.deinit();
+    _ = try b.queryKeys(&.{alice});
+    try expectEqual(DeviceTrust.cross_signed, try b.deviceTrust(alice, a2.device_id.?));
+}
+
+test "a private cross-signing key passes from one device to another only when its public half is the identity's" {
+    const Trust = matrix.crypto.Trust;
+    const s = try Server.start();
+    defer s.stop();
+    var a1: Client = undefined;
+    try s.device(&a1, "alice", "wonderland");
+    defer a1.deinit();
+    try a1.bootstrapCrossSigning(.{});
+    var a2: Client = undefined;
+    try s.device(&a2, "alice", "wonderland");
+    defer a2.deinit();
+    _ = try a2.queryKeys(&.{alice});
+    var master_buffer: [64]u8 = undefined;
+    const master = (try Trust.secretFor(&a1.crypto.?, &a1.store, "m.cross_signing.master", &master_buffer)).?;
+    var ssk_buffer: [64]u8 = undefined;
+    const ssk = (try Trust.secretFor(&a1.crypto.?, &a1.store, "m.cross_signing.self_signing", &ssk_buffer)).?;
+    // The self-signing key, offered as the master key, is refused.
+    try expectError(error.WrongSecret, Trust.importSecret(&a2.crypto.?, &a2.store, "m.cross_signing.master", ssk));
+    try expect(!(try Trust.privateKeys(&a2.crypto.?, &a2.store)).has(.master));
+    try expect(try Trust.importSecret(&a2.crypto.?, &a2.store, "m.cross_signing.master", master));
+    const own = (try Trust.privateKeys(&a1.crypto.?, &a1.store)).publicKey(.master).?;
+    try expectEqual(own, (try Trust.privateKeys(&a2.crypto.?, &a2.store)).publicKey(.master).?);
+}
+
 test "a verification of another user in a room marks every device that user cross-signed" {
     const s = try Server.start();
     defer s.stop();

@@ -176,50 +176,69 @@ pub fn isSignedBy(valid: *canonical_json.ValidSignatures, gpa: Allocator, object
 
 /// The user's own private cross-signing keys, as far as this device has
 /// them: made here, or taken from secret storage or another device.
+///
+/// Each key is expanded from its seed once, when it comes, and keeps its
+/// public half beside the secret, as `std.crypto.sign.Ed25519.KeyPair`
+/// does: a signature, or a look at the public key, derives nothing again.
+/// The public half is only ever the one `olm.pk.Signing.fromSeed` made,
+/// since a signature under a public key that is not the secret's own
+/// gives the secret away.
 pub const PrivateKeys = struct {
-    seeds: std.enums.EnumArray(Usage, ?[seed_length]u8) = .initFill(null),
+    signing: std.enums.EnumArray(Usage, ?olm.pk.Signing) = .initFill(null),
 
     pub fn generate(io: std.Io) PrivateKeys {
         var keys: PrivateKeys = .{};
+        var random: [seed_length]u8 = undefined;
+        defer std.crypto.secureZero(u8, &random);
         for (std.enums.values(Usage)) |u| {
-            var seed: [seed_length]u8 = undefined;
-            io.random(&seed);
-            keys.seeds.set(u, seed);
+            io.random(&random);
+            keys.set(u, .fromSeed(random));
         }
         return keys;
     }
 
+    /// Keeps `signing` as the key for `usage`, and overwrites the key it
+    /// replaces.
+    pub fn set(keys: *PrivateKeys, usage: Usage, signing: olm.pk.Signing) void {
+        if (keys.signing.getPtr(usage).*) |*old| old.deinit();
+        keys.signing.set(usage, signing);
+    }
+
     pub fn has(keys: *const PrivateKeys, usage: Usage) bool {
-        return keys.seeds.get(usage) != null;
+        return keys.signing.getPtrConst(usage).* != null;
+    }
+
+    fn get(keys: *const PrivateKeys, usage: Usage) ?*const olm.pk.Signing {
+        return if (keys.signing.getPtrConst(usage).*) |*signing| signing else null;
+    }
+
+    /// The seed of the key for `usage`, which the store, secret storage
+    /// and the user's other devices keep.
+    pub fn seed(keys: *const PrivateKeys, usage: Usage) ?[seed_length]u8 {
+        return (keys.get(usage) orelse return null).key_pair.seed.?;
     }
 
     /// The public half of the key for `usage`.
     pub fn publicKey(keys: *const PrivateKeys, usage: Usage) ?[32]u8 {
-        const seed = keys.seeds.get(usage) orelse return null;
-        var signing: olm.pk.Signing = .fromSeed(seed);
-        defer signing.deinit();
-        return signing.publicKey();
+        return (keys.get(usage) orelse return null).publicKey();
     }
 
     /// Signs `message` with the key for `usage`.
     pub fn sign(keys: *const PrivateKeys, usage: Usage, message: []const u8) ?[signature_length]u8 {
-        const seed = keys.seeds.get(usage) orelse return null;
-        var signing: olm.pk.Signing = .fromSeed(seed);
-        defer signing.deinit();
-        return signing.sign(message);
+        return (keys.get(usage) orelse return null).sign(message);
     }
 
     /// The signature of the key for `usage` on the canonical `message`,
     /// named for `user_id`.
     pub fn signature(keys: *const PrivateKeys, usage: Usage, user_id: []const u8, message: []const u8, name_buffer: *[8 + 43]u8) ?Signature {
-        const public = keys.publicKey(usage) orelse return null;
-        return .{ .user_id = user_id, .key_name = keyName(name_buffer, public), .signature = keys.sign(usage, message).? };
+        const signing = keys.get(usage) orelse return null;
+        return .{ .user_id = user_id, .key_name = keyName(name_buffer, signing.publicKey()), .signature = signing.sign(message) };
     }
 
-    /// Overwrites the seeds.
+    /// Overwrites the keys.
     pub fn deinit(keys: *PrivateKeys) void {
-        for (std.enums.values(Usage)) |u| {
-            if (keys.seeds.getPtr(u).*) |*seed| std.crypto.secureZero(u8, seed);
+        for (&keys.signing.values) |*value| {
+            if (value.*) |*signing| signing.deinit();
         }
         keys.* = .{};
     }
@@ -369,6 +388,37 @@ test "a key object reads back as written, and signs and checks" {
     const forged = try std.mem.replaceOwned(u8, arena, object.written(), "self_signing", "user_signing");
     try testing.expect(!try isSignedBy(&valid, testing.allocator, forged, "@a:x", master, arena, &scratch));
     try testing.expect(try isSignedBy(&valid, testing.allocator, object.written(), "@a:x", master, arena, &scratch));
+}
+
+test "a private key keeps the public half and the seed it came from" {
+    var keys: PrivateKeys = .generate(testing.io);
+    defer keys.deinit();
+    for (std.enums.values(Usage)) |u| {
+        var fresh: olm.pk.Signing = .fromSeed(keys.seed(u).?);
+        defer fresh.deinit();
+        try testing.expectEqual(fresh.publicKey(), keys.publicKey(u).?);
+        try testing.expectEqual(fresh.sign("message"), keys.sign(u, "message").?);
+    }
+    try testing.expect(!std.meta.eql(keys.publicKey(.master).?, keys.publicKey(.self_signing).?));
+    // A key set in place of another answers for itself, and names itself
+    // in its signatures.
+    const seed: [seed_length]u8 = @splat(7);
+    var signing: olm.pk.Signing = .fromSeed(seed);
+    defer signing.deinit();
+    keys.set(.master, signing);
+    try testing.expectEqual(seed, keys.seed(.master).?);
+    try testing.expectEqual(signing.publicKey(), keys.publicKey(.master).?);
+    var name: [8 + 43]u8 = undefined;
+    const s = keys.signature(.master, "@a:x", "message", &name).?;
+    var expected_name: [8 + 43]u8 = undefined;
+    try testing.expectEqualStrings(keyName(&expected_name, signing.publicKey()), s.key_name);
+    try olm.verifyEd25519(signing.publicKey(), "message", s.signature);
+    keys.deinit();
+    for (std.enums.values(Usage)) |u| {
+        try testing.expect(!keys.has(u));
+        try testing.expectEqual(null, keys.publicKey(u));
+        try testing.expectEqual(null, keys.seed(u));
+    }
 }
 
 test "an identity reads back as the store keeps it" {

@@ -239,7 +239,7 @@ pub fn bootstrapCrossSigning(client: *Client, options: BootstrapOptions) !void {
     {
         try client.begin();
         errdefer client.rollback();
-        for (std.enums.values(cross_signing.Usage)) |u| try Trust.savePrivateKey(m, store, u, keys.seeds.get(u).?);
+        for (std.enums.values(cross_signing.Usage)) |u| try Trust.savePrivateKey(m, store, u, keys.signing.get(u).?);
         try client.commit();
     }
     // The master key, signed by this device, which other clients show as

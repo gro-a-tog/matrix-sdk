@@ -301,18 +301,21 @@ pub fn privateKeys(m: *Machine, store: *Store) !*const cross_signing.PrivateKeys
     for (std.enums.values(Usage)) |u| {
         const sealed = (try store.getValue(m.gpa, privateKeyName(u))) orelse continue;
         defer m.gpa.free(sealed);
-        t.private.seeds.set(u, try open(cross_signing.seed_length, m.pickle_key, sealed));
+        var seed = try open(cross_signing.seed_length, m.pickle_key, sealed);
+        defer std.crypto.secureZero(u8, &seed);
+        t.private.set(u, .fromSeed(seed));
     }
     t.is_private_loaded = true;
     return &t.private;
 }
 
-/// Keeps the private key for `usage`, in the store and in memory.
-pub fn savePrivateKey(m: *Machine, store: *Store, usage: Usage, seed: [cross_signing.seed_length]u8) !void {
+/// Keeps `signing` as the private key for `usage`, in the store and in
+/// memory.
+pub fn savePrivateKey(m: *Machine, store: *Store, usage: Usage, signing: olm.pk.Signing) !void {
     _ = try privateKeys(m, store);
-    const sealed = seal(cross_signing.seed_length, m.pickle_key, &seed);
+    const sealed = seal(cross_signing.seed_length, m.pickle_key, &signing.key_pair.seed.?);
     try store.putValue(privateKeyName(usage), &sealed);
-    m.trust.private.seeds.set(usage, seed);
+    m.trust.private.set(usage, signing);
     m.trust.generation += 1;
     m.trust.own_generation +%= 1;
 }
@@ -1001,7 +1004,8 @@ pub fn cancelOthers(m: *Machine, store: *Store, v: *const Verification) !void {
 pub fn secretFor(m: *Machine, store: *Store, name: []const u8, out: *[64]u8) !?[]const u8 {
     if (Usage.fromSecretName(name)) |usage| {
         const private = try privateKeys(m, store);
-        const seed = private.seeds.get(usage) orelse return null;
+        var seed = private.seed(usage) orelse return null;
+        defer std.crypto.secureZero(u8, &seed);
         return olm.base64.encode(out, &seed);
     }
     if (std.mem.eql(u8, name, backup.secret_name)) {
@@ -1028,18 +1032,16 @@ pub fn importSecret(m: *Machine, store: *Store, name: []const u8, secret: []cons
     const decoded = canonical_json.decodeBase64(&raw, secret) catch return error.BadSecret;
     if (decoded.len != raw.len) return error.BadSecret;
     if (Usage.fromSecretName(name)) |usage| {
-        var keys: cross_signing.PrivateKeys = .{};
-        keys.seeds.set(usage, raw);
-        defer keys.deinit();
-        const public = keys.publicKey(usage).?;
+        var signing: olm.pk.Signing = .fromSeed(raw);
+        defer signing.deinit();
         const own = (try getIdentity(m, store, m.user_id)) orelse return error.WrongSecret;
         const expected = switch (usage) {
             .master => own.master,
             .self_signing => own.self_signing orelse return error.WrongSecret,
             .user_signing => own.user_signing orelse return error.WrongSecret,
         };
-        if (!std.mem.eql(u8, &public, &expected)) return error.WrongSecret;
-        try savePrivateKey(m, store, usage, raw);
+        if (!std.mem.eql(u8, &signing.publicKey(), &expected)) return error.WrongSecret;
+        try savePrivateKey(m, store, usage, signing);
         return true;
     }
     if (std.mem.eql(u8, name, backup.secret_name)) {
