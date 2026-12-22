@@ -147,7 +147,6 @@ test "two devices of one user verify by emoji, and then trust each other" {
     _ = try a2.sync(.{});
     try expectEqual(UserTrust.verified, try a2.userTrust(alice));
 
-    // Bob sees a2 as alice's identity signed it.
     var b: Client = undefined;
     try s.device(&b, "bob", "builder");
     defer b.deinit();
@@ -222,8 +221,6 @@ test "the private keys a device keeps come back after a restart with their publi
     for (std.enums.values(Usage)) |u| try expectEqual(@as(?[32]u8, public.get(u)), keys.publicKey(u));
     try expectEqual(UserTrust.verified, try a1.userTrust(alice));
 
-    // The self-signing key signs a new device that it verifies, and bob
-    // reads that signature as valid.
     var a2: Client = undefined;
     try s.device(&a2, "alice", "wonderland");
     defer a2.deinit();
@@ -253,7 +250,6 @@ test "a private cross-signing key passes from one device to another only when it
     const master = (try Trust.secretFor(&a1.crypto.?, &a1.store, "m.cross_signing.master", &master_buffer)).?;
     var ssk_buffer: [64]u8 = undefined;
     const ssk = (try Trust.secretFor(&a1.crypto.?, &a1.store, "m.cross_signing.self_signing", &ssk_buffer)).?;
-    // The self-signing key, offered as the master key, is refused.
     try expectError(error.WrongSecret, Trust.importSecret(&a2.crypto.?, &a2.store, "m.cross_signing.master", ssk));
     try expect(!(try Trust.privateKeys(&a2.crypto.?, &a2.store)).has(.master));
     try expect(try Trust.importSecret(&a2.crypto.?, &a2.store, "m.cross_signing.master", master));
@@ -273,8 +269,6 @@ test "a verification of another user in a room marks every device that user cros
     defer b1.deinit();
     try b1.bootstrapCrossSigning(.{});
     const recovery = try b1.enableSecretStorage(.{});
-    // Bob's second device takes the self-signing key from secret storage
-    // and signs itself.
     var b2: Client = undefined;
     try s.device(&b2, "bob", "builder");
     defer b2.deinit();
@@ -296,7 +290,6 @@ test "a verification of another user in a room marks every device that user cros
     try expectEqual(DeviceTrust.verified, try a.deviceTrust(bob, b2.device_id.?));
     try expectEqual(UserTrust.verified, try b1.userTrust(alice));
 
-    // An event carries its sender device's trust.
     _ = try b2.sync(.{});
     _ = try b2.sendText(b2.getRoom(vault_id).?, "from bob's second device", .{});
     _ = try a.sync(.{});
@@ -433,7 +426,6 @@ test "a verification that waits too long ends with m.timeout" {
     const v2 = try a2.requestVerification(alice, .{});
     _ = try a1.sync(.{});
     const v1 = newest(&a1);
-    // Eleven minutes pass on a1 with no answer.
     a1.crypto.?.trust.now_offset_ms = 11 * 60 * 1000;
     _ = try a1.sync(.{});
     try expectEqual(@as(?Verification.CancelCode, .timeout), v1.cancel_code);
@@ -531,14 +523,11 @@ test "a device that signed out reads as unknown, and so does the message it sent
     try expectEqual(DeviceTrust.unverified, try a.deviceTrust(bob, device_id));
     try expectEqual(DeviceTrust.unverified, (try a.eventTrust(vault, index)).?);
 
-    // The server deletes the device and names bob among the users whose
-    // devices changed, which the client asks for again.
     try b.logout();
     _ = try a.sync(.{});
     _ = try a.queryKeys(&.{bob});
     try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, device_id));
     try expectEqual(DeviceTrust.unknown, (try a.eventTrust(vault, index)).?);
-    // A device the client never saw reads the same.
     try expectEqual(DeviceTrust.unknown, try a.deviceTrust(bob, "NEVERSEEN"));
 }
 
@@ -574,7 +563,6 @@ test "a waiting event says why its key is missing, and decrypts or says anew whe
     try expectEqual(matrix.room.Timeline.Encryption.missing_session, vault2.timeline.get(before).encryption);
     try expectEqual(Missing.sent_before_device, vault2.timeline.get(before).missing);
 
-    // The late key decrypts b1's event, and the sync says so.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -818,8 +806,6 @@ test "a sync names each user whose trust, or a device's, changed elsewhere" {
     try expectEqual(UserTrust.unverified, try a2.userTrust(bob));
     _ = try a2.sync(.{});
 
-    // The first device verifies bob, and the second hears of it from its
-    // next sync alone.
     const va = try a1.requestVerification(bob, .{ .room = a1.getRoom(vault_id).? });
     _ = try walk(&a1, va, &b);
     try expectEqual(UserTrust.verified, try a1.userTrust(bob));
@@ -832,7 +818,6 @@ test "a sync names each user whose trust, or a device's, changed elsewhere" {
     changes = try a2.sync(.{});
     try expectEqual(0, changes.identities.len);
 
-    // A new device of alice comes, unverified, and then signs itself.
     var a3: Client = undefined;
     try s.device(&a3, "alice", "wonderland");
     defer a3.deinit();
@@ -844,7 +829,6 @@ test "a sync names each user whose trust, or a device's, changed elsewhere" {
     try expectEqual(DeviceTrust.verified, try a2.deviceTrust(alice, a3.device_id.?));
     try expect(hasTrustChange(changes.identities, alice));
 
-    // Bob's device signs out.
     var device_buffer: [32]u8 = undefined;
     const device_id = try std.mem.print(&device_buffer, "{s}", .{b.device_id.?});
     try b.logout();
@@ -964,7 +948,6 @@ test "a backup that no trusted key signed is refused" {
     defer a2.deinit();
     try a2.openSecretStorage(.{ .recovery_key = recovery.text() });
     try expectError(error.UntrustedBackup, a2.restoreBackup());
-    // Nor does a2 upload to it.
     var b: Client = undefined;
     try s.device(&b, "bob", "builder");
     defer b.deinit();
@@ -1039,10 +1022,8 @@ test "a device that opened secret storage adds its own room keys to the backup, 
         _ = try a2.sync(.{});
         const after = try backupData(s, arena.allocator());
         try expectEqual(@as(usize, 2), after.len);
-        // The key it restored did not go up again.
         try expectEqualStrings(before[0], after[0]);
     }
-    // After a restart, the key of a room it makes goes up too.
     {
         var a2 = try Client.init(gpa, io, options);
         defer a2.deinit();
@@ -1052,7 +1033,6 @@ test "a device that opened secret storage adds its own room keys to the backup, 
         try expectEqual(@as(usize, 3), (try backupData(s, arena.allocator())).len);
     }
 
-    // A device that comes after reads what it sent from the backup.
     var a3: Client = undefined;
     try s.device(&a3, "alice", "wonderland");
     defer a3.deinit();
@@ -1113,8 +1093,8 @@ test "a device that holds the backup key and uses no backup, as one before this 
         var path_buffer: [256]u8 = undefined;
         const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/{s}.db", .{ tmp.sub_path, name }, 0);
         const options: Client.Options = .{ .homeserver = s.hs.url(&s.url_buffer), .pickle_key = "alice", .store_path = path };
-        // The device takes the key, and then forgets the backup's version,
-        // as a device that took the key before this fix never kept it.
+        // The device takes the key and then forgets the backup's version, so
+        // that it holds the key of a backup it does not use.
         {
             var c = try Client.init(gpa, io, options);
             defer c.deinit();
@@ -1175,7 +1155,6 @@ test "the client says which private keys this device holds, whether it backs up,
     try expectEqual(@as(u64, 0), try a1.countUnbackedKeys());
     const recovery = try a1.enableSecretStorage(.{});
 
-    // A new device holds nothing until it opens secret storage.
     var a2: Client = undefined;
     try s.device(&a2, "alice", "wonderland");
     defer a2.deinit();

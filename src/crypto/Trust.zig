@@ -1,31 +1,8 @@
 //! What the device knows and decides of trust: each user's cross-signing
-//! identity and the devices it signed, which devices and users this device
-//! verified, the user's own private cross-signing keys and backup key when
-//! it holds them, and the verifications by emoji under way.
-//!
-//! A device is `verified` when this device verified it by emoji, or when
-//! its user's self-signing key signed it and that user is verified;
-//! `cross_signed` when its user's self-signing key signed it and the user
-//! is not verified; and `unverified` otherwise. A user is verified when
-//! this device verified their master key by emoji, or, for another user,
-//! when this user's own verified identity signed their master key with
-//! its user-signing key; this user's own identity is verified when this
-//! device holds its private master key or verified it by emoji. A master
-//! key unlike the one the device first saw is a change: it is reported,
-//! and trusts nothing until the app accepts it, as matrix-rust-sdk pins a
-//! master key.
-//!
-//! `Machine` hands this the cross-signing keys of every `/keys/query` and
-//! the trust events a sync carries, which wait in `inbox` until the sync
-//! commits, so that a sync that rolls back and comes again moves no flow
-//! twice. The client then hands the inbox to the flows, and sends what
-//! they wrote in `outbox`. Everything the store keeps is a row of `value`:
-//! an identity under `identity:`, a verification under `trust:`, a private
-//! key sealed with the pickle key as libolm seals a pickle.
-//!
-//! Modelled on `std.http.Client` for a type that owns state and takes an
-//! allocator and an `Io`, with `std.hash_map.String` keeping what it
-//! read of the store.
+//! identity, the devices and users this device verified, the user's own
+//! private keys, and the verifications by emoji under way. Trust events wait
+//! in `inbox` until the sync commits, so that a sync that rolls back and comes
+//! again moves no flow twice; the flows write what to send in `outbox`.
 
 const Trust = @This();
 
@@ -394,11 +371,10 @@ fn hasNotice(t: *const Trust, user_id: []const u8) bool {
     return false;
 }
 
-/// Notes how the trust of `user_id` and of each of the user's devices
-/// reads now, before the client asks for the user's keys again, so that
+/// Notes how the trust of `user_id` and of each of the user's devices reads
+/// now, before the client asks for the user's keys again, so that
 /// `noteTrustChanges` can tell whether the answer changed it. The caller
-/// notes a user once: `Machine.markChanged` notes only a user whose list
-/// was current, and puts it out of date.
+/// notes each user once.
 pub fn watchTrust(m: *Machine, store: *Store, user_id: []const u8) !void {
     const gpa = m.gpa;
     const t = &m.trust;
@@ -462,11 +438,10 @@ pub fn reportNotices(t: *Trust, changes: *Changes) void {
 
 // `/keys/query`.
 
-/// Starts reading a `/keys/query` answer in the machine's one pass over
-/// it: `readQuerySection` takes its cross-signing keys and `noteDevice`
-/// its devices, in whichever order the server wrote them, and
-/// `finishQuery` then checks every chain. What they keep points into the
-/// answer and the machine's arena, which outlive `finishQuery`.
+/// Starts reading a `/keys/query` answer: `readQuerySection` takes its
+/// cross-signing keys and `noteDevice` its devices, in either order, and
+/// `finishQuery` checks every chain. What they keep points into the answer
+/// and the machine's arena, which outlive `finishQuery`.
 pub fn beginQuery(t: *Trust) void {
     t.pending.clearRetainingCapacity();
     t.query_devices.clearRetainingCapacity();
@@ -625,10 +600,9 @@ pub fn finishQuery(m: *Machine, store: *Store, arena: Allocator) !void {
 
 // Trust.
 
-/// The trust of the device `device_id` of `user_id`, as the devices and
-/// identities the device knows now say. This device counts as any other:
-/// it is verified once its user's self-signing key signed it and the
-/// user's identity is verified.
+/// The trust of the device `device_id` of `user_id`, as the device knows it
+/// now: `verified` when verified by emoji, or when its user's self-signing
+/// key signed it and the user is verified. This device counts as any other.
 pub fn deviceTrust(m: *Machine, store: *Store, user_id: []const u8, device_id: []const u8) !DeviceTrust {
     const is_this = std.mem.eql(u8, user_id, m.user_id) and std.mem.eql(u8, device_id, m.device_id);
     const ed25519 = if (is_this) m.account.?.identityKeys().ed25519 else key: {
@@ -702,8 +676,10 @@ pub fn acceptIdentity(m: *Machine, store: *Store, user_id: []const u8) !void {
     m.trust.generation += 1;
 }
 
-/// Whether `user_id`, whose identity is `identity`, is verified, checked
-/// once for each change of what it follows from.
+/// Whether `user_id`, whose identity is `identity`, is verified: its master
+/// key verified by emoji, signed by this user's verified user-signing key, or
+/// for this user, held here as a private key. Each user is checked once for
+/// each change of what it follows from.
 pub fn isUserVerified(m: *Machine, store: *Store, user_id: []const u8, identity: *const Identity) ReadError!bool {
     const gpa = m.gpa;
     const t = &m.trust;
@@ -794,11 +770,9 @@ pub fn noteOlmEvent(m: *Machine, sender: []const u8, sender_key: [32]u8, event_t
 }
 
 /// Whether an event of a room dated `ts` is young enough to move a
-/// verification. A flow lives ten minutes at most from its request
-/// (`Verification.checkTimeout`), so an older event moves none. Most
-/// events of a first sync are older, and the client tests each with this
-/// before it calls `noteTimelineEvent`, so that they cost a comparison
-/// each.
+/// verification, which lives ten minutes at most from its request. The
+/// client tests each event with this before `noteTimelineEvent`, so that the
+/// old events of a first sync cost a comparison each.
 pub fn isRecent(t: *const Trust, ts: i64) bool {
     return t.sync_now_ms - ts <= Verification.request_timeout_ms;
 }

@@ -1,18 +1,8 @@
-//! Cross-signing's keys and the chains of signatures they make: a user's
-//! master key signs their self-signing and user-signing keys, the
-//! self-signing key signs each of their devices, and the user-signing key
-//! signs the master keys of the users they verified.
-//!
-//! `Identity` is what the device knows of one user's public keys, as
-//! `/keys/query` gave them and as the store keeps them; `PrivateKeys` holds
-//! the user's own private keys, when this device has them. Both write and
-//! read the key objects of the specification ("Cross-signing" in the
-//! client-server API): `{"keys": {"ed25519:<key>": "<key>"}, "usage":
-//! [...], "user_id": ..., "signatures": ...}`, whose canonical form a
-//! signature covers.
-//!
-//! Modelled on `std.crypto.sign.Ed25519` for keys made from seeds, with the
-//! owner's `olm.pk.Signing` doing the signing as libolm's PK signing does.
+//! Cross-signing keys and the chains they sign, per the client-server API's
+//! "Cross-signing": a user's master key signs their self-signing and
+//! user-signing keys, the self-signing key signs their devices, and the
+//! user-signing key signs the master keys of the users they verified.
+//! `Identity` holds a user's public keys, and `PrivateKeys` the user's own.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -175,14 +165,9 @@ pub fn isSignedBy(valid: *canonical_json.ValidSignatures, gpa: Allocator, object
 }
 
 /// The user's own private cross-signing keys, as far as this device has
-/// them: made here, or taken from secret storage or another device.
-///
-/// Each key is expanded from its seed once, when it comes, and keeps its
-/// public half beside the secret, as `std.crypto.sign.Ed25519.KeyPair`
-/// does: a signature, or a look at the public key, derives nothing again.
-/// The public half is only ever the one `olm.pk.Signing.fromSeed` made,
-/// since a signature under a public key that is not the secret's own
-/// gives the secret away.
+/// them. Each keeps the public half `olm.pk.Signing.fromSeed` made beside the
+/// secret, as `std.crypto.sign.Ed25519.KeyPair` does, since a signature under
+/// a public key that is not the secret's own gives the secret away.
 pub const PrivateKeys = struct {
     signing: std.enums.EnumArray(Usage, ?olm.pk.Signing) = .initFill(null),
 

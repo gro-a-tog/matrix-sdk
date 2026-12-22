@@ -1,23 +1,8 @@
-//! What `Client` does for trust: it makes and uploads cross-signing keys,
-//! asks for others' and decides whom to trust, walks verifications by
-//! emoji over to-device messages or a room, keeps secrets in secret
-//! storage and shares them between the user's verified devices, and keeps
-//! room keys in server-side key backup and restores them.
-//!
-//! The functions take the client and are its methods: `Client` names each
-//! (`pub const bootstrapCrossSigning = trust.bootstrapCrossSigning`), so
-//! that the client file keeps its own requests and this one trust's.
-//! `crypto/Trust.zig` holds the state and decides; this file makes the
-//! requests, as `Client` does for the rest of `Machine`.
-//!
-//! After each sync, `afterSync` hands the trust events the sync carried
-//! to their flows, ends the flows that waited too long, sends what the
-//! flows wrote, answers the user's other devices that ask for a secret,
-//! and backs up the room keys that came. A sync that carries none of
-//! these and leaves no flow running does nothing here.
-//!
-//! Modelled on `Client.zig` itself: each request is written into the
-//! client's buffers, and each change to the store is one transaction.
+//! What `Client` does for trust: cross-signing keys, verification by emoji
+//! over to-device messages or in a room, secrets shared through secret storage
+//! and between the user's verified devices, and server-side key backup. Each
+//! function is a method of `Client`, and `crypto/Trust.zig` holds the state;
+//! `afterSync` does the trust work a sync brought.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -205,10 +190,9 @@ pub const BootstrapOptions = struct {
 };
 
 /// Makes the user's cross-signing keys, uploads them, keeps their private
-/// halves in the store, signs the master key with this device's key and
-/// this device with the self-signing key, and reads the identity back.
-/// The keys replace any the user had, so the user's other devices and
-/// other users see a new identity.
+/// halves in the store, and signs the master key with this device and this
+/// device with the self-signing key. The keys replace any the user had, so
+/// other devices and users see a new identity.
 pub fn bootstrapCrossSigning(client: *Client, options: BootstrapOptions) !void {
     const m = try machine(client);
     const gpa = client.gpa;
@@ -355,10 +339,8 @@ pub fn masterKey(client: *Client, user_id: []const u8) !?[32]u8 {
     return identity.master;
 }
 
-/// What this device holds of its user's private keys, and whether it adds
-/// its room keys to the server's key backup, which decide what it can do
-/// for its user. As matrix-rust-sdk's `CrossSigningStatus`, with the
-/// backup beside it.
+/// What this device holds of its user's private keys, and whether it adds its
+/// room keys to the server's key backup.
 pub const KeyStatus = struct {
     /// The private master key, which signs the user's other keys.
     has_master: bool,
@@ -694,11 +676,9 @@ fn secretRequestKey(request_id: *const [16]u8) [secret_request_prefix.len + 16]u
     return key;
 }
 
-/// Asks the user's other devices for each secret this device lacks: the
-/// private cross-signing keys and the backup key. A verified device that
-/// holds one sends it encrypted. The store keeps the requests, so that an
-/// answer counts in a later run of the program too, as an answer waits
-/// for the other device to sync and often to claim a key of this one.
+/// Asks the user's other devices for each secret this device lacks, which a
+/// verified device that holds it sends encrypted. The store keeps the
+/// requests, so that an answer that comes in a later run counts too.
 pub fn requestSecrets(client: *Client) !void {
     const m = try machine(client);
     const gpa = client.gpa;
@@ -802,10 +782,9 @@ fn receiveSecret(client: *Client, m: *Machine, sender: []const u8, sender_key: [
     if (std.mem.eql(u8, name, backup.secret_name)) _ = try useHeldBackup(client, m);
 }
 
-// Room key requests, as the Client-Server API's module of key sharing has
-// them, with matrix-rust-sdk's rule of whom to ask and to answer: the
-// user's own devices that this device verified, and no one else, so that
-// no key goes to, or comes from, a device that an attacker added.
+// Room key requests, as the client-server API's module of key sharing has
+// them, made of and answered for only the user's own devices that this device
+// verified, so that no key goes to, or comes from, a device an attacker added.
 
 /// Whether the user has another device that this device verified, which a
 /// request for a room key goes to. A list of the user's devices that is
@@ -822,13 +801,10 @@ pub fn hasDeviceToAsk(client: *Client) !bool {
     return false;
 }
 
-/// Asks the user's other verified devices for the room keys of the
-/// sessions that events began to wait for, once for each session, and
-/// tells them to drop the requests whose sessions came. The store keeps
-/// each request until its session comes, so that the answer counts in a
-/// later run of the program too, and a session is asked for only once.
-/// A device with no verified device to ask asks no one, and asks again
-/// for a session when a later event waits for it.
+/// Asks the user's other verified devices once for the room key of each
+/// session that events wait for, and tells them to drop the requests whose
+/// sessions came. The store keeps each request until its session comes, so
+/// that an answer counts in a later run too.
 pub fn sendKeyRequests(client: *Client) !void {
     const m = try machine(client);
     const gpa = client.gpa;
@@ -904,9 +880,8 @@ pub fn sendKeyRequests(client: *Client) !void {
 }
 
 /// Answers a request for a room key from another device of this user that
-/// this device verified, with the session encrypted for that device, when
-/// this device holds it and trusts it. Every other request goes
-/// unanswered.
+/// this device verified, with the session encrypted for that device, when this
+/// device holds and trusts it. Other requests go unanswered.
 fn answerKeyRequest(client: *Client, m: *Machine, sender: []const u8, content: []const u8, arena: Allocator) !void {
     const action = (try json.findString(content, &.{"action"}, arena)) orelse return;
     if (!std.mem.eql(u8, action, "request")) return;
@@ -1034,12 +1009,10 @@ pub const Unlock = union(enum) {
 };
 
 /// Opens the default key of secret storage with a recovery key or a
-/// passphrase, and takes each secret it holds that fits this user's
-/// identity and backup: the private cross-signing keys and the backup
-/// key. A key that does not open it fails with `error.WrongRecoveryKey`.
-/// This device then vouches for itself with the self-signing key, and
-/// adds its own room keys to the server's backup when it took the key of
-/// that backup.
+/// passphrase, takes each secret that fits this user's identity and backup,
+/// signs this device with the self-signing key, and adds its room keys to the
+/// backup whose key it took. A key that does not open it fails with
+/// `error.WrongRecoveryKey`.
 pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
     const m = try machine(client);
     const gpa = client.gpa;
@@ -1136,11 +1109,10 @@ fn putAccountData(client: *Client, user_id: []const u8, event_type: []const u8, 
 
 // Key backup.
 
-/// Makes a new backup version to a new key, signed by this device and,
-/// when the client holds it, the master key, and uses it from now on: the
-/// room keys the device has go to it after the next sync, or at
-/// `uploadBackup`. Keep its key in secret storage with
-/// `enableSecretStorage` afterwards.
+/// Makes a new backup version to a new key, signed by this device and by the
+/// master key when the client holds it, to which the device's room keys go
+/// after the next sync or at `uploadBackup`. Keep its key in secret storage
+/// with `enableSecretStorage` afterwards.
 pub fn enableBackup(client: *Client) ![]const u8 {
     const m = try machine(client);
     const gpa = client.gpa;
@@ -1299,10 +1271,9 @@ const CurrentBackup = struct {
     public_key: [32]u8,
 };
 
-/// Asks the server for its current backup, which must be of the algorithm
-/// the client knows and which this user's keys must vouch for. Fails with
-/// `error.NotFound` when there is none, and with `error.UntrustedBackup`
-/// when the user's keys do not vouch for it.
+/// Asks the server for its current backup, which must be of an algorithm the
+/// client knows. Fails with `error.NotFound` when there is none, and with
+/// `error.UntrustedBackup` when this user's keys do not vouch for it.
 fn readCurrentBackup(client: *Client, m: *Machine, arena: Allocator) !CurrentBackup {
     _ = try client.beginUrl("/_matrix/client/v3/room_keys/version");
     try client.send(.GET, null, .token);
@@ -1353,12 +1324,10 @@ fn useHeldBackup(client: *Client, m: *Machine) !bool {
     return true;
 }
 
-/// Restores every room key of the server's current backup, which this
-/// user's keys must vouch for and whose private key the device must hold,
-/// from secret storage or another device. Events that waited for a key
-/// decrypt, and the rooms they are in are among the changes it returns,
-/// which stay valid until the next sync or restore. The device adds its
-/// own room keys to that backup from then on.
+/// Restores every room key of the server's current backup, whose private key
+/// this device must hold and which this user's keys must vouch for, and adds
+/// the device's own room keys to it from then on. Returns the changes, among
+/// them the rooms whose events decrypted, valid until the next sync or restore.
 pub fn restoreBackup(client: *Client) !*const Changes {
     const m = try machine(client);
     const gpa = client.gpa;
