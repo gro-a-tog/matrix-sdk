@@ -1,25 +1,8 @@
-//! A cache of media on disk: one file for each download or thumbnail,
-//! under a size limit, which drops the files used least recently first.
-//!
-//! The directory is its own index. A file's name is the first half of the
-//! SHA-256 of its request in hex, so a hit opens the file by its name and
-//! reads no list; its time of modification is when it was last used, which
-//! a hit sets. Only a file going in needs to know what the directory holds,
-//! to keep under the limit, so the first one lists the directory and the
-//! cache keeps the list from then on. SQLite holds nothing of it, so that
-//! opening the store costs what it did.
-//!
-//! Each file starts with a header, the magic bytes and the content type the
-//! server gave, and then the bytes it served. A file is written unnamed and
-//! named only once it is whole, as `std.Io.File.Atomic` does, so that a
-//! download that fails leaves nothing, and a reader never sees half a file.
-//!
-//! With no path, the cache keeps nothing, and its unnamed files, which an
-//! encrypted download needs while it checks a hash, go in the working
-//! directory.
-//!
-//! Modelled on `std.Io.Dir` for the operations on a directory and their
-//! errors, and on `std.Io.File.Atomic` for `Pending`.
+//! A cache of media on disk: one file per download or thumbnail, under a
+//! size limit, dropping the files used least recently first. A file's name is
+//! half the SHA-256 of its request in hex and its modification time its last
+//! use, so the directory is its own index. A file is named only once whole,
+//! as `std.Io.File.Atomic` does. With no path the cache keeps nothing.
 
 const Cache = @This();
 
@@ -360,7 +343,6 @@ test "a file goes in whole, comes out with its type, and the oldest goes first" 
         try pending.writer.interface.writeAll(&bytes);
         try pending.writer.interface.flush();
         try std.testing.expectEqual(@as(u64, 100), pending.size());
-        // What was written reads back before it is named.
         var r = try pending.reader(io, &read_buffer);
         try std.testing.expectEqual(@as(u8, @intCast('a' + i)), try r.interface.takeByte());
         try std.testing.expect(try cache.commit(&pending));
@@ -373,7 +355,6 @@ test "a file goes in whole, comes out with its type, and the oldest goes first" 
     try std.testing.expectEqual(@as(u64, 100), hit.size);
     try std.testing.expectEqual(@as(u8, 'c'), try hit.reader.interface.takeByte());
 
-    // A file too big for the cache is not kept.
     var pending: Pending = undefined;
     try cache.begin(&pending, nameOf("big"), "", &buffer);
     try pending.writer.interface.splatByteAll(0, 1000);

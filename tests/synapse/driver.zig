@@ -1,27 +1,11 @@
-//! matrix-sdk against a running Synapse, the server people run, as the
-//! tests in `tests/` drive it against matrix-fake. `run.sh` starts the
-//! server, registers two users for the run and calls this program:
+//! matrix-sdk against a running Synapse. `run.sh` starts the server,
+//! registers two users and calls:
 //!
 //!     matrix-synapse-driver URL ALICE BOB PASSWORD DIR
 //!
-//! where ALICE and BOB are full user ids, such as `@sdk-alice-1:localhost`,
-//! with the password PASSWORD, and DIR is an empty directory for the
-//! stores and media caches of the devices it makes.
-//!
-//! The driver walks through every feature of the library in parts:
-//! sessions, rooms, room information, push rules, encryption, trust and
-//! media, with two users and up to five devices of one. Each part makes
-//! its own devices, prints a line for each step, and stops at its first
-//! failure, so that the next part still runs and one run shows every
-//! fault. A step passes when the server answered as the specification
-//! says within `wait_ms`, and the library logged no warning while it ran.
-//! The driver exits 1 when a step failed.
-//!
-//! Modelled on the `main` of `src/fake/main.zig`, which takes
-//! `std.process.Init`, and on `tests/trust_test.zig`, whose devices it
-//! makes the same way. Where those tests sync a set number of times, as
-//! matrix-fake answers at once, the driver syncs until what it waits for
-//! came, since Synapse may deliver it a little later.
+//! ALICE and BOB are full user ids with the password PASSWORD, and DIR is an
+//! empty directory for the devices' stores. Each part stops at its first
+//! failed step, and the driver exits 1 when any step failed.
 
 const std = @import("std");
 const Io = std.Io;
@@ -36,9 +20,8 @@ const UserTrust = matrix.crypto.Trust.UserTrust;
 
 pub const std_options: std.Options = .{ .logFn = logFn, .log_level = .info };
 
-/// How many warnings and errors the library logged. It is a global, which
-/// the library itself never has, because `std.Options.logFn` takes no
-/// context.
+/// How many warnings and errors the library logged. A global, since
+/// `std.Options.logFn` takes no context.
 var logged: u32 = 0;
 
 fn logFn(comptime level: std.log.Level, comptime scope: @EnumLiteral(), comptime format: []const u8, args: anytype) void {

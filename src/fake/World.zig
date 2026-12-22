@@ -1,13 +1,7 @@
-//! What the fake homeserver knows: its users and their sessions, its rooms
-//! and their events in the order of one stream, receipts, typing, account
-//! data, media, and for end-to-end encryption the keys each device
-//! uploaded and the to-device messages waiting for it. `Homeserver` serves
-//! it, and the fixtures at the end fill it: a small world for the tests and
-//! a big one for the benchmark.
-//!
-//! A stream position orders everything that a sync reports. A sync token is
-//! `s` and a position, and a token that pages back is `t` and the position
-//! of the oldest event the client holds.
+//! What the fake homeserver knows: users, rooms and their events in the
+//! order of one stream, account data, media, and the keys and to-device
+//! messages of encryption. A sync token is `s` and a stream position, and a
+//! token that pages back is `t` and the position of the oldest event held.
 
 const World = @This();
 
@@ -1297,7 +1291,6 @@ pub fn writeMessages(world: *const World, w: *Writer, room: *const Room, from: u
 
 // Fixtures.
 
-/// The content of a member event.
 /// The content of a member event of `user_id` with `membership`, which
 /// carries their profile: that of the world's user, or their localpart
 /// for a user the world does not know.
@@ -1408,14 +1401,12 @@ pub const CreateOptions = struct {
     pub const StateEvent = struct { type: []const u8, state_key: []const u8, content: []const u8 };
 };
 
-/// Makes a room as `/createRoom` does, in the order the specification
-/// gives: the creation, the creator's join, the power levels, the alias,
-/// the preset's rules, `initial_state`, the name and topic, and the
-/// invites. A `trusted_private_chat` gives each invitee the creator's
-/// power: in a room of version 12, by making them creators too, whom the
-/// power levels then leave out. Power levels in `initial_state` take the
-/// place of the usual ones, as Synapse has it. The caller checks that the
-/// alias is free.
+/// Makes a room as `/createRoom` does, in the specification's order: the
+/// creation, the creator's join, the power levels, the alias, the preset's
+/// rules, `initial_state`, the name and topic, and the invites. A
+/// `trusted_private_chat` of room version 12 makes the invitees creators.
+/// Power levels in `initial_state` replace the usual ones, as in Synapse.
+/// The caller checks that the alias is free.
 pub fn createRoomAs(world: *World, creator: []const u8, options: CreateOptions) Allocator.Error!*Room {
     world.created_count += 1;
     var local: [32]u8 = undefined;
@@ -1697,7 +1688,6 @@ test initSmall {
     var scratch: std.ArrayList([]const u8) = .empty;
     defer scratch.deinit(std.testing.allocator);
     try world.writeSync(&out.writer, .{ .session = session, .since = null, .timeline_limit = 20, .lazy_load_members = true }, &scratch);
-    // The response is JSON.
     const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.written(), .{});
     defer parsed.deinit();
     const join_rooms = parsed.value.object.get("rooms").?.object.get("join").?.object;

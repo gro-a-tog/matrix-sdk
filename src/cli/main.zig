@@ -1,5 +1,5 @@
-//! A small Matrix client on the command line. It keeps its session and
-//! rooms in a store file, so each command is one run of the program:
+//! A small Matrix client on the command line. Each command is one run of the
+//! program, with the session and rooms kept in a store file:
 //!
 //!     matrix [--store PATH] [--homeserver URL] [--pickle-key-file PATH] login USER
 //!     matrix [--store PATH] sync [--timeout MS]
@@ -8,28 +8,11 @@
 //!     matrix [--store PATH] send ROOM TEXT
 //!     matrix [--store PATH] logout
 //!
-//! and the commands of trust that `trust.zig` describes: `cross-signing`,
-//! `trust`, `verify`, `secrets` and `backup`.
-//!
-//! `login` reads the password from the terminal, with its echo off, or
-//! from stdin up to the first line feed, as in
-//! `printf '%s\n' "$PASSWORD" | matrix login USER`, and never from the
-//! arguments, where any process on the machine could read it
-//! (`secret.zig`). An old invocation that passes it there fails, saying
-//! so. The passphrase and recovery key of `secrets` come the same way.
-//!
-//! The store is `matrix.db` unless `--store` names another. `rooms` reads
-//! the store alone and sends no request. `timeline` prints the newest
-//! COUNT events of ROOM, 20 by default, from the store and then from the
-//! server.
-//!
-//! With a pickle key, from the file that `--pickle-key-file` names or from
-//! the environment variable `MATRIX_PICKLE_KEY`, the client is a device of
-//! end-to-end encryption: it decrypts encrypted rooms and sends to them
-//! encrypted. Each run must give the key that the store was made with.
-//!
-//! Modelled on the `main` of `matrix-fake`, which takes
-//! `std.process.Init` and writes to a streaming `std.Io.File` writer.
+//! and the trust commands of `trust.zig`. The store is `matrix.db` unless
+//! `--store` names another, and COUNT is 20 by default. `login` reads the
+//! password from the terminal or stdin, never from the arguments. A pickle
+//! key, from `--pickle-key-file` or `MATRIX_PICKLE_KEY`, turns on encryption
+//! and must be the one the store was made with.
 
 const std = @import("std");
 const matrix = @import("matrix");
@@ -171,10 +154,8 @@ fn printEntry(out: *std.Io.Writer, e: matrix.room.Timeline.Entry) !void {
     try out.print("({s})\n", .{e.type});
 }
 
-/// Refuses a secret among the arguments of a command, as an invocation
-/// from before secrets came from the terminal or stdin passes it, and says
-/// how to give it now. `words` are the command and its arguments; `err`
-/// names the secret.
+/// Exits saying how to give the secret that `err` names, which `words`,
+/// the command and its arguments, carried.
 fn refuseSecretArgument(argv0: []const u8, words: []const [:0]const u8, err: anyerror) noreturn {
     const what: []const u8 = switch (err) {
         error.PasswordArgument => "password",

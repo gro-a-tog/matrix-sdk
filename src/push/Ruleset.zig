@@ -1,14 +1,8 @@
-//! A user's push rules, read from the content of `m.push_rules`, with the
-//! server's default rules of the client-server API v1.11 for any it lacks,
-//! in the order the specification evaluates them: override, content,
-//! room, sender and underride. The first rule that applies decides, and an
-//! event that the user sent, or that no rule applies to, does nothing.
-//!
-//! Every string of the rules is copied into the ruleset's arena, so the
-//! ruleset outlives the content it was read from, as `std.json.Parsed`
-//! keeps a parse in an arena that `deinit` frees. Each condition's key is
-//! read once, into a field the event view holds when the default rules ask
-//! for it, or into the steps of a path through the event's JSON.
+//! A user's push rules from `m.push_rules`, with the default rules of the
+//! client-server API v1.11 for any it lacks, in the specification's order:
+//! override, content, room, sender and underride. The first rule that applies
+//! decides. Every string is copied into the ruleset's arena, as
+//! `std.json.Parsed` keeps a parse.
 
 const Ruleset = @This();
 
@@ -27,9 +21,8 @@ room: []const Rule = &.{},
 sender: []const Rule = &.{},
 underride: []const Rule = &.{},
 /// For each event type met, the override and underride rules that may
-/// apply to it, with the conditions on its type decided, so that an event
-/// is checked against only those, and a timeline of thousands of
-/// messages pays for the conditions on `type` once.
+/// apply to it, with their conditions on the type decided, so that a
+/// timeline of thousands of messages pays for those conditions once.
 by_type: [max_types]ByType = undefined,
 by_type_len: usize = 0,
 
@@ -234,10 +227,8 @@ fn findIn(list: []const Rule, id: []const u8) ?usize {
 }
 
 /// What the first rule that applies to `e` decides, or nothing for an
-/// event the user sent or one no rule applies to. `context` is a pointer
-/// to a `push.Context`, or to any type with its fields and its
-/// `allowsNotification`, as `std.sort` takes a context of any type with
-/// the function it calls.
+/// event the user sent or one no rule applies to. `context` points to a
+/// `push.Context`, or to any type with its fields and `allowsNotification`.
 pub fn evaluate(rules: *Ruleset, e: *const Event, context: anytype) Actions {
     const rule = rules.match(e, context) orelse return .{};
     return rule.actions;
@@ -925,7 +916,6 @@ test "the user's rules come between the master rule and the defaults" {
     try testing.expectEqualStrings(".m.rule.contains_user_name", rules.content[1].id);
     const group = testContext(5);
     try expectRule(&rules, "quiet-bots", testEvent(a, "m.room.message", "@newsbot:example.org", null, "{\"body\":\"alice\"}"), &group);
-    // A default rule the user turned off stays off.
     try expectRule(&rules, "!room:example.org", testEvent(a, "m.room.message", "@bob:example.org", null, "{\"msgtype\":\"m.notice\",\"body\":\"x\"}"), &group);
     try expectRule(&rules, "cats", testEvent(a, "m.room.message", "@bob:example.org", null, "{\"body\":\"Catalogue\"}"), &group);
     const room = rules.evaluate(&testEvent(a, "m.room.message", "@carol:example.org", null, "{\"body\":\"x\"}"), &group);
@@ -961,7 +951,6 @@ test eql {
         defer changed.deinit();
         try testing.expect(!none.eql(&changed));
     }
-    // Another user's defaults name another user.
     var bob = try parse(testing.allocator, null, "@bob:example.org");
     defer bob.deinit();
     try testing.expect(!none.eql(&bob));

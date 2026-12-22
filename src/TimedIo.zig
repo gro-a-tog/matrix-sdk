@@ -1,23 +1,8 @@
-//! An `Io` that passes every call to another `Io`, and gives each read and
-//! write of a socket a timeout, which `std.Io.net.Stream` has none of: one
-//! that waits longer ends with `error.ConnectionTimedOut`, as one does when
-//! the system gives up on a peer that stopped answering. The client's
-//! `std.http.Client` works through it, so that a server that never answers
-//! fails the request instead of holding it forever, such as a server on
-//! plain HTTP that reads a TLS handshake as the start of a request line and
-//! waits for its end.
-//!
-//! Modelled on `std.Io.failing`, an `Io` whose table names a function for
-//! each call. Here every one but `operate` passes the call on as it came,
-//! and the table is made at compile time from `std.Io.VTable`, so that it
-//! follows the table as Zig changes it. A read or a write with a timeout
-//! goes through a `std.Io.Batch`, as `std.Io.operateTimeout` does it, and
-//! the batch is cancelled on a timeout, which `operateTimeout` leaves to
-//! the caller, so that nothing stays in flight. `std.Io.Threaded` waits
-//! for it with `poll`, which takes no thread and no allocation.
-//!
-//! A connect has no timeout: `std.Io.Threaded` takes none for one yet, and
-//! the system bounds it.
+//! An `Io` that passes every call to another `Io` and gives each read and
+//! write of a socket a timeout, which `std.Io.net.Stream` lacks, so that a
+//! server that never answers fails the request with `error.ConnectionTimedOut`.
+//! Modelled on `std.Io.failing`; a timed operation goes through a
+//! `std.Io.Batch`, cancelled on timeout. A connect has no timeout.
 
 const std = @import("std");
 const Io = std.Io;
@@ -151,7 +136,6 @@ test TimedIo {
     try testing.expectEqual(error.ConnectionTimedOut, reader.err.?);
     try testing.expect(timed.has_timed_out);
 
-    // What the server sends comes through within the timeout.
     timed.has_timed_out = false;
     const accepted = try server.accept(testing.io);
     defer accepted.close(testing.io);

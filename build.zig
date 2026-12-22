@@ -4,20 +4,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    // std.Build refuses one package configured two ways in one namespace,
-    // and a namespace sees the packages of those above it. The library and
-    // the benchmark build SQLite and olm in different modes, so each takes
-    // them from a namespace of its own.
+    // std.Build refuses one package configured two ways in one namespace. The
+    // library and the benchmark build SQLite and olm in different modes, so each
+    // takes them from a namespace of its own.
     const library = b.createNamespace();
     const bindings = library.dependency("sqlite_bindings", .{ .target = target, .optimize = optimize });
     // SQLite goes into the shared library too, so its objects must not
     // assume where they load.
     bindings.artifact("sqlite3").root_module.pic = true;
-    // The Olm library's Zig API, for end-to-end encryption, from the
-    // checkout beside this one, since build.zig.zon names olm by the path
-    // `../olm`. To build against another checkout, such as a branch of olm
-    // being measured, build a worktree of this repository that sits beside
-    // it: `zig build --fork` replaces only a dependency that has a hash.
+    // Olm's Zig API, from the checkout beside this one (`../olm` in
+    // build.zig.zon). `zig build --fork` replaces only a dependency that has a
+    // hash, so to build against another olm, build a worktree of this one beside it.
     const olm = library.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
 
     const matrix = b.addModule("matrix", .{
@@ -139,9 +136,8 @@ pub fn build(b: *std.Build) void {
     });
     b.step("synapse", "Build the driver of tests/synapse/run.sh into zig-out/bin").dependOn(&b.addInstallArtifact(synapse_driver, .{}).step);
 
-    // The benchmark: the Zig harness and the fake homeserver built fast,
-    // and matrix-rust-sdk's harness built by cargo in bench/rival/target.
-    // No other step depends on this one, so only it builds the rival.
+    // The benchmark: the Zig harness, the fake homeserver, and matrix-rust-sdk's
+    // harness built by cargo in bench/rival/target. Only this step builds the rival.
     const bench_step = b.step("bench", "Build the benchmark's programs into zig-out/bench, and the rival with cargo");
     const bench = b.createNamespace();
     const bench_bindings = bench.dependency("sqlite_bindings", .{ .target = target, .optimize = .fast });

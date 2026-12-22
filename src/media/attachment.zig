@@ -1,8 +1,7 @@
-//! Encrypted attachments, as the client-server API's `EncryptedFile` has
-//! them: a file encrypted with AES-256 in counter mode under a key and an
-//! IV of its own, uploaded as it is, and described in the event by its URI,
-//! its key as a JSON Web Key, its IV, and the SHA-256 hash of what was
-//! uploaded.
+//! Encrypted attachments, the client-server API's `EncryptedFile`: a file
+//! encrypted with AES-256 in counter mode under a key and IV of its own. A
+//! download checks the SHA-256 of the whole ciphertext before it decrypts a
+//! byte. An upload makes its `EncryptedFile` so:
 //!
 //!     var key: attachment.Key = .generate(io);
 //!     var hashed: Io.Writer.Hashed(Sha256) = .initHasher(body, .init(.{}), &.{});
@@ -10,11 +9,6 @@
 //!     _ = try plaintext.streamRemaining(&cipher.writer);
 //!     try cipher.writer.flush();
 //!     const file: attachment.EncryptedFile = .{ .url = uri, .key = key, .sha256 = hashed.hasher.finalResult() };
-//!
-//! A download checks the hash of the whole ciphertext before it decrypts a
-//! byte, so that no plaintext of a file that was changed ever leaves the
-//! library. Counter mode keeps no state beyond its position, so `Cipher`
-//! both encrypts and decrypts.
 
 const std = @import("std");
 const Io = std.Io;
@@ -40,11 +34,9 @@ pub const Key = struct {
     }
 };
 
-/// AES-256 in counter mode, with the whole of the IV as a 128-bit
-/// big-endian counter, applied to a stream in pieces of any length. The
-/// whole blocks of a piece go through the cipher several counters at once,
-/// as `std.crypto.core.modes.ctr` sends them; the keystream left from a
-/// block that a piece ended inside is kept for the next.
+/// AES-256 in counter mode, with the whole IV as a 128-bit big-endian
+/// counter, applied to a stream in pieces of any length. The keystream left
+/// from a block that a piece ended inside is kept for the next.
 pub const Ctr = struct {
     aes: std.crypto.core.aes.AesEncryptCtx(Aes256),
     /// The counter of the next block of keystream.
@@ -88,13 +80,10 @@ pub const Ctr = struct {
     }
 
     /// Applies the keystream to whole blocks, a group of counters at a time
-    /// through the cipher's `xorWide`, as `std.crypto.core.modes.ctrSlice`
-    /// does. It departs from `ctrSlice` in how it makes the counters:
-    /// `ctrSlice` writes each as a 128-bit integer with `std.mem.writeInt`,
-    /// which the compiler turns into byte shifts and moves that cost four
-    /// times what the cipher does, where here each is the counter's two
-    /// halves in the lanes of a vector, added to and byte-swapped there. A
-    /// group whose low half would carry goes a block at a time.
+    /// through the cipher's `xorWide`, as `std.crypto.core.modes.ctrSlice` does.
+    /// Unlike `ctrSlice`, whose `std.mem.writeInt` per counter costs four times
+    /// the cipher, it adds to the counter's two halves in vector lanes. A group
+    /// whose low half would carry goes a block at a time.
     fn applyBlocks(c: *Ctr, dst: []u8, src: []const u8) void {
         const count = @TypeOf(c.aes).block.parallel.optimal_parallel_blocks;
         const wide = 16 * count;
@@ -137,9 +126,8 @@ pub const Ctr = struct {
 };
 
 /// A `Writer` that applies `Ctr` to everything written to it and sends the
-/// result to an underlying `Writer`, modelled on `std.Io.Writer.Hashed`,
-/// which passes on what it hashes. Its buffer is where the bytes are
-/// transformed, so it must not be empty.
+/// result on, modelled on `std.Io.Writer.Hashed`. Its buffer is where the
+/// bytes are transformed, so it must not be empty.
 pub const Cipher = struct {
     out: *Io.Writer,
     ctr: Ctr,
@@ -317,7 +305,6 @@ test Ctr {
         0x2b, 0x09, 0x30, 0xda, 0xa2, 0x3d, 0xe9, 0x4c, 0xe8, 0x70, 0x17, 0xba, 0x2d, 0x84, 0x98, 0x8d,
         0xdf, 0xc9, 0xc5, 0x8d, 0xb6, 0x7a, 0xad, 0xa6, 0x13, 0xc2, 0xdd, 0x08, 0x45, 0x79, 0x41, 0xa6,
     };
-    // Whole, and in pieces of every length that cut blocks.
     for (1..plaintext.len + 1) |piece| {
         var ctr: Ctr = .init(key);
         var out: [plaintext.len]u8 = undefined;

@@ -1,5 +1,6 @@
-//! The Zig side of the benchmark. `bench/rival/src/main.rs` does the same
-//! with matrix-rust-sdk, against the same fake homeserver.
+//! The Zig side of the benchmark; `bench/rival/src/main.rs` does the same
+//! with matrix-rust-sdk against the same fake homeserver, both with
+//! end-to-end encryption on.
 //!
 //!     matrix-bench sync URL STORE       initial sync, incremental sync, paging back
 //!     matrix-bench open STORE           opening from the store left by `sync`
@@ -12,7 +13,7 @@
 //!     matrix-bench rooms URL DIR        an encrypted room made for ten and its first message,
 //!                                       and a join of a room of 1,000 members
 //!
-//! and, as no measure, the steps of `.audit/probes/sdk-media/interop.sh`:
+//! and, as no measure, the steps that the interoperability scripts run:
 //!
 //!     matrix-bench push-defaults USER   the default push rules of USER, as JSON
 //!     matrix-bench push-decisions URL DIR
@@ -21,67 +22,18 @@
 //!                                       alice logs in, keeping her store in DIR
 //!     matrix-bench interop-media URL DIR
 //!                                       alice decrypts bob's picture and sends her own
-//!
-//! and of `.audit/probes/sdk-rooms/interop.sh`:
-//!
 //!     matrix-bench interop-rooms URL DIR
 //!                                       alice, a step for each line on stdin: a room
 //!                                       made and an invite taken, messages, a leave
-//!
-//! and of `.audit/probes/sdk-room-info/interop.sh`:
-//!
 //!     matrix-bench interop-info URL DIR
 //!                                       alice, a step for each line on stdin: a room
 //!                                       made with power levels, an invite taken, and
 //!                                       the inviter, levels and rights read
 //!
-//! Both sides run with end-to-end encryption on, in every mode: the rival
-//! is built with matrix-sdk's `e2e-encryption`, and this side's client has
-//! a pickle key. `e2ee-open` is `open` under the name the run script gives
-//! it for the encrypted world.
-//!
-//! `e2ee` runs against the fake's bench-e2ee world. After logging in, which
-//! uploads the device's keys, it asks the fake to send the device every
-//! room key, as the other members' clients would have. Then it measures
-//! the initial sync of the encrypted rooms with their room keys, paging
-//! back 1,000 encrypted events in the first room, and sending 100 messages
-//! to the second, whose members have 50 devices, key sharing included.
-//!
-//! `trust` runs against the fake's bench-trust world, whose other users
-//! each have a cross-signing identity that signs their devices, and whose
-//! rooms have 20 writers each, so that the room keys come to 1,000. It
-//! measures the first sync as `e2ee` does, now that each device of the
-//! other users comes with a chain of signatures to check. After making
-//! the user's cross-signing keys it measures a backup: a new backup
-//! version, the upload of every room key, and secret storage made to keep
-//! the backup key and the private keys. A second device then logs in and
-//! asks for its own user's keys, and the restore is measured: secret
-//! storage opened with the recovery key, and every room key downloaded,
-//! decrypted and imported. Once each device has synced and so learnt of
-//! the other, the last measure is a verification by emoji between the two,
-//! from the second device's request to both sides' done, each side
-//! syncing in turn and acting as soon as its flow allows.
-//!
-//! `rooms` runs against the fake's bench-rooms world. After logging in
-//! and a first sync, it measures making an encrypted room that invites
-//! ten users and sending its first message, which shares the room's key
-//! with their twenty devices: the members asked for, their devices'
-//! keys queried and one-time keys claimed, twenty Olm messages, and the
-//! message itself. Then it measures joining the public room of 1,000
-//! members by its alias, with the sync that brings the room, as a room
-//! list needs it.
-//!
-//! It prints one line for each measure:
+//! Each measure prints one line, with the user-space instructions of every
+//! thread, the resident memory after it, and the most the process has held:
 //!
 //!     <measure> wall_ns=<n> instructions=<n> rss_kib=<n> hwm_kib=<n> <detail>
-//!
-//! `instructions` counts the user-space instructions of every thread of
-//! the process during the measure. `rss_kib` is the resident memory after
-//! it, and `hwm_kib` the most the process has held so far.
-//!
-//! The counter is opened as `.audit/probes/sheet-speed/time.zig` of zui
-//! opens one, with `inherit` set, so that threads started after it count
-//! too.
 
 const std = @import("std");
 const Io = std.Io;
@@ -404,14 +356,10 @@ const Bench = struct {
         return @intCast(value.integer);
     }
 
-    /// Evaluates the push rules over every event of the first sync, after
-    /// the sync, each room's context made first, as matrix-rust-sdk's
-    /// `Ruleset::get_actions` does for each event of a sync. The rules are
-    /// those of the account data, which the run script sets to the default
-    /// rules in full, as Synapse sends them, so that both sides evaluate
-    /// the same rules. The sync evaluated each event already; this measures
-    /// that work alone, reading each content again, as ruma reads each
-    /// event again.
+    /// Evaluates the push rules over every event of the first sync, each
+    /// room's context made first, as matrix-rust-sdk's `Ruleset::get_actions`
+    /// does. The rules are the defaults in full, which the run script sets, so
+    /// that both sides evaluate the same rules.
     fn evaluatePush(b: Bench, url: []const u8) !void {
         var client = try matrix.Client.init(b.gpa, b.io, .{ .store_path = ":memory:", .homeserver = url, .timeline_limit = 100 });
         defer client.deinit();
@@ -451,12 +399,10 @@ const Bench = struct {
         try b.report("push_evaluate", start, "events={d} notify={d} highlight={d} rooms={d}", .{ events, notify, highlight, rooms.len });
     }
 
-    /// The media cache, and an encrypted attachment: a thumbnail of the
-    /// fake's first picture from the server, the same thumbnail 100 times
-    /// from the cache, each into memory as a program that shows it takes
-    /// it; then 10 MiB from a file, encrypted as it uploads, and fetched,
-    /// checked and decrypted into another file, whose SHA-256 is then
-    /// compared with the first's.
+    /// The media cache and an encrypted attachment: a thumbnail from the
+    /// server, then the same 100 times from the cache, each into memory; then
+    /// 10 MiB from a file, encrypted as it uploads, fetched, checked and
+    /// decrypted into another file, whose SHA-256 must match the first's.
     fn media(b: Bench, url: []const u8, dir: []const u8) !void {
         var path_buffer: [512]u8 = undefined;
         const path = try std.mem.printSentinel(&path_buffer, "{s}/media.db", .{dir}, 0);
@@ -640,23 +586,11 @@ const Bench = struct {
         try b.out.print("alice sent zig.png as {s}\n", .{event_id});
     }
 
-    /// Alice, a step for each line on stdin, beside
-    /// `.audit/probes/sdk-rooms/interop.sh`, which drives bob in
-    /// matrix-rust-sdk and the fake: `create` makes an encrypted room that
-    /// invites bob; `accept ROOM` waits for bob's invite to ROOM and joins
-    /// it; `send TEXT` syncs and sends TEXT to the room; `read TEXT`
-    /// syncs until bob's TEXT decrypted there, printing each message of
-    /// bob's it sees; `leave` leaves the room; `check TEXT` syncs and says
-    /// whether bob's TEXT decrypted; `quit` ends. Each step prints a line
-    /// that starts with "alice" when it is done.
-    /// Alice, a step for each line on stdin, beside
-    /// `.audit/probes/sdk-room-info/interop.sh`, which drives bob through
-    /// `rival interop-info`: `create` makes a room with power levels of
-    /// alice's and invites bob; `accept ROOM` waits for bob's invite to
-    /// ROOM, says who sent it, joins, and reads the room's levels; `levels
-    /// ROOM` syncs and reads them again; `quit` ends. The levels and rights
-    /// come out as `printLevels` writes them, which the rival writes the
-    /// same way.
+    /// Alice, a step for each line on stdin, while the rival's `interop-info`
+    /// drives bob: `create` makes a room with power levels of alice's and
+    /// invites bob; `accept ROOM` waits for bob's invite, says who sent it,
+    /// joins and reads the levels; `levels ROOM` syncs and reads them again;
+    /// `quit` ends.
     fn interopInfo(b: Bench, url: []const u8, dir: []const u8) !void {
         const bob = "@bob:fake.local";
         var path_buffer: [512]u8 = undefined;
@@ -709,9 +643,9 @@ const Bench = struct {
         }
     }
 
-    /// Writes the levels of alice, bob and carol in a room, and what each
-    /// may do there, as `rival interop-info` writes them, for
-    /// `.audit/probes/sdk-room-info/interop.sh` to compare.
+    /// Writes the levels of alice, bob and carol in a room, and what each may
+    /// do there, as `rival interop-info` writes them, so that a script can
+    /// compare the two.
     fn printLevels(b: Bench, who: []const u8, room_id: []const u8, levels: *const matrix.room.PowerLevels) !void {
         const alice = "@alice:fake.local";
         const bob = "@bob:fake.local";
@@ -745,6 +679,13 @@ const Bench = struct {
         try b.out.writeByte('\n');
     }
 
+    /// Alice, a step for each line on stdin, while the rival drives bob:
+    /// `create` makes an encrypted room that invites bob; `accept ROOM` waits
+    /// for bob's invite to ROOM and joins it; `send TEXT` syncs and sends
+    /// TEXT; `read TEXT` syncs until bob's TEXT decrypted, printing each
+    /// message of his it sees; `leave` leaves the room; `check TEXT` syncs and
+    /// says whether bob's TEXT decrypted; `quit` ends. Each step prints a line
+    /// that starts with "alice" when it is done.
     fn interopRooms(b: Bench, url: []const u8, dir: []const u8) !void {
         const bob = "@bob:fake.local";
         var path_buffer: [512]u8 = undefined;

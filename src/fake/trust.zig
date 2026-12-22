@@ -1,20 +1,8 @@
-//! What the fake homeserver keeps and serves of trust: each user's
-//! cross-signing keys and the signatures uploaded for them and for
-//! devices, the global account data that secret storage reads back, and
-//! server-side key backup with its versions and room keys.
-//!
-//! The routes are those of the specification's "Cross-signing", "Secret
-//! storage" and "Server-side key backups": `/keys/device_signing/upload`,
-//! `/keys/signatures/upload`, the cross-signing keys of `/keys/query`,
-//! `/user/{userId}/account_data/{type}`, and `/room_keys/version` and
-//! `/room_keys/keys`. As Synapse does, a signature of another user's
-//! master key shows only to the user who made it, and an upload of new
-//! keys or signatures puts the user among `device_lists.changed`.
-//!
-//! `handle` writes the body of each answer and returns its status, so the
-//! homeserver keeps its own way of responding; it runs under the world's
-//! lock. Modelled on the homeserver's own `handleKeys`, with
-//! `std.json.Value` holding each object a signature is merged into.
+//! What the fake homeserver keeps and serves of trust: cross-signing keys and
+//! signatures, the account data of secret storage, and key backup. As in
+//! Synapse, a signature of another user's master key shows only to its
+//! signer, and an upload of keys puts the user among `device_lists.changed`.
+//! `handle` runs under the world's lock.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

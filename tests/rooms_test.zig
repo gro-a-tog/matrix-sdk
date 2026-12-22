@@ -1,8 +1,7 @@
 //! Joining, leaving, inviting, making and forgetting rooms, and typing,
-//! against the fake homeserver, with up to three clients: each call and the
-//! errors the specification names for it, and how an encrypted room's keys
-//! follow its members as they come and go. Each test starts a fresh world
-//! of `fake.World.initSmall`, with alice, bob and carol.
+//! against the fake homeserver: each call, the errors the specification
+//! names for it, and how an encrypted room's keys follow its members. Each
+//! test starts a fresh world of `fake.World.initSmall`, with alice, bob and carol.
 
 const std = @import("std");
 const matrix = @import("matrix");
@@ -252,7 +251,6 @@ test "accepting an invite, declining one, and leaving" {
     try c.leave(c.getRoom(garden_id).?, null);
     _ = try c.sync(.{});
     try expect(changeOf(&c, garden_id).?.left);
-    // Leaving a room the server does not know is refused.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -294,7 +292,6 @@ test "inviting, and the errors of an invite" {
     try expect(changeOf(&c, garden_id).?.members);
     try expectEqual(Room.Membership.invite, c.getRoom(garden_id).?.members.get(dave).?.membership);
 
-    // Someone not in the room cannot invite to it.
     var d: Client = undefined;
     try s.startClient(&d, "dave", "diver", .{});
     defer d.deinit();
@@ -336,8 +333,6 @@ test "kicking, banning and unbanning, and the errors of each" {
     try expectError(error.Forbidden, b.ban(b.getRoom(garden_id).?, carol, null));
     try expectEqualStrings("join", try s.membershipOf(garden_id, carol, &buffer));
 
-    // Alice kicks carol, whom her client shows out at once, and the sync
-    // brings the member event she sent, with its reason.
     try expect((try a.getPowerLevels(garden)).allows(alice, .{ .kick = carol }));
     try a.kick(garden, carol, "too loud");
     try expectEqual(Room.Membership.leave, garden.members.get(carol).?.membership);
@@ -350,7 +345,6 @@ test "kicking, banning and unbanning, and the errors of each" {
     try expect(std.mem.find(u8, kicked.content, "\"reason\":\"too loud\"") != null);
     _ = try c.sync(.{});
     try expectEqual(Room.Membership.leave, c.getRoom(garden_id).?.membership);
-    // Carol is no longer in the room to kick.
     try expectError(error.Forbidden, a.kick(garden, carol, null));
     try expectEqualStrings("M_FORBIDDEN", a.diagnostics.getErrcode());
 
@@ -375,7 +369,6 @@ test "kicking, banning and unbanning, and the errors of each" {
     try a.unban(garden, carol, null);
     try expectEqual(Room.Membership.leave, garden.members.get(carol).?.membership);
     try expectEqualStrings("leave", try s.membershipOf(garden_id, carol, &buffer));
-    // A user who is not banned is not unbanned.
     try expectError(error.Forbidden, a.unban(garden, carol, null));
     try expectEqualStrings("M_BAD_STATE", a.diagnostics.getErrcode());
 
@@ -398,7 +391,6 @@ test "kicking, banning and unbanning, and the errors of each" {
     try b.ban(b.getRoom(garden_id).?, carol, null);
     try expectError(error.Forbidden, b.unban(b.getRoom(garden_id).?, carol, null));
     try expectEqualStrings("M_FORBIDDEN", b.diagnostics.getErrcode());
-    // An address that is no user id is refused.
     try expectError(error.BadRequest, a.ban(garden, "nobody", null));
     try expectEqualStrings("M_INVALID_PARAM", a.diagnostics.getErrcode());
 }
@@ -447,8 +439,6 @@ test "a kicked or banned member gets no key of what is sent after, though no syn
     s.lastSessionId(room_id, &third);
     try expect(!std.mem.eql(u8, &second, &third));
     try expect(!s.hasToDeviceFor(carol, banned_at));
-    // The room of a ban comes among those left, and carol's own member
-    // event tells the ban.
     _ = try c.sync(.{});
     const out = c.getRoom(room_id).?;
     try expectEqual(Room.Membership.leave, out.membership);
@@ -504,7 +494,6 @@ test "making rooms, and the errors of making one" {
     s.limitNext();
     try expectError(error.RateLimited, c.createRoom(.{}));
     _ = try c.sync(.{});
-    // Only the rooms the server made are there.
     try expectEqual(@as(usize, 7), c.rooms.count());
 }
 
@@ -543,7 +532,6 @@ test "an encrypted room's key goes to whoever is invited or joins, and not to wh
     _ = try b.join(room_id, .{});
     _ = try b.sync(.{});
     try expect(try hasDecrypted(b.getRoom(room_id).?, "sent while bob was invited", arena.allocator()));
-    // Bob follows the devices of the room's members from his join on.
     try expect(b.crypto.?.isTracking(&.{ alice, carol }));
 
     _ = try c.sync(.{});
@@ -652,7 +640,6 @@ test "a direct chat lands in m.direct for both" {
     const room = try a.createRoom(.{ .preset = .trusted_private_chat, .invite = &.{carol}, .is_direct = true });
     const room_id = try gpa.dupe(u8, room.id);
     defer gpa.free(room_id);
-    // Alice's earlier direct chat with bob stays.
     try expect(try isDirectWith(a.account_data.get("m.direct").?, carol, room_id));
     try expect(try isDirectWith(a.account_data.get("m.direct").?, bob, "!chat:fake.local"));
     {
@@ -744,8 +731,6 @@ test "a forgotten room leaves the store and does not come back" {
         try expect(changeOf(&c, garden_id) != null);
         try c.forget(c.getRoom(garden_id).?);
         try expect(c.getRoom(garden_id) == null);
-        // The changes of the sync no longer name it, and the rest stay
-        // where they say.
         for (c.changes.rooms.items, 0..) |change, i| {
             try expect(!std.mem.eql(u8, change.room.id, garden_id));
             try expectEqual(@as(u32, @intCast(i)), change.room.change_index);
@@ -794,7 +779,6 @@ test "a room forgotten before the sync that brings its leave does not come back,
     defer c.deinit();
     _ = try c.sync(.{});
     try expect(c.getRoom(vault_id) == null);
-    // A later leave of a room the user did not forget comes as before.
     try c.leave(c.getRoom(party_id) orelse return error.NoParty, null);
     _ = try c.sync(.{});
     try expectEqual(Room.Membership.leave, c.getRoom(party_id).?.membership);

@@ -1,13 +1,8 @@
-//! Matrix's canonical JSON, the form that a signature covers: object keys
-//! sorted by their code points, no whitespace, and strings with only the
-//! escapes JSON demands, written as the specification's appendix "Signing
-//! JSON" says. Signing and checking a signature both start from it.
-//!
-//! The strings are written by `std.json.Stringify.encodeJsonString` with
-//! its default options, which escape exactly what canonical JSON escapes:
-//! `"`, `\` and the control characters, with the short escapes where they
-//! exist and `\u00xx` in lower case otherwise. The document is read as
-//! `src/json.zig` reads one, with `std.json.Scanner` and no tree.
+//! Matrix's canonical JSON, the form a signature covers: object keys sorted
+//! by code point, no whitespace, and strings with only the escapes JSON
+//! demands, as the specification's appendix "Signing JSON" says.
+//! `std.json.Stringify.encodeJsonString` with its default options escapes
+//! exactly those.
 
 const canonical_json = @This();
 
@@ -64,8 +59,7 @@ fn writeValue(w: *Writer, r: *json.Reader, arena: Allocator, omit: []const []con
                 if (i != 0) try w.writeByte(',');
                 try json.writeString(w, m.key);
                 try w.writeByte(':');
-                // Each value is read again on its own, with room for its
-                // own nesting, as `json.Nesting` keeps documents apart.
+                // Each value is read again as a document of its own, with its own nesting.
                 var nesting: json.Nesting = .{};
                 var inner = nesting.reader(m.value, arena);
                 try writeValue(w, &inner, arena, &.{});
@@ -111,18 +105,12 @@ pub fn verify(object: []const u8, signer: []const u8, key_id: []const u8, public
     try olm.verifyEd25519(public_key, scratch.written(), signature);
 }
 
-/// The signatures that `verify` found valid, so that an object that comes
-/// again byte for byte is not checked again: a `/keys/query` answer brings
-/// the same devices and cross-signing keys each time the client asks for
-/// a user anew, as it does whenever a sync names the user as changed.
-///
-/// Each is kept as a SHA-256 of all that `verify` reads, each part after
-/// its length as `std.Build.Cache.HashHelper.addBytes` adds bytes, so that
-/// any other byte, signer, key name or key is checked in full. Only a
-/// valid signature is kept, so one that failed fails again each time.
-/// Modelled on `std.Build.Cache`, which keys what it knows by a digest of
-/// its inputs, with SHA-256 where it uses SipHash: a server chooses the
-/// objects, and a collision would pass one that no key signed.
+/// The signatures `verify` found valid, so that an object that comes again
+/// byte for byte, as `/keys/query` answers do, is not checked again. Each is
+/// kept as a SHA-256 of all that `verify` reads, each part after its length,
+/// so any other byte, signer, key name or key is checked in full. Only a
+/// valid signature is kept. Modelled on `std.Build.Cache`, with SHA-256 for
+/// its SipHash, since a server chooses the objects.
 pub const ValidSignatures = struct {
     digests: std.hash_map.Auto(Digest, void) = .empty,
 
@@ -270,7 +258,7 @@ test write {
 
 test verify {
     // The specification's test vectors sign with the key whose seed is
-    // SIGNING_KEY_SEED, as the Olm library's own test of them does.
+    // SIGNING_KEY_SEED.
     var seed: [olm.Account.seed_length]u8 = @splat(0);
     _ = try olm.base64.decodeLax(seed[0..32], "YJDBA9Xnr2sVqXD9Vj7XVUnmFZcZrlw8Md7kMW+3XA1");
     var account = olm.Account.generateDeterministic(seed);
@@ -293,7 +281,6 @@ test verify {
 
 test ValidSignatures {
     const gpa = testing.allocator;
-    // The vector of `test verify`.
     var seed: [olm.Account.seed_length]u8 = @splat(0);
     _ = try olm.base64.decodeLax(seed[0..32], "YJDBA9Xnr2sVqXD9Vj7XVUnmFZcZrlw8Md7kMW+3XA1");
     var account = olm.Account.generateDeterministic(seed);
@@ -312,15 +299,12 @@ test ValidSignatures {
     try valid.verify(gpa, object, "domain", "ed25519:1", public_key, arena, &scratch);
     try testing.expectEqual(1, valid.digests.count());
 
-    // The same bytes again pass without a check, which would write their
-    // canonical form.
+    // A repeat passes without a check, which would write to `scratch`.
     scratch.clearRetainingCapacity();
     try scratch.writer.writeAll("untouched");
     try valid.verify(gpa, object, "domain", "ed25519:1", public_key, arena, &scratch);
     try testing.expectEqualStrings("untouched", scratch.written());
 
-    // Another key name, signer, key or byte is checked in full, and what
-    // fails is not kept.
     try testing.expectError(error.MissingSignature, valid.verify(gpa, object, "domain", "ed25519:2", public_key, arena, &scratch));
     try testing.expectError(error.MissingSignature, valid.verify(gpa, object, "other", "ed25519:1", public_key, arena, &scratch));
     // The same characters split otherwise between signer and key name.
@@ -335,7 +319,6 @@ test ValidSignatures {
     try testing.expectError(error.SignatureVerificationFailed, valid.verify(gpa, forged, "domain", "ed25519:1", public_key, arena, &scratch));
     try testing.expectEqual(1, valid.digests.count());
 
-    // A full set forgets what it held before it keeps another.
     var digest: ValidSignatures.Digest = @splat(0);
     while (valid.digests.count() < ValidSignatures.max_count) {
         std.mem.writeInt(u32, digest[0..4], valid.digests.count(), .little);

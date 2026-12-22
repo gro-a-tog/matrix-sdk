@@ -70,15 +70,12 @@ is_loaded: bool = false,
 /// device of every joined member. Syncs keep the list current after.
 has_all_members: bool = false,
 /// Where the room's entry is in the changes of the sync being processed,
-/// or `no_change`. No optional, whose flag would grow every room by eight
-/// bytes, as for `typing_notice_until`; those eight bytes hold
-/// `power_levels`.
+/// or `no_change`. Not an optional, whose flag would grow every room by
+/// eight bytes.
 change_index: u32 = no_change,
 /// When the server's notice that the user types in the room lapses, in
-/// milliseconds of `std.Io.Clock.awake`, or 0 when the client has not said
-/// the user types, or said last that the user stopped. No optional, whose
-/// flag would grow every room by eight bytes for the rooms the user types
-/// in; the awake clock is past 0 from the boot on.
+/// milliseconds of `std.Io.Clock.awake`, or 0 when it is not in force. Not
+/// an optional, for the same eight bytes; the awake clock is past 0 from boot.
 typing_notice_until: i64 = 0,
 /// The Megolm sessions that events of the room wait for, as far as this
 /// client noted them, with the store's rows of the first and the last of
@@ -344,7 +341,6 @@ test setMember {
     try std.testing.expect(try room.setMember(gpa, "@bob:x", "@alice:x", .invite, "Bob", null));
     try std.testing.expectEqualStrings("@alice:x", room.members.get("@bob:x").?.sender.?);
     try std.testing.expect(!try room.setMember(gpa, "@bob:x", "@alice:x", .invite, "Bob", null));
-    // Bob joins by himself.
     try std.testing.expect(try room.setMember(gpa, "@bob:x", "@bob:x", .join, "Bob", null));
     try std.testing.expectEqual(null, room.members.get("@bob:x").?.sender);
     try std.testing.expect(try room.setMember(gpa, "@bob:x", "@mod:x", .ban, null, null));

@@ -1,12 +1,7 @@
-//! Base58 with Bitcoin's alphabet, the form the Matrix specification gives
-//! a recovery key in ("Key representation" under secret storage). No
-//! library on the owner's forge does it, and std has none, so it is here.
-//!
-//! The encoding reads its input as one big-endian number and writes it in
-//! base 58, with one `1` for each leading zero byte; decoding reverses it.
-//! The work grows with the square of the length, which a key of 35 bytes
-//! keeps small. Modelled on `std.base64`: an alphabet, a size bound, and
-//! `encode` and `decode` into a buffer the caller gives.
+//! Base58 with Bitcoin's alphabet, the form of a recovery key in the Matrix
+//! specification (secret storage, "Key representation"). Modelled on
+//! `std.base64`. The input is one big-endian number written in base 58, with
+//! one `1` per leading zero byte; the work is quadratic in the length.
 
 const std = @import("std");
 

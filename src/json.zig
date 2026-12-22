@@ -1,13 +1,7 @@
-//! Reading JSON that is whole in memory, as the client-server API sends
-//! it, with `std.json.Scanner` and no tree in between. A reader walks the
-//! document once and keeps slices of it: the bytes of a string that has no
-//! escapes, and the bytes of a whole value, such as an event or its
-//! content, to store as they came.
-//!
-//! Modelled on how `std/json/static.zig` drives a `Scanner` in
-//! `innerParse`: it peeks at the next token's type where a value may be of
-//! several, takes object keys without a copy when they have no escapes,
-//! and skips what it does not know with `skipValue`.
+//! Reading JSON that is whole in memory with `std.json.Scanner` and no tree
+//! in between. A reader walks the document once and returns slices of it:
+//! the bytes of a string without escapes, or of a whole value to store as it
+//! came. Modelled on how `innerParse` in `std/json/static.zig` drives a `Scanner`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -28,10 +22,8 @@ pub const Reader = struct {
     arena: Allocator,
 
     /// Starts a reader over `input`. `stack` is the scanner's record of
-    /// nesting, which a caller that reads many documents keeps between them
-    /// so that a steady stream of documents allocates nothing, unlike
-    /// `Scanner.initCompleteInput`, which starts each scanner empty. `finish`
-    /// hands the stack back.
+    /// nesting, which a caller keeps between documents so that a steady stream
+    /// of them allocates nothing. `finish` hands it back.
     pub fn init(gpa: Allocator, input: []const u8, stack: std.BitStackUnmanaged, arena: Allocator) Reader {
         var kept = stack;
         kept.bit_len = 0;
@@ -83,9 +75,7 @@ pub const Reader = struct {
     }
 
     /// Returns the next key of the object being read, or null at its end.
-    /// A key with escapes is decoded into the arena. It takes the token
-    /// without a peek, since the scanner allows only a key or the end of
-    /// the object here.
+    /// A key with escapes is decoded into the arena.
     pub fn nextKey(r: *Reader) Error!?[]const u8 {
         const token = try r.next();
         if (token == .object_end) return null;
@@ -121,9 +111,7 @@ pub const Reader = struct {
         return r.finishString(try r.next());
     }
 
-    /// Reads the string that starts with `first`, the token the reader
-    /// took, without peeking again, as `Scanner.nextAllocMax` takes the
-    /// value it peeked at.
+    /// Reads the string that starts with `first`, the token the reader took.
     fn finishString(r: *Reader, first: std.json.Token) Error![]const u8 {
         var decoded: std.ArrayList(u8) = .empty;
         var token = first;
@@ -211,11 +199,9 @@ pub const Reader = struct {
 };
 
 /// Room for the nesting of a small document read while a bigger one is
-/// being read, such as an event's content during a sync. Each reader keeps
-/// its nesting apart, since two scanners that shared one stack would
-/// overwrite each other's. 64 bytes hold 512 levels, and a document nested
-/// deeper fails with `error.OutOfMemory`, which a caller takes as content
-/// it cannot read.
+/// being read, such as an event's content during a sync, since two scanners
+/// that share a stack overwrite each other's. 64 bytes hold 512 levels; a
+/// document nested deeper fails with `error.OutOfMemory`.
 pub const Nesting = struct {
     buffer: [64]u8 = undefined,
 
@@ -226,11 +212,9 @@ pub const Nesting = struct {
         return .init(refusing, input, .{ .bytes = &n.buffer, .bit_len = 0 }, arena);
     }
 
-    /// An allocator that refuses every request, built as
-    /// `Allocator.failing` is but from `Allocator.noRemap` and its kin:
-    /// `std.BitStack` asks to remap the buffer before it asks for new
-    /// bytes, and `failing` takes a remap of memory it never gave for one
-    /// that cannot happen, and reaches `unreachable`.
+    /// An allocator that refuses every request. Unlike `Allocator.failing` it
+    /// refuses a remap as well: `std.BitStack` asks to remap before it asks for
+    /// new bytes, and `failing` reaches `unreachable` on a remap of memory it never gave.
     const refusing: Allocator = .{
         .ptr = undefined,
         .vtable = &.{
@@ -330,8 +314,6 @@ test Nesting {
     var fits: Nesting = .{};
     var r = fits.reader(&deepest, arena.allocator());
     try r.skip();
-    // One level more fails as the reader's callers expect, as content they
-    // cannot read.
     const deeper = "[" ++ deepest ++ "]";
     var full: Nesting = .{};
     var too_deep = full.reader(deeper, arena.allocator());

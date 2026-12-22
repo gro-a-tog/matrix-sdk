@@ -234,7 +234,6 @@ test "a sync waits its long poll on top of the request's timeout" {
     var c: matrix.Client = undefined;
     try s.aliceClient(&c, .{ .request_timeout_ms = 100 });
     defer c.deinit();
-    // The server holds this sync for 300 ms, with nothing to send.
     const changes = try c.sync(.{ .timeout_ms = 300 });
     try expectEqual(@as(usize, 0), changes.rooms.items.len);
 }
@@ -276,7 +275,6 @@ test "a request that the server dropped unanswered goes out again only when the 
     const created = s.createdRooms();
     try std.testing.expectError(error.HttpConnectionClosing, c.createRoom(.{ .name = "dropped" }));
     try expectEqual(created, s.createdRooms());
-    // The next request goes out on a new connection.
     _ = try c.createRoom(.{ .name = "after the drop" });
     try expectEqual(created + 1, s.createdRooms());
 }
@@ -327,8 +325,6 @@ test "a request cancelled as it went out leaves its connection out of the pool" 
         try io.sleep(.fromMilliseconds(1), .awake);
     }
     try io.sleep(.fromMilliseconds(50), .awake);
-    // The writer reports the cancelled write as failed, as the app logged
-    // it of a backup that its sync was making.
     try std.testing.expectError(error.WriteFailed, task.cancel(io));
     {
         _ = s.hs.lock();
@@ -359,7 +355,6 @@ test "login, whoami and logout" {
     defer gpa.free(token);
     try c.logout();
     try expect(!c.isLoggedIn());
-    // The server forgot the token too.
     try c.setSession(alice, "OLD", token);
     try std.testing.expectError(error.Unauthorized, c.whoami());
     try expectEqualStrings("M_UNKNOWN_TOKEN", c.diagnostics.getErrcode());
@@ -382,7 +377,6 @@ test "a login leaves no copy of the password, whether the server takes it or not
     var c = try matrix.Client.init(scanning.allocator(), io, .{ .homeserver = s.url() });
     defer c.deinit();
 
-    // No such user, so the server refuses the password.
     try std.testing.expectError(error.Forbidden, c.login(.{ .user = "lory", .password = dodo_password }));
     try expectEqual(0, scanning.found);
     try expectEqual(0, scanning.countHeld());
@@ -472,7 +466,6 @@ test "an incremental sync reports only the rooms and parts that changed" {
     try expect(!change.what.state and !change.what.receipts and !change.what.joined);
     try expectEqual(@as(u32, 1), change.new_events);
 
-    // A sync with nothing new reports nothing.
     const quiet = try c.sync(.{});
     try expectEqual(@as(usize, 0), quiet.rooms.items.len);
 }
@@ -513,7 +506,6 @@ test "a sync interrupted and resumed from its token loses and repeats nothing" {
     s.hs.drop_next_sync = true;
     s.hs.unlock();
     if (c.sync(.{})) |_| return error.TestExpectedError else |_| {}
-    // The failed sync moved nothing.
     try expectEqualStrings(token, c.next_batch.items);
     const garden = c.getRoom(garden_id).?;
     const before = garden.timeline.len();
@@ -550,7 +542,6 @@ test "a restart opens from the store before the first sync, and resumes from the
 
     var c = try matrix.Client.init(gpa, io, .{ .store_path = path });
     defer c.deinit();
-    // Everything is there before any request.
     try expect(c.isLoggedIn());
     try expectEqualStrings(s.url(), c.homeserver.?);
     try expectEqual(@as(usize, 4), c.rooms.count());
@@ -563,14 +554,12 @@ test "a restart opens from the store before the first sync, and resumes from the
     try expectEqual(@as(usize, 0), garden.timeline.len());
     try expect(garden.receipts.get(bob) != null);
     try expect(garden.members.get(bob) != null);
-    // The timeline comes from the store, with no request.
     const syncs = s.hs.sync_count;
     const page = try c.paginateBack(garden, 10);
     try expectEqual(@as(usize, 10), page.count);
     try expectEqual(@as(usize, 10), garden.timeline.len());
     try expectEqual(syncs, s.hs.sync_count);
 
-    // The first sync starts from the stored token and brings only what is new.
     const changes = try c.sync(.{});
     try expectEqual(@as(?u64, try std.fmt.parseInt(u64, token[1..], 10)), s.hs.last_since);
     try expect(!changes.is_initial);
@@ -714,7 +703,6 @@ test "paging back fills the timeline from the server and keeps it in the store" 
         try expect(entry.origin_server_ts > previous);
         previous = entry.origin_server_ts;
     }
-    // Paging back again finds the room's start in the store.
     const again = try c.paginateBack(garden, 10);
     try expectEqual(@as(usize, 0), again.count);
     try expect(again.is_start);
@@ -859,11 +847,9 @@ test "two clients in an encrypted room decrypt each other's messages" {
     _ = try a.sync(.{});
     const vault = a.getRoom(vault_id).?;
     try expectEqualStrings("hello alice", try lastDecryptedBody(vault, arena.allocator()));
-    // Alice's own message came back encrypted and decrypted too.
     const own = vault.timeline.get(vault.timeline.len() - 2);
     try expectEqual(matrix.room.Timeline.Encryption.decrypted, own.encryption);
     try expectEqualStrings("hello bob", (try matrix.json.findString(own.content, &.{"body"}, arena.allocator())).?);
-    // The server saw only ciphertext.
     const world = s.hs.lock();
     defer s.hs.unlock();
     for (world.findRoom(vault_id).?.events.items) |e| {
@@ -913,7 +899,6 @@ test "an event whose room key comes later decrypts when the key comes" {
         }
     }
     const changes = try b.sync(.{});
-    // The key's coming is a change of the vault only, with no new event.
     try expectEqual(@as(usize, 1), changes.rooms.items.len);
     const change = changes.get(vault).?;
     try expect(change.what.decrypted and !change.what.timeline);
@@ -961,7 +946,6 @@ test "a restart keeps every session" {
     var b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
     defer b.deinit();
     try expect(a.identityKeys() != null);
-    // What decrypted before the restart opens decrypted from the store.
     const vault = b.getRoom(vault_id).?;
     _ = try b.paginateBack(vault, 1);
     try expectEqualStrings("before the restart", try lastDecryptedBody(vault, arena.allocator()));
@@ -1105,7 +1089,6 @@ test "a member who leaves gets no key to the next session" {
     try expect(!std.mem.eql(u8, &first, &second));
     _ = try b.sync(.{});
     try expectEqualStrings("just the two of us", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
-    // Nothing went to carol's device after she left.
     const world = s.hs.lock();
     defer s.hs.unlock();
     for (world.to_device.items) |m| {
@@ -1230,7 +1213,6 @@ test "a room key whose claimed signing key is not its device's is refused" {
     defer s.stop();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    // A device of bob's that the test drives, and its session in the vault.
     var bots: fake.Bots = .init(gpa);
     defer bots.deinit();
     var writing = writing: {
@@ -1296,8 +1278,6 @@ test "a wedged Olm session mends through m.dummy, at most once an hour" {
     try expectEqualStrings("one", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
     try expectEqual(@as(usize, 0), countToDevice(s, bob));
 
-    // Bob's device loses its session with alice's, and the next key comes
-    // over it.
     try loseOlmSessions(&b, &is_open, bob_path, "bob");
     _ = try a.sendText(a.getRoom(vault_id).?, "two", .{});
     _ = try b.sync(.{});
@@ -1313,7 +1293,6 @@ test "a wedged Olm session mends through m.dummy, at most once an hour" {
         try expect(std.mem.find(u8, m.json, "\"type\":\"m.room.encrypted\"") != null);
     }
 
-    // Alice's device takes the new session, and the next key comes over it.
     _ = try a.sync(.{});
     _ = try a.sendText(a.getRoom(vault_id).?, "three", .{});
     _ = try b.sync(.{});
@@ -1396,7 +1375,6 @@ test "after a sync whose transaction failed, the client decrypts again" {
     _ = try b.sync(.{});
     try expectEqualStrings("first", try lastDecryptedBody(b.getRoom(vault_id).?, arena.allocator()));
 
-    // After a restart, the session from the store decrypts the next message.
     b.deinit();
     is_open = false;
     b = try matrix.Client.init(gpa, io, .{ .store_path = bob_path, .pickle_key = "bob" });
@@ -1449,7 +1427,6 @@ test "a sync of 500 encrypted messages decrypts them in batches, and refuses the
     defer bots.deinit();
     var writing = try startBot(s, &bots, false);
     defer writing.deinit(gpa);
-    // One sync brings all 500.
     var a = try s.client(.{ .pickle_key = "alice", .timeline_limit = 1000 });
     defer a.deinit();
     try a.login(.{ .user = "alice", .password = "wonderland" });
@@ -1485,8 +1462,6 @@ test "a sync of 500 encrypted messages decrypts them in batches, and refuses the
             try expectEqualStrings("m.room.encrypted", entry.type);
             continue;
         }
-        // The rest decrypted, each to its own body, in order, and name
-        // the device, whose keys the client asked for after the sync.
         try expectEqual(matrix.room.Timeline.Encryption.decrypted, entry.encryption);
         const body = (try matrix.json.findString(entry.content, &.{"body"}, arena.allocator())).?;
         try expectEqualStrings(try std.mem.print(&buffer, "message {d}", .{i}), body);
@@ -1495,7 +1470,6 @@ test "a sync of 500 encrypted messages decrypts them in batches, and refuses the
     const change = changes.get(vault).?;
     try expect(change.what.checked);
     try expectEqual(@as(u32, count - 1), change.checked_events);
-    // The messages went through full batches.
     try expect(a.crypto.?.batch.items.capacity >= matrix.crypto.Machine.Batch.max_items);
 }
 
@@ -1526,7 +1500,6 @@ test "a room key from a device not known yet names the device once its keys come
         try expectEqual(null, vault.timeline.get(i).sender_device);
     }
 
-    // The device's keys reach the server, and its list's change the sync.
     try showKeys(s, bob);
     const changes = try a.sync(.{});
     for (vault.timeline.len() - 3..vault.timeline.len()) |i| {
@@ -1536,7 +1509,6 @@ test "a room key from a device not known yet names the device once its keys come
     try expect(change.what.checked and !change.what.timeline);
     try expectEqual(@as(u32, 3), change.checked_events);
 
-    // The store has the device too.
     a.deinit();
     is_open = false;
     a = try matrix.Client.init(gpa, io, .{ .store_path = alice_path, .pickle_key = "alice" });
@@ -1584,7 +1556,6 @@ test "a room key whose claim the device's keys contradict when they come is refu
         try expectEqual(null, entry.sender_device);
     }
 
-    // The session's next message fails as well.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -1595,7 +1566,6 @@ test "a room key whose claim the device's keys contradict when they come is refu
     _ = try a.sync(.{});
     try expectEqual(matrix.room.Timeline.Failure.mismatched, vault.timeline.last().?.failure);
 
-    // And so do the events the store holds, after a restart.
     a.deinit();
     is_open = false;
     a = try matrix.Client.init(gpa, io, .{ .store_path = alice_path, .pickle_key = "alice" });
@@ -1651,7 +1621,6 @@ test "a late room key for a room whose timeline is not in memory raises decrypte
     try expect(change.what.decrypted);
     try expectEqual(@as(u32, 1), change.decrypted_events);
     try expectEqual(@as(usize, 0), vault.timeline.len());
-    // The event the store holds has decrypted.
     _ = try b.paginateBack(vault, 10);
     try expectEqualStrings("while you were out", try lastDecryptedBody(vault, arena.allocator()));
 }
@@ -1708,17 +1677,14 @@ test "a download, a thumbnail, and a download the cache serves" {
     _ = try c.downloadThumbnail("mxc://fake.local/rose", .{ .width = 32, .height = 32 }, &out.writer);
     try expectEqual(@as(u32, 3), mediaRequests(s));
 
-    // Into a caller's buffer of the right size, from the cache.
     var buffer: [19]u8 = undefined;
     var fixed: std.Io.Writer = .fixed(&buffer);
     _ = try c.download("mxc://fake.local/rose", &fixed);
     try expectEqualStrings("\x89PNG\r\n\x1a\nrose pixels", fixed.buffered());
-    // A buffer too small fails.
     var tiny: [4]u8 = undefined;
     var tiny_writer: std.Io.Writer = .fixed(&tiny);
     try std.testing.expectError(error.WriteFailed, c.download("mxc://fake.local/rose", &tiny_writer));
 
-    // A client that opens the same cache later finds the files there.
     var later = try s.client(.{ .media_cache_path = try cachePath(&tmp, "alice", &path_buffer) });
     defer later.deinit();
     try later.login(.{ .user = "alice", .password = "wonderland" });
@@ -1754,7 +1720,6 @@ test "a cache past its limit drops the file used longest ago" {
     try expect((try c.download("mxc://fake.local/three", &sink.writer)).is_cached);
     try expect(!(try c.download("mxc://fake.local/two", &sink.writer)).is_cached);
     try expectEqual(@as(u32, 4), mediaRequests(s));
-    // A file larger than the whole cache streams through and is not kept.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -1849,7 +1814,6 @@ test "an upload of each kind of file message" {
             try expectEqual(@as(?u64, 1500), try matrix.json.findInt(u64, entry.content, &.{ "info", "duration" }, a));
         }
     }
-    // A reader shorter than the size it claims fails the upload.
     var short: std.Io.Reader = .fixed("abc");
     try std.testing.expectError(error.EndOfStream, c.upload(&short, 10, .{}));
 }
@@ -1893,10 +1857,8 @@ test "an upload tells its context how far it went, from the bytes that left for 
     defer c.deinit();
     var file: [301_000]u8 = undefined;
     for (&file, 0..) |*byte, i| byte.* = @truncate((i *% 2654435761) >> 11);
-    // The file comes in pieces, as a file on disk is read, smaller than
-    // the buffer of the request's body. The first count is of more than
-    // one piece, since the buffer held the first few until it passed them
-    // on together.
+    // The file comes in pieces smaller than the request body's buffer, so the
+    // first count is of more than one piece.
     const piece = 5000;
     const pieces = [_]std.testing.Reader.Call{.{ .buffer = &file }};
     var no_buffer: [0]u8 = undefined;
@@ -1992,7 +1954,6 @@ test "an encrypted attachment that one client sends, another reads" {
     defer out.deinit();
     try expect(!(try b.downloadEncrypted(&file, &out.writer)).is_cached);
     try std.testing.expectEqualSlices(u8, &picture, out.written());
-    // The second time, from the cache, checked again.
     out.clearRetainingCapacity();
     try expect((try b.downloadEncrypted(&file, &out.writer)).is_cached);
     try std.testing.expectEqualSlices(u8, &picture, out.written());
@@ -2000,7 +1961,6 @@ test "an encrypted attachment that one client sends, another reads" {
     out.clearRetainingCapacity();
     _ = try b.downloadEncrypted(&thumbnail, &out.writer);
     try expectEqualStrings("a small picture", out.written());
-    // The same through the message, which names its files.
     const vault = b.getRoom(vault_id).?;
     out.clearRetainingCapacity();
     // The server holds only ciphertext, so the type is the message's.
@@ -2011,7 +1971,6 @@ test "an encrypted attachment that one client sends, another reads" {
     try std.testing.expectEqualSlices(u8, &picture, out.written());
     try std.testing.expectError(error.NotFound, b.downloadEventMedia(vault, 0, null, &out.writer));
 
-    // The server holds only ciphertext, and no name or type.
     const world = s.hs.lock();
     defer s.hs.unlock();
     const id = file.url["mxc://fake.local/".len..];
@@ -2042,7 +2001,6 @@ test "an attachment whose hash does not match is refused, and no plaintext comes
     var file = uploaded;
     file.url = try std.mem.print(&url_buffer, "{s}", .{uploaded.url});
 
-    // A server that changed one byte.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -2058,7 +2016,6 @@ test "an attachment whose hash does not match is refused, and no plaintext comes
     try expectEqual(@as(u32, 2), mediaRequests(s));
     try expectEqual(@as(usize, 0), out.written().len);
 
-    // A cached file changed on disk is refused too.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -2155,7 +2112,6 @@ test "each default rule decides the events of a sync, and each room counts them"
     var ids: [cases.len][64]u8 = undefined;
     var id_slices: [cases.len][]const u8 = undefined;
     for (cases, 0..) |case, i| id_slices[i] = try addEvent(s, case.room, case.event, &ids[i]);
-    // After alice's own event, bob says her name once more.
     var last_id: [64]u8 = undefined;
     _ = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"alice?\"}" }, &last_id);
     _ = try c.sync(.{});
@@ -2180,10 +2136,8 @@ test "each default rule decides the events of a sync, and each room counts them"
     const garden = c.getRoom(garden_id).?;
     try expectEqual(@as(u32, 1), garden.push_notification_count);
     try expectEqual(@as(u32, 1), garden.push_highlight_count);
-    // Beside the server's own counts.
     try expectEqual(@as(u32, 4), garden.notification_count);
 
-    // A read receipt of alice's for the newest event clears the count.
     _ = try c.sendReadReceipt(chat, chat.timeline.last().?.id);
     _ = try c.sync(.{});
     try expectEqual(@as(u32, 0), chat.push_notification_count);
@@ -2198,11 +2152,8 @@ test "a room rule, a sender rule, and rules the user changes" {
     defer c.deinit();
     var id: [64]u8 = undefined;
 
-    // A room rule that silences the garden.
     try c.setPushRule(.room, garden_id, "{\"actions\":[]}", .{});
-    // A sender rule that rings for carol.
     try c.setPushRule(.sender, carol, "{\"actions\":[\"notify\",{\"set_tweak\":\"sound\",\"value\":\"ring\"}]}", .{});
-    // A content rule of the user's: "pizza" highlights.
     try c.setPushRule(.content, "pizza", "{\"pattern\":\"pizza\",\"actions\":[\"notify\",{\"set_tweak\":\"highlight\"}]}", .{});
     _ = try c.sync(.{});
     const quiet = try addEvent(s, garden_id, .{ .type = "m.room.message", .sender = bob, .content = "{\"msgtype\":\"m.text\",\"body\":\"shh\"}" }, &id);
@@ -2212,7 +2163,6 @@ test "a room rule, a sender rule, and rules the user changes" {
     const ring = try addEvent(s, party_id, .{ .type = "m.room.message", .sender = carol, .content = "{\"msgtype\":\"m.text\",\"body\":\"come over\"}" }, &id2);
     _ = ring;
     var id3: [64]u8 = undefined;
-    // Carol in the chat, which alice is in, rings.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -2225,8 +2175,6 @@ test "a room rule, a sender rule, and rules the user changes" {
     try expectDecision(.{ .notify = true, .sound = "ring" }, try actionsOf(&c, chat_id, rings));
     try expectDecision(.{ .notify = true, .highlight = true }, try actionsOf(&c, chat_id, pizza));
 
-    // The user changes the pizza rule's actions, then turns it off, then
-    // removes it, and each change decides the next event.
     try c.setPushRuleActions(.content, "pizza", "[\"notify\",{\"set_tweak\":\"sound\",\"value\":\"chime\"}]");
     _ = try c.sync(.{});
     var id5: [64]u8 = undefined;
@@ -2249,7 +2197,6 @@ test "a room rule, a sender rule, and rules the user changes" {
     try expectDecision(.{ .notify = true }, try actionsOf(&c, garden_id, back));
     try std.testing.expectError(error.NotFound, c.deletePushRule(.content, "pizza"));
 
-    // A default rule the user turned off, as the server sends it.
     {
         const world = s.hs.lock();
         defer s.hs.unlock();
@@ -2283,7 +2230,6 @@ test "an event that decrypts to a mention highlights" {
     _ = try a.sync(.{});
     const n = vault.timeline.len();
     try expectEqual(matrix.room.Timeline.Encryption.decrypted, vault.timeline.get(n - 1).encryption);
-    // A mention by `m.mentions`, and by the display name in the body.
     try expectDecision(.{ .notify = true, .highlight = true, .sound = "default" }, try a.pushActions(vault, n - 3));
     try expectDecision(.{ .notify = true, .highlight = true, .sound = "default" }, try a.pushActions(vault, n - 2));
     // The rest is a message in a room of two, as it decrypted to, not as

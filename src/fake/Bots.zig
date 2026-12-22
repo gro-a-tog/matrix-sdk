@@ -1,16 +1,7 @@
-//! The other users' devices in the encrypted benchmark world, with real
-//! Olm accounts. Each device uploads signed device keys, one-time keys and
-//! a fallback key into the world, as a client would, and the members who
-//! write in a room encrypt its events with a Megolm session each. Once the
-//! benchmark's own device has uploaded its keys, `shareRoomKeys` sends it
-//! every room key over Olm, as the writers' clients would have when they
-//! first wrote in the room.
-//!
-//! Of each Megolm session it keeps only the key at index 0, which decrypts
-//! every event of the session.
-//!
-//! The ids of users, devices and rooms here are made by `fillWorld` and
-//! need no escaping in JSON, so they are written as they are.
+//! The other users' devices in the encrypted benchmark world, with real Olm
+//! accounts that upload their keys, and writers that encrypt each room's
+//! events with a Megolm session of their own. Of each session only the key at
+//! index 0 is kept, which decrypts all of it. The ids need no escaping in JSON.
 
 const Bots = @This();
 
@@ -336,11 +327,9 @@ fn writeBase64(w: *Writer, bytes: []const u8) Writer.Error!void {
 
 // Cross-signing.
 
-/// Gives each user who has a device here a cross-signing identity, as
-/// their clients would have made: a master key, a self-signing key and a
-/// user-signing key, each of the last two signed by the master key, and
-/// each of the user's devices signed by the self-signing key. The keys go
-/// into the world's `trust` state, which `/keys/query` reads.
+/// Gives each user who has a device here a cross-signing identity: a master
+/// key, and self-signing and user-signing keys it signs, with each device
+/// signed by the self-signing key, in the world's `trust` state.
 pub fn crossSign(bots: *Bots, world: *World, io: Io) !void {
     const gpa = bots.gpa;
     const keep = world.arena.allocator();
@@ -463,11 +452,9 @@ fn writeSentence(random: std.Random, w: *Writer) Writer.Error!void {
 }
 
 /// Fills `world` with the encrypted benchmark: alice, whose password is
-/// "wonderland", in `rooms` encrypted rooms whose every message is
-/// encrypted by its writers' devices, and the devices of `users` other
-/// users with their keys uploaded. Most messages are text, and the rest
-/// formatted text, replies, edits, images and reactions, as in the plain
-/// benchmark's world.
+/// "wonderland", in `rooms` encrypted rooms whose messages their writers'
+/// devices encrypt, and the devices of `users` other users with their keys
+/// uploaded. The kinds of message mix as in the plain benchmark's world.
 pub fn fillWorld(bots: *Bots, world: *World, io: Io, options: Options) !void {
     const gpa = bots.gpa;
     var prng: std.Random.DefaultPrng = .init(options.seed);
@@ -645,7 +632,6 @@ test fillWorld {
     try testing.expectEqual(6, bots.room_keys.items.len);
     try testing.expectEqual(8, bots.devices.items.len);
 
-    // A device of alice's that has uploaded keys gets each room key.
     const alice = world.users.items[0].id;
     var account: olm.Account = .generate(testing.io);
     defer account.deinit();

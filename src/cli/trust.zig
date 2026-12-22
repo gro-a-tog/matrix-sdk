@@ -1,6 +1,4 @@
-//! The command-line client's commands of trust: cross-signing, the trust
-//! of users and devices, verification by emoji, secret storage and key
-//! backup.
+//! The command-line client's trust commands:
 //!
 //!     matrix cross-signing [--password]
 //!     matrix trust USER
@@ -10,29 +8,9 @@
 //!     matrix secrets open [--passphrase]
 //!     matrix backup enable | upload | restore
 //!
-//! `cross-signing` makes the user's cross-signing keys, with the password
-//! for a server that asks for it, which `--password` reads from the
-//! terminal or stdin, as `login` does (`secret.zig`). `secrets enable`
-//! makes secret storage and prints its recovery key, and with
-//! `--passphrase` reads a passphrase that opens it too. `secrets open`
-//! reads the recovery key, or with `--passphrase` the passphrase, and
-//! opens it. Each secret comes from the terminal or stdin, as in
-//! `printf '%s\n' "$RECOVERY_KEY" | matrix secrets open`, and never from
-//! the arguments, where any process on the machine could read it; an old
-//! invocation that passes it there fails, saying so. `trust` asks the
-//! server for the user's keys and prints the user's trust, master key and
-//! devices. `verify`
-//! asks USER to verify by emoji, one device or every device, or in ROOM;
-//! with `--wait` it waits for another device's request and accepts it.
-//! Either way it prints the seven emoji and the decimal form once both
-//! keys are known, and reads a line from stdin: `yes` confirms that the
-//! other device shows the same, and anything else says it does not. A
-//! verification lives in memory, so `verify` runs the whole of it in one
-//! run of the program, syncing until it ends or two minutes pass.
-//!
-//! Modelled on `main.zig` beside it, whose `run` takes the client and the
-//! writer, and reading stdin as `std.Io.File.stdin().readerStreaming` and
-//! `std.Io.Reader.takeDelimiter` give it.
+//! Secrets come from the terminal or stdin, as for `login`. `verify` prints
+//! the emoji and reads a line from stdin, where `yes` confirms; it runs the
+//! whole verification in one run, syncing for up to two minutes.
 
 const std = @import("std");
 const matrix = @import("matrix");
@@ -43,9 +21,8 @@ const secret = @import("secret.zig");
 pub const Command = enum { @"cross-signing", trust, verify, secrets, backup };
 
 /// `secrets enable [--passphrase]` and `secrets open [--passphrase]`. A
-/// secret where an invocation from before passed it among the arguments
-/// fails with the error that names it, `PassphraseArgument` or
-/// `RecoveryKeyArgument`, for `main` to say how to give it now.
+/// secret among the arguments fails with `PassphraseArgument` or
+/// `RecoveryKeyArgument`.
 fn secrets(client: *Client, args: []const [:0]const u8, out: *std.Io.Writer) !void {
     if (args.len == 0 or args.len > 3) return error.Usage;
     const is_enable = std.mem.eql(u8, args[0], "enable");
@@ -221,8 +198,8 @@ fn verify(client: *Client, args: []const [:0]const u8, out: *std.Io.Writer) !voi
     }
 }
 
-/// Prints the seven emoji with their names and the decimal form, in the
-/// form the rival's interop prints them, so that a script compares them.
+/// Prints the seven emoji with their names and the decimal form, as
+/// matrix-rust-sdk's interop harness prints them, so a script can compare them.
 fn printSas(v: *const Verification, out: *std.Io.Writer) !void {
     try out.writeAll("emoji:");
     for (v.emoji().?) |e| try out.print(" {s} ({s})", .{ e.symbol, e.description });

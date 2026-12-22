@@ -1,21 +1,8 @@
 //! The events of one room that the client holds in memory, oldest first:
-//! those the syncs brought, those paged back, and the messages this client
-//! is sending, until the server echoes them.
-//!
-//! An encrypted event keeps its bytes as they came, and when it decrypts,
-//! what it decrypted to goes beside them, with its `type` and `content`
-//! pointing there, so that an app reads it as it reads any event. It also
-//! keeps the device it came from, when the client knows it, and why it
-//! does not decrypt, when it does not.
-//!
-//! Each event's bytes go once into one buffer, and an `Item` holds where
-//! its fields are in that buffer, so that a timeline of thousands of events
-//! makes two allocations and grows them, as `std.MultiArrayList` keeps its
-//! columns in one allocation. The few devices a room's events come from go
-//! into the buffer once each, and an item names its device by its place in
-//! `devices`, as `std.zig.Ast` names a node by its index, so that a device
-//! learnt after the event decrypted costs the item no copy. The sounds the
-//! push rules name are kept the same way, in `sounds`.
+//! those synced, those paged back, and this client's messages until the
+//! server echoes them. Each event's bytes go once into one buffer, and an
+//! `Item` holds spans of it, as `std.MultiArrayList` keeps its columns in one
+//! allocation. A decrypted event's `type` and `content` point at its plaintext.
 
 const Timeline = @This();
 
@@ -45,9 +32,8 @@ pub const Span = struct {
     start: u32 = 0,
     len: u32 = 0,
 
-    /// No field at all, which an empty one is not: the state key of an
-    /// event that is not state. No range of `bytes` starts there, as
-    /// `std.zig.Ast` keeps `none` among a node's indices.
+    /// No field at all, which an empty one is not: the state key of an event
+    /// that is not state. No range of `bytes` starts there.
     pub const absent: Span = .{ .start = std.math.maxInt(u32) };
 
     pub fn slice(span: Span, bytes: []const u8) []const u8 {
@@ -543,9 +529,8 @@ pub fn find(timeline: *const Timeline, id: []const u8, limit: usize) ?usize {
 }
 
 /// Replaces the event at `index` by `redacted`, what a redaction leaves of
-/// it, whose type and content point into its `raw`. An encrypted event
-/// keeps nothing to decrypt, so it reads as none, as it does once the
-/// store loads it again, and no longer as what it decrypted to.
+/// it, whose type and content point into its `raw`. An encrypted event is
+/// left nothing to decrypt, so it reads as none, as after a reload.
 pub fn redact(timeline: *Timeline, gpa: Allocator, index: usize, redacted: Event) Allocator.Error!void {
     const base = timeline.bytes.items.len;
     try timeline.bytes.appendSlice(gpa, redacted.raw);
@@ -733,12 +718,10 @@ test setDevice {
     try timeline.append(gpa, e, .{}, .{ .chunk = 1, .index = 1 }, decrypted);
     try std.testing.expectEqual(null, timeline.get(0).sender_device);
 
-    // The device of the first event is learnt later.
     try timeline.setDevice(gpa, 0, "LATER");
     try std.testing.expectEqualStrings("LATER", timeline.get(0).sender_device.?);
     try std.testing.expectEqualStrings("m.room.message", timeline.get(0).type);
 
-    // The second turns out forged: it shows as it came, and failed.
     try timeline.setFailed(gpa, 1, .mismatched, e);
     const failed = timeline.get(1);
     try std.testing.expectEqual(Encryption.failed, failed.encryption);

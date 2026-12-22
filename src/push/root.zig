@@ -1,18 +1,8 @@
-//! Push rules: which events notify the user, which of those highlight, and
-//! which sound each plays, decided on the client by the rules the user
-//! keeps in the account data `m.push_rules`, over the server's defaults,
-//! as the client-server API's push module orders them.
-//!
-//!     var rules: push.Ruleset = try .parse(gpa, account_data_content, "@alice:example.org");
-//!     defer rules.deinit();
-//!     const actions = rules.evaluate(&event, &context);
-//!     if (actions.highlight) ...
-//!
-//! An event is read for its rules as it is read for anything else: `Content`
-//! notes the fields of its content that the default rules look at while
-//! the reader passes over them, so that evaluating an event reads its
-//! content no second time. A rule that looks elsewhere walks the event's
-//! JSON for its key.
+//! Push rules: which events notify the user, which highlight and which sound
+//! each plays, decided on the client by `m.push_rules` over the server's
+//! defaults, in the order of the client-server API's push module. `Content`
+//! notes what the default rules read while an event is parsed, so that
+//! evaluating reads no content twice.
 
 const std = @import("std");
 const json = @import("../json.zig");
@@ -89,8 +79,7 @@ pub const Content = struct {
     }
 
     fn readField(content: *Content, r: *json.Reader, key: []const u8) json.Error!void {
-        // A switch on the length rejects most keys with one compare, as
-        // `event.fieldOf` does.
+        // A switch on the length rejects most keys with one compare.
         switch (key.len) {
             4 => if (std.mem.eql(u8, key, "body")) {
                 content.body = try r.optionalString();

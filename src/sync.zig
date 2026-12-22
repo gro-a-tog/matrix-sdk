@@ -1,14 +1,8 @@
-//! The response of `/sync`, read in one pass, and the changes it made.
-//!
-//! The parser hands each room to a sink as soon as the room's object ends,
-//! with its sections in the order they must be applied: the summary, the
-//! state before the timeline, the timeline, then receipts, typing, account
-//! data and unread counts. It hands the to-device events and the changed
-//! device lists to the sink as it reads them; a server that sends them
-//! before the rooms, as Synapse does, lets a room key decrypt the events
-//! of the same sync as they are filed. The server may send a room's keys in any order,
-//! so the parser gathers a room's events in lists it keeps between syncs,
-//! and a steady sync allocates nothing.
+//! The response of `/sync`, read in one pass, and the changes it made. The
+//! parser hands each room to a sink when its object ends, with its sections
+//! in the order they apply, and to-device events as it reads them, so that a
+//! room key that comes first decrypts events of the same sync. A steady sync
+//! allocates nothing.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
