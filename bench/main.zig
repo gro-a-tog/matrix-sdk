@@ -64,7 +64,7 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-media")) return bench.interopMedia(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-rooms")) return bench.interopRooms(args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "interop-info")) return bench.interopInfo(args[2], args[3]);
-    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | rooms URL DIR | push URL DIR | media URL DIR" ++
+    std.process.fatal("usage: {s} sync URL STORE | open STORE | e2ee URL STORE | e2ee-open STORE | trust URL DIR | rooms URL DIR | push URL DIR | media URL DIR" ++
         " | push-defaults USER | push-decisions URL DIR | interop-login URL DIR | interop-media URL DIR | interop-rooms URL DIR | interop-info URL DIR", .{args[0]});
 }
 
