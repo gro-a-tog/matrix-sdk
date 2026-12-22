@@ -1,36 +1,13 @@
 //! A Matrix client: one account on one homeserver, its rooms, and the store
-//! that keeps them between runs.
-//!
-//! `init` opens the store and reads the session and the rooms from it, so an
-//! app shows its rooms before the first sync returns. `sync` asks the server
-//! for what happened since the stored token, files it in memory and in the
-//! store in one transaction, and returns what changed, room by room.
-//!
-//! The client allocates while it learns of new rooms and events. A sync
-//! that changes nothing allocates nothing: the buffers for the request, the
-//! response and the parse keep their capacity between syncs.
-//!
-//! With `Options.pickle_key`, the client is a device of end-to-end
-//! encryption: it uploads its keys, follows the devices of the members of
-//! its encrypted rooms, takes room keys from to-device events, decrypts
-//! each encrypted event as it files it, and encrypts what it sends to an
-//! encrypted room after it has shared the room's key. An event whose key
-//! comes later decrypts when the key comes, and the sync reports it as a
-//! change of its room. A device that gets no key for want of an Olm
-//! session is told so with `m.room_key.withheld`, and a session that no
-//! longer decrypts is mended with a new one after the sync. Every
-//! transaction goes through `begin`, `commit` and `rollback`, so that a
-//! rolled-back sync leaves the device's sessions in memory as the store
-//! has them. `crypto.Machine` holds the keys and sessions; the client
-//! makes the requests that carry them.
-//!
-//! A client must not move once it has made a request, since the
-//! connections it keeps open point back at it, as those of a
+//! that keeps them between runs. `init` reads the session and the rooms
+//! from the store, so an app shows its rooms before the first sync. `sync`
+//! files what happened since the stored token in memory and in the store in
+//! one transaction, and returns what changed, room by room. A sync that
+//! changes nothing allocates nothing. With `Options.pickle_key` the client
+//! is a device of end-to-end encryption, whose keys and sessions
+//! `crypto.Machine` holds. A client must not move once it has made a
+//! request, since its open connections point back at it, as those of a
 //! `std.http.Client` do.
-//!
-//! Modelled on `std.http.Client` for a type that owns connections and takes
-//! an allocator and an `Io`, and on `std.Io.Threaded.InitOptions` for
-//! `Options`.
 
 const Client = @This();
 
@@ -150,16 +127,13 @@ checks: std.ArrayList(Check) = .empty,
 /// The joined members of a room whose key is being shared, every device
 /// of theirs, those that lack the key, and those it went to.
 user_ids: std.ArrayList([]const u8) = .empty,
-/// The rooms that the user joined, left or made through the client since
-/// the last sync that brought them, so that the sync reports each one's
-/// membership as a change though the client set it already. The list is
-/// empty but for a call's room, and a sync reads it once, not each room.
+/// The rooms the user joined, left or made through the client since the
+/// last sync that brought them, so that the sync reports each one's
+/// membership as a change though the client set it already.
 unsynced_rooms: std.ArrayList(*Room) = .empty,
 /// The rooms the user forgot since the last sync, by id, which the store
-/// keeps too. A leave after the sync's token comes in the next sync though
-/// the user forgot the room since, as Synapse sends it, and that sync files
-/// none of these leaves. The list is empty but after a forget, and the
-/// next sync empties it.
+/// keeps too. The next sync files none of their leaves, which Synapse sends
+/// after a forget when the leave came after the sync's token.
 forgotten_rooms: std.ArrayList([]const u8) = .empty,
 recipients: std.ArrayList(Machine.Recipient) = .empty,
 unshared: std.ArrayList(Machine.Recipient) = .empty,
@@ -661,21 +635,13 @@ pub fn send(client: *Client, method: std.http.Method, payload: ?[]const u8, auth
     return client.sendAs(method, payload, auth, .plain);
 }
 
-/// Sends a request whose body holds a secret, such as a password, as
-/// `send` does, and leaves no copy of the secret in memory that the client
-/// can reach. `body` is a value whose `format` method writes the body, as
-/// for a value printed with `{f}`, and which writes the same bytes each
-/// time.
-///
-/// The body goes into a buffer of its own, sized up front by a first pass
-/// that counts its bytes, as `std.fmt.count` counts, so that no write grows
-/// the buffer and lets go of a block that holds the secret. After the
-/// response, on every path, the buffer and the connection's write buffer,
-/// which keeps the bytes it sent, are zeroed with `std.crypto.secureZero`.
-///
-/// Out of reach stay the copy on the stack from which a TLS connection
-/// encrypts each record, in `std.crypto.tls.Client.prepareCiphertextRecord`,
-/// and what the kernel keeps of the bytes it sent.
+/// Sends a request whose body holds a secret, such as a password, as `send`
+/// does, and leaves no copy of the secret in memory that the client can
+/// reach. `body` has a `format` method that writes the same bytes each time.
+/// The body goes into a buffer sized by a first pass that counts its bytes,
+/// so no write grows it, and after the response that buffer and the
+/// connection's write buffer are zeroed with `std.crypto.secureZero`. The
+/// stack copy TLS encrypts from, and the kernel's, stay out of reach.
 pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth: Auth) !void {
     const gpa = client.gpa;
     // A buffer of no bytes, where `std.fmt.count` has one of 64, so that
@@ -750,13 +716,9 @@ const Lost = enum {
 };
 
 /// Whether the server may take the request to `url` twice to the same end,
-/// so that one whose answer never came may go out again. A GET reads, and
-/// each PUT the client makes sets what its path or transaction id names. Of
-/// the POSTs, those of `repeatable_posts` read keys or set again what they
-/// set, as Synapse takes a membership the user has already, while the rest
-/// make something anew, such as a room, a login, a backup version or a
-/// claim of one-time keys, or are refused a second time, as a kick, an
-/// unban and a logout are. A DELETE is refused a second time.
+/// so that one whose answer never came may go out again: a GET, a PUT, and
+/// the POSTs of `repeatable_posts`, which read keys or set again what they
+/// set. Other POSTs make something anew or are refused a second time, as is a DELETE.
 fn isRepeatable(method: std.http.Method, url: []const u8) bool {
     switch (method) {
         .GET, .HEAD, .PUT => return true,
@@ -798,13 +760,10 @@ fn sendAs(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: 
 }
 
 /// Makes the request whose URL is in `url` and reads the response into
-/// `body`, as `std.http.Client.fetch` does, and lets the connection go back
-/// to the pool only once the response came whole. `fetch`, through
-/// `Request.deinit`, keeps a connection whose request failed before the
-/// response's head, though the request went out in part or whole, and the
-/// next request on it would read this one's answer, or the server would
-/// read it as the rest of this one. `lost` says whether the connection
-/// failed as `Lost` tells.
+/// `body`, as `std.http.Client.fetch` does, but gives the connection back to
+/// the pool only once the response came whole: `fetch` keeps a connection
+/// whose request failed before the response's head, and the next request on
+/// it would read this one's answer. `lost` says how the connection failed.
 fn exchange(client: *Client, method: std.http.Method, payload: ?[]const u8, auth: Auth, kind: Payload, lost: *Lost) !void {
     client.body.clearRetainingCapacity();
     const uri = std.Uri.parse(client.url.written()) catch return error.InvalidUrl;
@@ -863,14 +822,11 @@ fn writeRequest(req: *std.http.Client.Request, payload: ?[]const u8) Io.Writer.E
 }
 
 /// Closes each kept connection that the server ended, or that holds bytes
-/// no request asked for, so that no request goes out on one. A kept
-/// connection of HTTP/1.1 has nothing to read while it waits: a server that
-/// ends it sends its end, or a 408 before it, which `poll` reports as
-/// readable. `std.http.Client` reuses a connection without a look, and its
-/// pool has no call for one, so this walks the pool's free list under its
-/// mutex, as `ConnectionPool.resize` does. `std.Io` offers no `poll` of a
-/// socket, so it goes through `std.posix`, as `sendAtOnce` does; Windows
-/// has only the bytes looked at.
+/// no request asked for, which `poll` reports as readable. `std.http.Client`
+/// reuses a connection without a look, so this walks the pool's free list
+/// under its mutex, as `ConnectionPool.resize` does, and polls through
+/// `std.posix`, since `std.Io` has no poll of a socket. Windows looks only
+/// at the bytes.
 fn dropEndedConnections(client: *Client) Io.Cancelable!void {
     const io = client.http.io;
     const pool = &client.http.connection_pool;
@@ -903,13 +859,10 @@ fn dropKeptConnections(client: *Client) Io.Cancelable!void {
     try pool.resize(client.http.io, size);
 }
 
-/// Lets go of the response body's buffer once a large response grew it,
-/// as `std.ArrayList.clearAndFree` lets go of a list's, so that memory
-/// after a first sync or a long page keeps no megabytes for the small
-/// responses that follow. The buffer that takes its place has room for
-/// them from the start, and holds no memory until a response is written
-/// into it, so that the next sync grows nothing. A steady sync keeps its
-/// buffer and allocates nothing.
+/// Lets go of the response body's buffer once a large response grew it, as
+/// `std.ArrayList.clearAndFree` does, so that memory after a first sync
+/// keeps no megabytes for the small responses that follow. A steady sync
+/// keeps its buffer and allocates nothing.
 fn releaseBody(client: *Client) void {
     if (client.body.writer.buffer.len <= max_kept_body) return;
     client.body.deinit();
@@ -1509,10 +1462,7 @@ fn noteWaiting(client: *Client, r: *Room, session_id: *const EncodedKey, row: i6
 
 /// Notes every session that events wait for, as `noteWaiting` notes a new
 /// one, so that the client asks the user's verified devices for those it
-/// never asked for: the program started, or the devices it trusts
-/// changed, and a device that had none to ask may have one now. A device
-/// with none to ask reads nothing, since the devices it trusts change
-/// again before it has one.
+/// never asked for: the program started, or the devices it trusts changed.
 fn wantWaitingKeys(client: *Client) !void {
     if (!client.has_waiting_sessions) return;
     if (!try trust.hasDeviceToAsk(client)) return;
@@ -1602,11 +1552,9 @@ fn saveUnchecked(client: *Client, r: *const Room) !void {
 const Check = struct { session_id: EncodedKey, unchecked: Store.Unchecked };
 
 /// Asks for the devices of the users `Machine.queries` names, notes those
-/// whose trust the answer changed, and checks each room key that came
-/// from a device of theirs the client did not know: the events a key
-/// decrypted take the device the answer shows holding its keys, or fail
-/// as `mismatched` when the answer shows the key forged. Both are changes
-/// of their rooms.
+/// whose trust changed, and checks each room key from a device the client
+/// did not know: its events take the device that holds its keys, or fail as
+/// `mismatched` when the key was forged. Both are changes of their rooms.
 fn checkDevices(client: *Client, m: *Machine) !void {
     const store = &client.store;
     client.payload.clearRetainingCapacity();
@@ -1662,8 +1610,7 @@ fn checkSession(client: *Client, m: *Machine, user_id: []const u8, c: Check) !vo
     const arena = client.arena.allocator();
     for (r.timeline.items.items, 0..) |item, i| {
         if (item.encryption != .decrypted or item.sender_device != .unknown) continue;
-        // The timeline keeps no session id, so the content tells it, as
-        // `markWithheld` reads it.
+        // The timeline keeps no session id, so the content tells it.
         const raw = item.raw.slice(r.timeline.bytes.items);
         const id = (json.findString(raw, &.{ "content", "session_id" }, arena) catch null) orelse continue;
         if (!std.mem.eql(u8, std.mem.trimEnd(u8, id, "="), &c.session_id)) continue;
@@ -2488,17 +2435,11 @@ fn encryptFor(client: *Client, r: *Room, event_type: []const u8, content: []cons
 }
 
 /// Makes sure that the room's Megolm session for sending went to every
-/// device of its joined and invited members, as the devices' signed keys
-/// name them, and returns it. Invited members get it as matrix-rust-sdk
-/// gives it to them, so that one who joins reads what was sent while the
-/// invite waited, unless the room's history is visible only to the
-/// joined. The session changes first when the room's settings or a
-/// departed member call for it. A device for which the server holds no
-/// one-time key gets the session with a later message.
-///
-/// Each step keeps what it changed in the store before the request that
-/// depends on it: the session before its key goes out, and the Olm
-/// sessions before the messages they encrypted.
+/// device of its joined and invited members, and returns it. Invited members
+/// get it, as in matrix-rust-sdk, unless the room's history is visible only
+/// to the joined. The session changes first when the room's settings or a
+/// departed member call for it. Each step keeps what it changed in the store
+/// before the request that depends on it.
 fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
     const gpa = client.gpa;
     const store = &client.store;
@@ -2508,8 +2449,8 @@ fn shareRoomKey(client: *Client, m: *Machine, r: *Room) !*Machine.Outbound {
 
     client.user_ids.clearRetainingCapacity();
     var has_invited = false;
-    // The joined come first, so that a room with no invite pending costs
-    // what it cost before invitees got the key.
+    // The joined come first, so that a room with no invite pending pays
+    // nothing for invitees.
     for (r.members.keys(), r.members.values()) |user_id, member| {
         if (member.membership == .join) {
             try client.user_ids.append(gpa, user_id);
@@ -2795,13 +2736,10 @@ pub fn sendReadReceipt(client: *Client, r: *Room, event_id: []const u8) !void {
     try client.send(.POST, "{}", .token);
 }
 
-/// Tells the server whether the user types in `r`, which the other members
-/// see. The caller says so on each change to the draft and the client
-/// decides when to ask: while the user types, it renews the notice once
-/// half of `Options.typing_timeout_ms` has passed and sends nothing in
-/// between, and it says the user stopped only while a notice it sent has
-/// not lapsed. A request that fails changes nothing, so the next call
-/// tries again.
+/// Tells the server whether the user types in `r`. The caller says so on
+/// each change to the draft: the client renews the notice once half of
+/// `Options.typing_timeout_ms` has passed, and says the user stopped only
+/// while its notice has not lapsed. A request that fails changes nothing.
 pub fn setTyping(client: *Client, r: *Room, is_typing: bool) !void {
     const now = Io.Clock.awake.now(client.io).toMilliseconds();
     const timeout: i64 = client.options.typing_timeout_ms;
@@ -3090,13 +3028,9 @@ fn dropPushRules(client: *Client) void {
     client.push_rules = null;
 }
 
-/// Takes the rules of a new `m.push_rules`. Rooms that came before the
-/// rules in this sync were evaluated by the rules the client had, and are
-/// evaluated again only when the new ones decide differently. A first
-/// sync that puts its rooms before its account data, as a server that
-/// writes ruma's response does, evaluates by the default rules, and the
-/// rules that come are the defaults for a user who changed none, whether
-/// the server sends none of them or all.
+/// Takes the rules of a new `m.push_rules`. Rooms this sync filed before
+/// the rules came are evaluated again only where the new rules decide
+/// differently, as when a first sync puts its rooms before its account data.
 fn replacePushRules(client: *Client, content: []const u8) !void {
     const old = if (client.push_rules) |*rules| rules else return;
     const user_id = client.user_id orelse return client.dropPushRules();
@@ -3681,13 +3615,10 @@ pub fn upload(client: *Client, reader: *Io.Reader, size: u64, options: UploadOpt
     return client.uploadContext(reader, size, options, NoProgress{});
 }
 
-/// As `upload`, and tells `context` how far the upload went. `context`
-/// must have a method `progress`, which takes the bytes sent so far and
-/// `size`, both `u64`. It hears of bytes as they leave for the server,
-/// once this process handed them to the system, not as `reader` gives
-/// them: what the body's and the connection's buffers hold is not yet
-/// sent. It is called on this thread each time the count grows, the last
-/// time with `size` once the whole body left, before the server answers.
+/// As `upload`, and tells `context` how far the upload went: its method
+/// `progress` takes the bytes sent so far and `size`, both `u64`. It hears
+/// of bytes once this process handed them to the system, on this thread,
+/// each time the count grows, the last time with `size` before the server answers.
 pub fn uploadContext(client: *Client, reader: *Io.Reader, size: u64, options: UploadOptions, context: anytype) ![]const u8 {
     return client.postMedia(reader, size, options, null, Progress(@TypeOf(context)){ .context = context, .total = size });
 }
@@ -3794,14 +3725,11 @@ fn requestUpload(client: *Client, reader: *Io.Reader, size: u64, options: Upload
     return (try client.bodyString("content_uri")) orelse error.BadResponse;
 }
 
-/// Has the connection send each piece of an upload as soon as it is
-/// written, with `TCP_NODELAY`, set as `std.Io.Threaded` sets a socket's
-/// options. An upload writes a long body after its head, and its last
-/// piece is shorter than a segment, which the kernel otherwise holds until
-/// the server acknowledges the piece before; a server that delays its
-/// acknowledgement holds the upload 40 ms more. `std.Io` offers no such
-/// option, so this goes to the socket through `std.posix`. A system that
-/// refuses it leaves the upload as it was.
+/// Sets `TCP_NODELAY` on the connection, as `std.Io.Threaded` sets a
+/// socket's options, so that the last short piece of an upload goes out at
+/// once rather than wait for the server's delayed acknowledgement, 40 ms
+/// more. `std.Io` has no such option, so this goes through `std.posix`; a
+/// system that refuses it leaves the upload as it was.
 fn sendAtOnce(connection: *std.http.Client.Connection) void {
     if (@import("builtin").os.tag == .windows) return;
     const one: u32 = 1;
@@ -3835,11 +3763,9 @@ const Sending = struct {
     size: u64,
     told: u64 = 0,
 
-    /// The bytes of the body that left this process: those the body
-    /// handed to the connection, less those the connection's buffers
-    /// still hold. Those count the head too until it left, so the count
-    /// is short by the head at first, and through TLS a buffer holds
-    /// ciphertext, a little longer than the bytes it carries.
+    /// The bytes of the body that left this process: those handed to the
+    /// connection less those its buffers still hold. The count is short by
+    /// the head at first, and over TLS the buffers hold longer ciphertext.
     fn sentBytes(s: *const Sending) u64 {
         const handed = s.size - s.body.state.content_length;
         var held: u64 = s.connection.writer().buffered().len;
