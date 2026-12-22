@@ -351,6 +351,76 @@ test "the state events of one type list by key, after a restart and before the r
     try expectEqualStrings("", list.written());
 }
 
+test "a client sends a state event, reads what the server holds, and is refused below its level" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.startClient(&a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    var b: Client = undefined;
+    try s.startClient(&b, "bob", "builder", ":memory:");
+    defer b.deinit();
+    const garden = a.getRoom(garden_id).?;
+
+    try expectEqual(null, try a.fetchState(garden, "org.example.pack", "cats"));
+    // Each part of the path is escaped, so that a key may hold any text.
+    for ([_][]const u8{ "cats", "", "big cats/50%?" }) |state_key| {
+        try expect((try a.sendState(garden, "org.example.pack", state_key, "{\"name\":\"Cats\"}"))[0] == '$');
+        try expectEqualStrings("{\"name\":\"Cats\"}", (try a.fetchState(garden, "org.example.pack", state_key)).?);
+    }
+    _ = try b.sync(.{});
+    try expect(changeOf(&b, garden_id).?.other_state);
+
+    // Another device changes it, and the server's is read before a sync.
+    try s.putKeyedState(garden_id, alice, "org.example.pack", "cats", "{\"name\":\"Big cats\"}");
+    try expectEqualStrings("{\"name\":\"Big cats\"}", (try a.fetchState(garden, "org.example.pack", "cats")).?);
+
+    // Bob's level is 0, and state needs 50 where the room names no level.
+    const theirs = b.getRoom(garden_id).?;
+    try expectError(error.Forbidden, b.sendState(theirs, "org.example.pack", "cats", "{}"));
+    try expectEqualStrings("M_FORBIDDEN", b.diagnostics.getErrcode());
+    try s.putState(garden_id, alice, "m.room.power_levels", "{\"events\":{\"org.example.pack\":0},\"users\":{\"@alice:fake.local\":100}}");
+    _ = try b.sendState(theirs, "org.example.pack", "cats", "{}");
+    // A key that names a user is that user's own.
+    try expectError(error.Forbidden, b.sendState(theirs, "org.example.pack", alice, "{}"));
+    _ = try b.sendState(theirs, "org.example.pack", bob, "{}");
+    try expectError(error.BadRequest, b.sendState(theirs, "org.example.pack", "cats", "[]"));
+}
+
+test "a state event goes in the clear to an encrypted room" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.startClient(&a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+    const vault = a.getRoom("!vault:fake.local").?;
+    try expect(vault.isEncrypted());
+    _ = try a.sendState(vault, "org.example.pack", "", "{\"name\":\"Cats\"}");
+    try expectEqualStrings("{\"name\":\"Cats\"}", (try a.fetchState(vault, "org.example.pack", "")).?);
+}
+
+test "global account data goes to the server, reads back, and comes with the next sync" {
+    const s = try Server.start();
+    defer s.stop();
+    var a: Client = undefined;
+    try s.startClient(&a, "alice", "wonderland", ":memory:");
+    defer a.deinit();
+
+    try expectEqual(null, try a.fetchAccountData("org.example.packs"));
+    try a.setAccountData("org.example.packs", "{\"rooms\":{}}");
+    try expectEqualStrings("{\"rooms\":{}}", (try a.fetchAccountData("org.example.packs")).?);
+    try expectEqual(null, a.account_data.get("org.example.packs"));
+    _ = try a.sync(.{});
+    try expectEqualStrings("{\"rooms\":{}}", a.account_data.get("org.example.packs").?);
+    try expectError(error.NotLoggedIn, fetchWithoutSession(s));
+}
+
+fn fetchWithoutSession(s: *Server) !?[]const u8 {
+    var c: Client = try .init(gpa, io, .{ .homeserver = s.url(), .store_path = ":memory:" });
+    defer c.deinit();
+    return c.fetchAccountData("org.example.packs");
+}
+
 test "a room without power levels gives its creator 100 and everyone else 0" {
     const s = try Server.start();
     defer s.stop();

@@ -182,6 +182,24 @@ pub const Room = struct {
         };
     }
 
+    /// Whether `sender` may send a state event of `event_type` under
+    /// `state_key`: the level that `events` gives the type, or
+    /// `state_default`, and a key that names a user is that user's own. The
+    /// further rules of members and power levels are not checked.
+    pub fn allowsState(room: *const Room, gpa: Allocator, sender: []const u8, event_type: []const u8, state_key: []const u8) Allocator.Error!bool {
+        if (state_key.len != 0 and state_key[0] == '@' and !std.mem.eql(u8, state_key, sender)) return false;
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const default = try room.getLevel(arena, "state_default", 50);
+        const needed = if (room.getState("m.room.power_levels", "")) |levels| level: {
+            const object = try parseObject(arena, levels.content) orelse break :level default;
+            const events = object.get("events") orelse break :level default;
+            break :level if (events == .object) integerField(events.object, event_type, default) else default;
+        } else default;
+        return try room.getUserLevel(arena, sender) >= needed;
+    }
+
     /// The power level of `user_id`: a creator of a room of version 12
     /// outranks every level, and a room with no power levels gives its
     /// creator 100 and everyone else 0.

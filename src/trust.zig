@@ -961,10 +961,10 @@ pub fn enableSecretStorage(client: *Client, options: StorageOptions) !RecoveryKe
     }
     w.writeByte('}') catch return error.OutOfMemory;
     var type_buffer: [64]u8 = undefined;
-    try putAccountData(client, m.user_id, std.mem.print(&type_buffer, "m.secret_storage.key.{s}", .{&key_id}) catch unreachable, content.written());
+    try client.setAccountData(std.mem.print(&type_buffer, "m.secret_storage.key.{s}", .{&key_id}) catch unreachable, content.written());
     content.clearRetainingCapacity();
     w.print("{{\"key\":\"{s}\"}}", .{&key_id}) catch return error.OutOfMemory;
-    try putAccountData(client, m.user_id, "m.secret_storage.default_key", content.written());
+    try client.setAccountData("m.secret_storage.default_key", content.written());
     try storeSecrets(client, m, &key, &key_id);
     var recovery: RecoveryKey = .{ .buffer = undefined, .len = 0 };
     recovery.len = key.encodeRecoveryKey(&recovery.buffer).len;
@@ -998,7 +998,7 @@ fn storeSecrets(client: *Client, m: *Machine, key: *const secret_storage.Key, ke
             olm.base64.encode(&iv_text, &sealed.iv),
             olm.base64.encode(&mac_text, &sealed.mac),
         }) catch return error.OutOfMemory;
-        try putAccountData(client, m.user_id, name, content.written());
+        try client.setAccountData(name, content.written());
     }
 }
 
@@ -1021,11 +1021,11 @@ pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
     const arena = arena_state.allocator();
     // The identity whose private keys come must be known.
     _ = try queryKeys(client, &.{m.user_id});
-    const default = (try getAccountData(client, m.user_id, "m.secret_storage.default_key")) orelse return error.NoSecretStorage;
+    const default = (try client.fetchAccountData("m.secret_storage.default_key")) orelse return error.NoSecretStorage;
     const key_id = try arena.dupe(u8, (try json.findString(default, &.{"key"}, arena)) orelse return error.NoSecretStorage);
     var type_buffer: [128]u8 = undefined;
     const key_type = std.mem.print(&type_buffer, "m.secret_storage.key.{s}", .{key_id}) catch return error.NoSecretStorage;
-    const description = try arena.dupe(u8, (try getAccountData(client, m.user_id, key_type)) orelse return error.NoSecretStorage);
+    const description = try arena.dupe(u8, (try client.fetchAccountData(key_type)) orelse return error.NoSecretStorage);
     if (!std.mem.eql(u8, (try json.findString(description, &.{"algorithm"}, arena)) orelse "", secret_storage.algorithm)) return error.NoSecretStorage;
     var key: secret_storage.Key = switch (unlock) {
         .recovery_key => |text| secret_storage.Key.fromRecoveryKey(text) catch return error.WrongRecoveryKey,
@@ -1048,7 +1048,7 @@ pub fn openSecretStorage(client: *Client, unlock: Unlock) !void {
     };
     var has_backup_key = false;
     for (names) |name| {
-        const data = (try getAccountData(client, m.user_id, name)) orelse continue;
+        const data = (try client.fetchAccountData(name)) orelse continue;
         const encrypted = (try findRaw(data, &.{ "encrypted", key_id }, arena)) orelse continue;
         const ct_text = (try json.findString(encrypted, &.{"ciphertext"}, arena)) orelse continue;
         const sealed = readSealed((try json.findString(encrypted, &.{"iv"}, arena)) orelse "", (try json.findString(encrypted, &.{"mac"}, arena)) orelse "") orelse continue;
@@ -1083,28 +1083,6 @@ fn readSealed(iv_text: []const u8, mac_text: []const u8) ?secret_storage.Sealed 
     const mac = canonical_json.decodeBase64(&sealed.mac, mac_text) catch return null;
     if (iv.len != sealed.iv.len or mac.len != sealed.mac.len) return null;
     return sealed;
-}
-
-/// The global account data `event_type` of `user_id` from the server: a
-/// slice of the answer, valid until the next request, or null.
-fn getAccountData(client: *Client, user_id: []const u8, event_type: []const u8) !?[]const u8 {
-    const url = try client.beginUrl("/_matrix/client/v3/user/");
-    Client.writeSegment(url, user_id) catch return error.OutOfMemory;
-    url.writeAll("/account_data/") catch return error.OutOfMemory;
-    Client.writeSegment(url, event_type) catch return error.OutOfMemory;
-    client.send(.GET, null, .token) catch |err| switch (err) {
-        error.NotFound => return null,
-        else => return err,
-    };
-    return client.body.written();
-}
-
-fn putAccountData(client: *Client, user_id: []const u8, event_type: []const u8, content: []const u8) !void {
-    const url = try client.beginUrl("/_matrix/client/v3/user/");
-    Client.writeSegment(url, user_id) catch return error.OutOfMemory;
-    url.writeAll("/account_data/") catch return error.OutOfMemory;
-    Client.writeSegment(url, event_type) catch return error.OutOfMemory;
-    try client.send(.PUT, content, .token);
 }
 
 // Key backup.

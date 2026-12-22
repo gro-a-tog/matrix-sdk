@@ -694,6 +694,20 @@ fn handleRoom(hs: *Homeserver, request: *http.Server.Request, target: Target, se
         try w.writeAll("]}");
         return respond(request, response.written(), .ok);
     }
+    if ((parts.len == 3 or parts.len == 4) and std.mem.eql(u8, parts[1], "state") and request.head.method == .PUT) {
+        const state_key = if (parts.len == 4) parts[3] else "";
+        const parsed = std.json.parseFromSlice(std.json.Value, hs.gpa, body, .{}) catch
+            return respondError(request, .bad_request, "M_NOT_JSON", "The body is not JSON");
+        defer parsed.deinit();
+        if (parsed.value != .object) return respondError(request, .bad_request, "M_BAD_JSON", "The body is no object");
+        if (!try room.allowsState(hs.gpa, session.user_id, parts[2], state_key)) {
+            return respondError(request, .forbidden, "M_FORBIDDEN", "Your power level is too low");
+        }
+        const event = try hs.world.addEvent(room, .{ .type = parts[2], .sender = session.user_id, .state_key = state_key, .content = body });
+        try w.print("{{\"event_id\":\"{s}\"}}", .{event.id});
+        hs.changed.broadcast(io);
+        return respond(request, response.written(), .ok);
+    }
     if ((parts.len == 3 or parts.len == 4) and std.mem.eql(u8, parts[1], "state") and request.head.method == .GET) {
         const state_key = if (parts.len == 4) parts[3] else "";
         const e = room.getState(parts[2], state_key) orelse return respondError(request, .not_found, "M_NOT_FOUND", "Event not found");

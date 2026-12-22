@@ -411,6 +411,15 @@ const HasOwnProfile = struct {
     }
 };
 
+const HasAccountData = struct {
+    event_type: []const u8,
+    content: []const u8,
+
+    fn holds(h: HasAccountData, c: *Client) !bool {
+        return eql(c.account_data.get(h.event_type), h.content);
+    }
+};
+
 const HasPushRule = struct {
     kind: matrix.push.Ruleset.Kind,
     rule_id: []const u8,
@@ -802,6 +811,26 @@ fn roomInformation(d: *Driver) !void {
     const levels = try b.getPowerLevels(br);
     try d.want(levels.allows(d.bob, .{ .send_state = "m.room.name" }) and !levels.allows(d.bob, .{ .send_state = "m.room.power_levels" }), "bob to name the room and not to change the levels", .{});
 
+    try d.step("alice's state event reads back at once and reaches bob, under a key of any text");
+    const pack = "{\"pack\":{\"display_name\":\"Cats\"}}";
+    const pack_type = "org.example.pack";
+    const ar = a.getRoom(room_id).?;
+    try d.want(try a.fetchState(ar, pack_type, "") == null, "no pack before the first", .{});
+    for ([_][]const u8{ "", "big cats/50%?" }) |state_key| {
+        const sent = try d.dupe(try a.sendState(ar, pack_type, state_key, pack));
+        const held = try a.fetchState(ar, pack_type, state_key);
+        try d.want(eql(held, pack), "{s} under '{s}', not {?s}", .{ pack, state_key, held });
+        try d.syncUntil(b, HasEvent{ .room_id = room_id, .event_id = sent });
+        try d.want(newestState(br, pack_type, state_key) != null, "bob to have the state under '{s}'", .{state_key});
+    }
+
+    try d.step("global account data reads back at once and comes with the next sync");
+    try d.want(try a.fetchAccountData("org.example.packs") == null, "no account data before the first", .{});
+    try a.setAccountData("org.example.packs", pack);
+    const data = try a.fetchAccountData("org.example.packs");
+    try d.want(eql(data, pack), "{s}, not {?s}", .{ pack, data });
+    try d.syncUntil(a, HasAccountData{ .event_type = "org.example.packs", .content = pack });
+
     try d.step("alice changes her display name and avatar, and both clients see it");
     var png: Io.Writer.Allocating = .init(d.arena.allocator());
     try writePng(&png.writer, 32, 32);
@@ -836,7 +865,8 @@ fn roomInformation(d: *Driver) !void {
     try d.wantError(error.Forbidden, b.ban(br, carol, null));
     try d.want(eql(b.diagnostics.getErrcode(), "M_FORBIDDEN"), "M_FORBIDDEN, not {s}", .{b.diagnostics.getErrcode()});
     try d.wantError(error.Forbidden, b.kick(br, d.alice, null));
-    const ar = a.getRoom(room_id).?;
+    try d.wantError(error.Forbidden, b.sendState(br, pack_type, "", "{}"));
+    try d.want(eql(b.diagnostics.getErrcode(), "M_FORBIDDEN"), "M_FORBIDDEN for a state event below its level, not {s}", .{b.diagnostics.getErrcode()});
     try a.ban(ar, carol, "for the driver");
     try d.syncUntil(b, HasMember{ .room_id = room_id, .user_id = carol, .membership = .ban });
     try d.wantError(error.Forbidden, a.kick(ar, carol, null));

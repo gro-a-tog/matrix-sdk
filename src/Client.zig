@@ -2419,6 +2419,64 @@ pub fn sendEvent(client: *Client, r: *Room, event_type: []const u8, content: []c
     return event_id;
 }
 
+/// Sends a state event of `event_type` under `state_key` with `content`,
+/// which is JSON, to `r`, in place of the one the room held there. State goes
+/// unencrypted, also in an encrypted room. Returns the event's id, valid until
+/// the next request.
+pub fn sendState(client: *Client, r: *const Room, event_type: []const u8, state_key: []const u8, content: []const u8) ![]const u8 {
+    try client.beginStateUrl(r, event_type, state_key);
+    try client.send(.PUT, content, .token);
+    return (try client.bodyString("event_id")) orelse error.BadResponse;
+}
+
+/// The content of the state event that the server holds for `r` under
+/// `event_type` and `state_key`, or null when it holds none. The store has
+/// what the last sync brought. Valid until the next request.
+pub fn fetchState(client: *Client, r: *const Room, event_type: []const u8, state_key: []const u8) !?[]const u8 {
+    try client.beginStateUrl(r, event_type, state_key);
+    return client.fetchContent();
+}
+
+fn beginStateUrl(client: *Client, r: *const Room, event_type: []const u8, state_key: []const u8) !void {
+    const w = try client.beginUrl("/_matrix/client/v3/rooms/");
+    writeSegment(w, r.id) catch return error.OutOfMemory;
+    w.writeAll("/state/") catch return error.OutOfMemory;
+    writeSegment(w, event_type) catch return error.OutOfMemory;
+    w.writeByte('/') catch return error.OutOfMemory;
+    writeSegment(w, state_key) catch return error.OutOfMemory;
+}
+
+/// Sets the user's global account data of `event_type` to `content`, which
+/// is JSON. The next sync brings it to `account_data`.
+pub fn setAccountData(client: *Client, event_type: []const u8, content: []const u8) !void {
+    try client.beginAccountDataUrl(event_type);
+    try client.send(.PUT, content, .token);
+}
+
+/// The user's global account data of `event_type` that the server holds, or
+/// null when it holds none. Valid until the next request.
+pub fn fetchAccountData(client: *Client, event_type: []const u8) !?[]const u8 {
+    try client.beginAccountDataUrl(event_type);
+    return client.fetchContent();
+}
+
+fn beginAccountDataUrl(client: *Client, event_type: []const u8) !void {
+    const w = try client.beginUrl("/_matrix/client/v3/user/");
+    writeSegment(w, client.user_id orelse return error.NotLoggedIn) catch return error.OutOfMemory;
+    w.writeAll("/account_data/") catch return error.OutOfMemory;
+    writeSegment(w, event_type) catch return error.OutOfMemory;
+}
+
+/// Asks for the content at the URL begun, and returns null when the server
+/// has none.
+fn fetchContent(client: *Client) !?[]const u8 {
+    client.send(.GET, null, .token) catch |err| switch (err) {
+        error.NotFound => return null,
+        else => return err,
+    };
+    return client.body.written();
+}
+
 /// Writes `content` encrypted for `r` into `encrypted`, after sharing the
 /// room's key.
 fn encryptFor(client: *Client, r: *Room, event_type: []const u8, content: []const u8) !void {
