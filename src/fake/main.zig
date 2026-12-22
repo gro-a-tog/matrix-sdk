@@ -1,6 +1,5 @@
-//! The fake homeserver as a program. It fills a world, listens on
-//! 127.0.0.1, prints `listening on http://127.0.0.1:PORT`, and serves until
-//! it is killed.
+//! The fake homeserver as a program: it listens on 127.0.0.1, prints
+//! `listening on http://127.0.0.1:PORT`, and serves until it is killed.
 //!
 //!     matrix-fake [--port N] [--world small|bench|bench-e2ee|bench-trust|bench-rooms]
 //!                 [--rooms N] [--messages N] [--deep-messages N] [--members N]

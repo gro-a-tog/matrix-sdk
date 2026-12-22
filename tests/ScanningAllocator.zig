@@ -1,7 +1,5 @@
-//! An allocator that looks for a secret in each block as it is freed or
-//! moved by `remap`, and on request in every block still held. It matches
-//! each run of `window` bytes of the secret, raw and as a JSON string.
-//!
+//! An allocator that looks for a secret, raw or as a JSON string, in each
+//! block as it is freed or moved, and on request in every block still held.
 //! `std.mem.Allocator.free` marks a block undefined first, which a safe build
 //! overwrites, so only a block freed with `rawFree`, or moved, shows what it
 //! held. Modelled on `std.testing.FailingAllocator`.

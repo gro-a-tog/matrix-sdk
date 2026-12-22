@@ -1,13 +1,8 @@
 //! An `Io` that passes every call to another `Io` and gives each read and
-//! write of a socket a timeout, which `std.Io.net.Stream` lacks. One that
-//! waits longer ends with `error.ConnectionTimedOut`, so a server that never
-//! answers, such as one on plain HTTP reading a TLS handshake, fails the
-//! request instead of holding it forever.
-//!
-//! Modelled on `std.Io.failing`, with the table built at compile time from
-//! `std.Io.VTable`. A timed operation goes through a `std.Io.Batch`, as in
-//! `std.Io.operateTimeout`, and is cancelled on timeout so nothing stays in
-//! flight. A connect has no timeout; the system bounds it.
+//! write of a socket a timeout, which `std.Io.net.Stream` lacks, so that a
+//! server that never answers fails the request with `error.ConnectionTimedOut`.
+//! Modelled on `std.Io.failing`; a timed operation goes through a
+//! `std.Io.Batch`, cancelled on timeout. A connect has no timeout.
 
 const std = @import("std");
 const Io = std.Io;

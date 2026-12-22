@@ -1,13 +1,8 @@
 //! A Matrix client: one account on one homeserver, its rooms, and the store
-//! that keeps them between runs. `init` reads the session and the rooms
-//! from the store, so an app shows its rooms before the first sync. `sync`
-//! files what happened since the stored token in memory and in the store in
-//! one transaction, and returns what changed, room by room. A sync that
-//! changes nothing allocates nothing. With `Options.pickle_key` the client
-//! is a device of end-to-end encryption, whose keys and sessions
-//! `crypto.Machine` holds. A client must not move once it has made a
-//! request, since its open connections point back at it, as those of a
-//! `std.http.Client` do.
+//! that keeps them between runs. `sync` files what happened since the stored
+//! token in one transaction and returns what changed, room by room; a steady
+//! sync allocates nothing. A client must not move once it has made a
+//! request, since its open connections point back at it.
 
 const Client = @This();
 

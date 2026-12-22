@@ -1,5 +1,4 @@
-//! The command-line client's trust commands: cross-signing, the trust of
-//! users and devices, verification by emoji, secret storage and key backup.
+//! The command-line client's trust commands:
 //!
 //!     matrix cross-signing [--password]
 //!     matrix trust USER
@@ -9,12 +8,9 @@
 //!     matrix secrets open [--passphrase]
 //!     matrix backup enable | upload | restore
 //!
-//! Secrets come from the terminal or stdin, as for `login`. `secrets enable`
-//! prints the new recovery key. `trust` prints the user's trust, master key
-//! and devices. `verify` asks USER (one device or all) or ROOM to verify, or
-//! with `--wait` accepts another device's request; it prints the emoji and
-//! decimals and reads a line from stdin, where `yes` confirms. A verification
-//! lives in memory, so `verify` runs it in one run, syncing for up to two minutes.
+//! Secrets come from the terminal or stdin, as for `login`. `verify` prints
+//! the emoji and reads a line from stdin, where `yes` confirms; it runs the
+//! whole verification in one run, syncing for up to two minutes.
 
 const std = @import("std");
 const matrix = @import("matrix");

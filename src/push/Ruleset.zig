@@ -1,9 +1,8 @@
-//! A user's push rules, read from the content of `m.push_rules`, with the
-//! default rules of the client-server API v1.11 for any it lacks, in the
-//! order the specification evaluates them: override, content, room, sender
-//! and underride. The first rule that applies decides; an event the user
-//! sent, or one no rule applies to, does nothing. Every string is copied
-//! into the ruleset's arena, as `std.json.Parsed` keeps a parse.
+//! A user's push rules from `m.push_rules`, with the default rules of the
+//! client-server API v1.11 for any it lacks, in the specification's order:
+//! override, content, room, sender and underride. The first rule that applies
+//! decides. Every string is copied into the ruleset's arena, as
+//! `std.json.Parsed` keeps a parse.
 
 const Ruleset = @This();
 

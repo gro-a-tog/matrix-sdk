@@ -1,13 +1,8 @@
 //! What the client keeps between runs, in one SQLite database: the session,
 //! the sync token, the rooms with their state, and their events in chunks,
-//! runs with no gap between them. A `limited` sync starts a new chunk whose
-//! `prev_token` pages back over the gap, and paging back merges chunks that
-//! meet. With encryption on, it also keeps libolm pickles encrypted with the
-//! caller's key, devices, and what events decrypted to. A waiting event
-//! costs no row: one row per room and session names the first and the last
-//! waiting event. Rare records are rows of `value`, since SQLite reads the
-//! schema of every table at each open. Statements are prepared on first use
-//! and kept until close. Modelled on zig-sqlite3's `Database` and `Statement`.
+//! runs with no gap between them that paging back merges when they meet.
+//! With encryption on it also keeps libolm pickles, encrypted with the
+//! caller's key. Modelled on zig-sqlite3's `Database` and `Statement`.
 
 const Store = @This();
 

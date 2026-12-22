@@ -1,9 +1,7 @@
 //! Profiles: the display name and avatar of a user, from
 //! `GET /_matrix/client/v3/profile/{userId}`, and the user's own, kept in
 //! `Client.profile` and the store. The own profile follows the newest of a
-//! profile call and the user's own joins, through which the server reports a
-//! change. A display name for one room comes the same way and holds until the
-//! next call or change. The functions are methods of `Client`.
+//! profile call and the user's own joins. The functions are methods of `Client`.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

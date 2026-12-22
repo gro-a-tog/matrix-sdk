@@ -1,5 +1,7 @@
-//! A Matrix client library: the client-server API, the sync loop, rooms
-//! and their timelines, and a store that keeps them between runs.
+//! A Matrix client library: the client-server API, the sync loop, rooms and
+//! their timelines, and a store that keeps them between runs. With a
+//! `pickle_key` the client also encrypts. `include/matrix-sdk.h` offers the
+//! same calls to C.
 //!
 //!     var client: matrix.Client = try .init(gpa, io, .{ .store_path = "alice.db" });
 //!     defer client.deinit();
@@ -7,11 +9,6 @@
 //!     try client.login(.{ .user = "alice", .password = password });
 //!     const changes = try client.sync(.{});
 //!     for (changes.rooms.items) |change| std.log.info("{f} changed", .{change.room});
-//!
-//! With a `pickle_key` in its options, the client encrypts and decrypts
-//! the events of encrypted rooms, as `crypto` describes.
-//!
-//! `include/matrix-sdk.h` offers the same calls to C.
 
 pub const json = @import("json.zig");
 pub const event = @import("event.zig");

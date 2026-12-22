@@ -1,11 +1,8 @@
 //! The events of one room that the client holds in memory, oldest first:
 //! those synced, those paged back, and this client's messages until the
-//! server echoes them. A decrypted event keeps its bytes as they came, with
-//! what it decrypted to beside them and its `type` and `content` pointing
-//! there. Each event's bytes go once into one buffer, and an `Item` holds
-//! spans of it, as `std.MultiArrayList` keeps its columns in one allocation.
-//! Devices and sounds go into the buffer once each and are named by index,
-//! as `std.zig.Ast` names a node.
+//! server echoes them. Each event's bytes go once into one buffer, and an
+//! `Item` holds spans of it, as `std.MultiArrayList` keeps its columns in one
+//! allocation. A decrypted event's `type` and `content` point at its plaintext.
 
 const Timeline = @This();
 

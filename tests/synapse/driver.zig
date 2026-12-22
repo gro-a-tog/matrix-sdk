@@ -1,18 +1,11 @@
 //! matrix-sdk against a running Synapse. `run.sh` starts the server,
-//! registers two users and calls this program:
+//! registers two users and calls:
 //!
 //!     matrix-synapse-driver URL ALICE BOB PASSWORD DIR
 //!
-//! where ALICE and BOB are full user ids, such as `@sdk-alice-1:localhost`,
-//! with the password PASSWORD, and DIR is an empty directory for the stores
-//! and media caches of the devices it makes.
-//!
-//! The driver runs every feature of the library in parts, each with its own
-//! devices, printing a line per step and stopping the part at its first
-//! failure. A step passes when the server answered as the specification
-//! says within `wait_ms` and the library logged no warning. It exits 1 when
-//! a step failed. It syncs until what it waits for comes, since Synapse may
-//! deliver it later than matrix-fake.
+//! ALICE and BOB are full user ids with the password PASSWORD, and DIR is an
+//! empty directory for the devices' stores. Each part stops at its first
+//! failed step, and the driver exits 1 when any step failed.
 
 const std = @import("std");
 const Io = std.Io;

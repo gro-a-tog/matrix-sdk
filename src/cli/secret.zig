@@ -1,10 +1,7 @@
-//! Reads the secrets the command line needs (passwords, passphrases and
-//! recovery keys) from the terminal with its echo off, or from stdin up to
-//! the first line feed when stdin is not a terminal. A secret in the
-//! arguments would show in `/proc/PID/cmdline` and the shell's history.
-//!
-//! Modelled on getpass(3). `deinit` zeroes the buffer with
-//! `std.crypto.secureZero` before freeing it.
+//! Reads the secrets the command line needs from the terminal with its echo
+//! off, or from stdin up to the first line feed when stdin is not a terminal,
+//! since a secret in the arguments would show in `/proc/PID/cmdline`.
+//! Modelled on getpass(3); `deinit` zeroes the buffer before freeing it.
 
 const std = @import("std");
 const builtin = @import("builtin");

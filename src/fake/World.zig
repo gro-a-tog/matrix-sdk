@@ -1,9 +1,7 @@
-//! What the fake homeserver knows: users and sessions, rooms and their
-//! events in the order of one stream, receipts, typing, account data,
-//! media, and the keys and to-device messages of end-to-end encryption. The
-//! fixtures at the end fill it. A sync token is `s` and a stream position,
-//! and a token that pages back is `t` and the position of the oldest event
-//! the client holds.
+//! What the fake homeserver knows: users, rooms and their events in the
+//! order of one stream, account data, media, and the keys and to-device
+//! messages of encryption. A sync token is `s` and a stream position, and a
+//! token that pages back is `t` and the position of the oldest event held.
 
 const World = @This();
 

@@ -1,11 +1,8 @@
-//! Server-side key backup, `m.megolm_backup.v1.curve25519-aes-sha2`: each
-//! room key is encrypted to the backup's public key with libolm's PK
-//! encryption, and only the holder of the private key, kept in secret
-//! storage, can read it back. A device trusts a backup version only when its
-//! `auth_data` is signed by its user's verified master key or a verified own
-//! device, as in matrix-rust-sdk's `BackupMachine::verify_backup`; otherwise a
-//! server could back up to a key of its own. Nothing here makes a request or
-//! keeps state. Modelled on `std.crypto.aead`.
+//! Server-side key backup, `m.megolm_backup.v1.curve25519-aes-sha2`: room
+//! keys encrypted to the backup's public key, whose private key secret
+//! storage keeps. A device trusts a backup version only when its user's
+//! verified master key or a verified own device signed it, as in
+//! matrix-rust-sdk, since a server could otherwise back up to a key of its own.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;

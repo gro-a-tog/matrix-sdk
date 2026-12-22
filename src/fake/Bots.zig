@@ -1,9 +1,7 @@
 //! The other users' devices in the encrypted benchmark world, with real Olm
-//! accounts. Each device uploads signed device keys, one-time keys and a
-//! fallback key, and each writer encrypts a room's events with a Megolm
-//! session of its own. `shareRoomKeys` sends the benchmark's device every
-//! room key over Olm. Of each session only the key at index 0 is kept, which
-//! decrypts all of it. The ids `fillWorld` makes need no escaping in JSON.
+//! accounts that upload their keys, and writers that encrypt each room's
+//! events with a Megolm session of their own. Of each session only the key at
+//! index 0 is kept, which decrypts all of it. The ids need no escaping in JSON.
 
 const Bots = @This();
 

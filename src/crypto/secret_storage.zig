@@ -1,10 +1,8 @@
-//! Secret storage's cipher, `m.secret_storage.v1.aes-hmac-sha2`, and the two
-//! forms of its key: a recovery key in base58, or a passphrase that PBKDF2
-//! stretches. HKDF derives an AES key and an HMAC key from the key and the
-//! secret's name; AES-256 in counter mode encrypts and HMAC-SHA-256
-//! authenticates. A key's description carries the MAC of 32 zero bytes
-//! encrypted under the name "", which tells whether a key fits. Nothing here
-//! allocates or makes a request. Modelled on `std.crypto.aead.aes_gcm`.
+//! Secret storage's cipher, `m.secret_storage.v1.aes-hmac-sha2`, and its key
+//! as a base58 recovery key or a passphrase that PBKDF2 stretches. HKDF
+//! derives AES and HMAC keys from the key and the secret's name; a key's
+//! description holds the MAC of 32 zero bytes under the name "", which tells
+//! whether a key fits. Modelled on `std.crypto.aead.aes_gcm`.
 
 const std = @import("std");
 const crypto = std.crypto;

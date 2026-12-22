@@ -1,9 +1,7 @@
-//! Changes to the user's place in rooms: joining and accepting invites,
-//! leaving and declining them, inviting, kicking, banning and unbanning
-//! others, making rooms, and forgetting rooms the user left. The functions
-//! are methods of `Client`. Each updates the room as far as the server's
-//! answer says and writes its row, so that a send right after it works; the
-//! next sync brings the rest.
+//! Changes to the user's place in rooms: joining, leaving, inviting, kicking,
+//! banning, making and forgetting rooms. The functions are methods of
+//! `Client`. Each updates the room as far as the server's answer says, so
+//! that a send right after it works; the next sync brings the rest.
 
 const std = @import("std");
 const Io = std.Io;

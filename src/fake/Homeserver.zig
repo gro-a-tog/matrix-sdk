@@ -1,9 +1,7 @@
-//! A fake Matrix homeserver over HTTP, serving a `World` on 127.0.0.1: the
-//! part of the client-server API the client speaks, and a few routes under
-//! `/_fake/` that tests and the benchmark drive it with. One thread accepts
-//! connections and one serves each, as `lib/std/http/test.zig` serves, and a
-//! lock guards the world. A sync with a timeout waits on a condition that
-//! any change of the world signals.
+//! A fake Matrix homeserver over HTTP, serving a `World` on 127.0.0.1, with a
+//! few routes under `/_fake/` that tests and the benchmark drive it with. One
+//! thread serves each connection, as `lib/std/http/test.zig` does, and a sync
+//! with a timeout waits on a condition that any change of the world signals.
 
 const Homeserver = @This();
 

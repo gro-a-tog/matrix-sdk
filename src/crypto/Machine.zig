@@ -1,12 +1,8 @@
 //! What a device needs for end-to-end encryption, apart from the requests
-//! that carry it: its Olm account and sessions, the Megolm sessions that
-//! decrypt each room and the one it sends with, and the devices of the users
-//! it shares keys with. Sessions live in the store as libolm pickles,
-//! encrypted with the caller's key, and are read into memory when first
-//! needed. A Megolm session keeps a fingerprint of the event at each message
-//! index it decrypted, so a replayed message is refused. `rollback` forgets
-//! every session, so memory holds no ratchet the store lacks. Modelled on
-//! `std.http.Client`.
+//! that carry it: its Olm account and sessions, the Megolm sessions of each
+//! room, and the devices it shares keys with. Sessions live in the store as
+//! libolm pickles and are read when first needed; `rollback` forgets them
+//! all, so that memory holds no ratchet the store lacks.
 
 const Machine = @This();
 

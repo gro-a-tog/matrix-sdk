@@ -1,7 +1,7 @@
 //! Encrypted attachments, the client-server API's `EncryptedFile`: a file
-//! encrypted with AES-256 in counter mode under a key and IV of its own, and
-//! described in the event by its URI, its key as a JSON Web Key, its IV, and
-//! the SHA-256 of the ciphertext.
+//! encrypted with AES-256 in counter mode under a key and IV of its own. A
+//! download checks the SHA-256 of the whole ciphertext before it decrypts a
+//! byte. An upload makes its `EncryptedFile` so:
 //!
 //!     var key: attachment.Key = .generate(io);
 //!     var hashed: Io.Writer.Hashed(Sha256) = .initHasher(body, .init(.{}), &.{});
@@ -9,10 +9,6 @@
 //!     _ = try plaintext.streamRemaining(&cipher.writer);
 //!     try cipher.writer.flush();
 //!     const file: attachment.EncryptedFile = .{ .url = uri, .key = key, .sha256 = hashed.hasher.finalResult() };
-//!
-//! A download checks the hash of the whole ciphertext before it decrypts a
-//! byte, so no plaintext of a changed file leaves the library. `Cipher` both
-//! encrypts and decrypts.
 
 const std = @import("std");
 const Io = std.Io;

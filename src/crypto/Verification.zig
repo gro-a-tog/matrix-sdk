@@ -1,11 +1,8 @@
-//! One verification by emoji between this device and another, as the
-//! specification's "Key verification framework" and `m.sas.v1` give it. A
-//! flow runs to-device, with its transaction id as its id, or in a room,
-//! with the request event's id. Each step writes what it sends into an
-//! `Outbox`, and the caller hands it each event that arrives and the time.
-//! Timeouts end the flow with `m.timeout`: ten minutes for a request, and for
-//! SAS five minutes in all and one between events, as matrix-rust-sdk keeps
-//! them. Modelled on `std.http.Client.Request`.
+//! One verification by emoji between this device and another, to-device or
+//! in a room, as the specification's "Key verification framework" and
+//! `m.sas.v1` give it. Each step writes what it sends into an `Outbox`, and
+//! the caller hands it each event that arrives and the time. Timeouts follow
+//! matrix-rust-sdk: ten minutes for a request, five for SAS, one between events.
 
 const Verification = @This();
 

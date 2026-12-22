@@ -1,15 +1,8 @@
 //! Push rules: which events notify the user, which highlight and which sound
-//! each plays, decided on the client by the account data `m.push_rules` over
-//! the server's defaults, in the order of the client-server API's push module.
-//!
-//!     var rules: push.Ruleset = try .parse(gpa, account_data_content, "@alice:example.org");
-//!     defer rules.deinit();
-//!     const actions = rules.evaluate(&event, &context);
-//!     if (actions.highlight) ...
-//!
-//! `Content` notes the fields the default rules read while the event is
-//! parsed, so evaluating reads no content twice. A rule on any other key
-//! walks the event's JSON.
+//! each plays, decided on the client by `m.push_rules` over the server's
+//! defaults, in the order of the client-server API's push module. `Content`
+//! notes what the default rules read while an event is parsed, so that
+//! evaluating reads no content twice.
 
 const std = @import("std");
 const json = @import("../json.zig");

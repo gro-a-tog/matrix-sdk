@@ -1,12 +1,8 @@
 //! A cache of media on disk: one file per download or thumbnail, under a
-//! size limit, dropping the files used least recently first. The directory
-//! is its own index: a file's name is half the SHA-256 of its request in
-//! hex, and its modification time is when it was last used. The first file
-//! to go in lists the directory, and the cache keeps the list from then on.
-//! Each file is a header (magic bytes and content type) and the bytes
-//! served, named only once whole, as `std.Io.File.Atomic` does. With no path
-//! the cache keeps nothing, and the unnamed files of encrypted downloads go
-//! in the working directory.
+//! size limit, dropping the files used least recently first. A file's name is
+//! half the SHA-256 of its request in hex and its modification time its last
+//! use, so the directory is its own index. A file is named only once whole,
+//! as `std.Io.File.Atomic` does. With no path the cache keeps nothing.
 
 const Cache = @This();
 

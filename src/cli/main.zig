@@ -1,5 +1,5 @@
-//! A small Matrix client on the command line. It keeps its session and
-//! rooms in a store file, so each command is one run of the program:
+//! A small Matrix client on the command line. Each command is one run of the
+//! program, with the session and rooms kept in a store file:
 //!
 //!     matrix [--store PATH] [--homeserver URL] [--pickle-key-file PATH] login USER
 //!     matrix [--store PATH] sync [--timeout MS]
@@ -8,16 +8,11 @@
 //!     matrix [--store PATH] send ROOM TEXT
 //!     matrix [--store PATH] logout
 //!
-//! and the trust commands of `trust.zig`: `cross-signing`, `trust`, `verify`,
-//! `secrets` and `backup`.
-//!
-//! `login` reads the password from the terminal with its echo off, or from
-//! stdin up to the first line feed, never from the arguments (`secret.zig`).
-//! The store is `matrix.db` unless `--store` names another. `rooms` reads
-//! only the store. `timeline` prints the newest COUNT events of ROOM, 20 by
-//! default. With a pickle key, from `--pickle-key-file` or the environment
-//! variable `MATRIX_PICKLE_KEY`, the client encrypts and decrypts; each run
-//! must give the key the store was made with.
+//! and the trust commands of `trust.zig`. The store is `matrix.db` unless
+//! `--store` names another, and COUNT is 20 by default. `login` reads the
+//! password from the terminal or stdin, never from the arguments. A pickle
+//! key, from `--pickle-key-file` or `MATRIX_PICKLE_KEY`, turns on encryption
+//! and must be the one the store was made with.
 
 const std = @import("std");
 const matrix = @import("matrix");

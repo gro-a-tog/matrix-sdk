@@ -1,5 +1,6 @@
-//! The Zig side of the benchmark. `bench/rival/src/main.rs` does the same
-//! with matrix-rust-sdk, against the same fake homeserver.
+//! The Zig side of the benchmark; `bench/rival/src/main.rs` does the same
+//! with matrix-rust-sdk against the same fake homeserver, both with
+//! end-to-end encryption on.
 //!
 //!     matrix-bench sync URL STORE       initial sync, incremental sync, paging back
 //!     matrix-bench open STORE           opening from the store left by `sync`
@@ -12,8 +13,7 @@
 //!     matrix-bench rooms URL DIR        an encrypted room made for ten and its first message,
 //!                                       and a join of a room of 1,000 members
 //!
-//! and, as no measure, the steps that the interoperability scripts run
-//! beside the rival:
+//! and, as no measure, the steps that the interoperability scripts run:
 //!
 //!     matrix-bench push-defaults USER   the default push rules of USER, as JSON
 //!     matrix-bench push-decisions URL DIR
@@ -30,21 +30,10 @@
 //!                                       made with power levels, an invite taken, and
 //!                                       the inviter, levels and rights read
 //!
-//! Both sides run with end-to-end encryption on in every mode. `e2ee` has
-//! the fake send the device every room key, then measures the first sync,
-//! paging back 1,000 encrypted events, and sending 100 messages to a room of
-//! 50 devices. `trust` adds cross-signed users and 1,000 room keys, and
-//! measures a backup, its restore on a second device, and a verification
-//! between the two. `rooms` shares a new room's key with twenty devices.
-//!
-//! It prints one line for each measure:
+//! Each measure prints one line, with the user-space instructions of every
+//! thread, the resident memory after it, and the most the process has held:
 //!
 //!     <measure> wall_ns=<n> instructions=<n> rss_kib=<n> hwm_kib=<n> <detail>
-//!
-//! `instructions` counts the user-space instructions of every thread of the
-//! process during the measure, with `inherit` set so that threads started
-//! later count too. `rss_kib` is the resident memory after it, and
-//! `hwm_kib` the most the process has held so far.
 
 const std = @import("std");
 const Io = std.Io;

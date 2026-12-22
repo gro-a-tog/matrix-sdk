@@ -1,10 +1,7 @@
-//! Matrix events as the client reads them: the few top-level fields it
-//! needs to file an event, and the event's bytes as they came, which the
-//! store keeps and an app decodes further.
-//!
-//! Every slice in an `Event` points into the document it was read from, or
-//! into the reader's arena for a string with escapes, so an `Event` lives
-//! as long as that document.
+//! Matrix events as the client reads them: the few top-level fields it needs
+//! to file an event, and the event's bytes as they came. Every slice of an
+//! `Event` points into the document it was read from, or into the reader's
+//! arena for a string with escapes.
 
 const std = @import("std");
 const json = @import("json.zig");

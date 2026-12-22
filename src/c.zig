@@ -1,10 +1,7 @@
-//! The C API of `include/matrix-sdk.h`, over `Client`. Each function has a
-//! Zig name and is exported under the header's prefixed name, as Zig's
-//! `lib/c.zig` exports libc, but strong and visible. A `matrix_client` is a
-//! `Handle`: the client, its `Io`, and the buffers that hold the strings it
-//! lends to C. Each struct the library writes into starts with its size, as
-//! Linux's `perf_event_attr` does, so that a program built with an older
-//! header keeps working with a newer library, and the other way round.
+//! The C API of `include/matrix-sdk.h`, over `Client`, exported under the
+//! header's prefixed names as Zig's `lib/c.zig` exports libc. Each struct the
+//! library writes into starts with its size, as Linux's `perf_event_attr`
+//! does, so that a program built with an older or a newer header keeps working.
 
 const std = @import("std");
 const Io = std.Io;

@@ -1,9 +1,8 @@
 //! The glob patterns of push rules, matched as matrix-rust-sdk matches them:
 //! case-insensitively, `*` for any run of characters and `?` for one, against
-//! the whole value, or for `content.body` against words of it. Case is folded
-//! during the compare, so a match allocates nothing. Folding covers ASCII
-//! only, where ruma folds all of Unicode. The search is modelled on
-//! `std.mem.findScalarPos` and `std.ascii.findIgnoreCasePos`.
+//! the whole value, or for `content.body` against its words. Case is folded
+//! during the compare, so a match allocates nothing, and for ASCII only,
+//! where ruma folds all of Unicode.
 
 const std = @import("std");
 

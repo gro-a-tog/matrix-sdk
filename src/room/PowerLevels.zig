@@ -1,10 +1,8 @@
-//! The power levels of a room: each user's level and the level each action
-//! needs, from the room's `m.room.power_levels` and the specification's
-//! defaults, with the creators from its `m.room.create`. In room version 12
-//! the creators rank above every level; before it, a room with no
-//! `m.room.power_levels` gives its creator 100. `parse` packs both into one
-//! block, as `std.array_hash_map` keeps an `IndexHeader` and its indexes,
-//! with the lists sorted by name for `std.sort.binarySearch`.
+//! The power levels of a room, from its `m.room.power_levels` and
+//! `m.room.create` and the specification's defaults. In room version 12 the
+//! creators rank above every level. `parse` packs both into one block, as
+//! `std.array_hash_map` keeps an `IndexHeader` and its indexes, with the
+//! lists sorted by name for `std.sort.binarySearch`.
 
 const PowerLevels = @This();
 
