@@ -38,13 +38,9 @@
 //!                          inviter, levels and rights read
 //!
 //! `interop`, `interop-late`, `push-decisions`, the `interop-media` modes,
-//! `interop-trust`, `interop-rooms` and `interop-info` are no measure. They show that matrix-rust-sdk and
-//! ours speak the same encryption and decide the same notifications:
-//! `.audit/probes/sdk-e2ee/interop.sh`,
-//! `.audit/probes/sdk-harden/interop.sh`,
-//! `.audit/probes/sdk-media/interop.sh`,
-//! `.audit/probes/sdk-trust/interop.sh` and
-//! `.audit/probes/sdk-rooms/interop.sh` run them beside our side.
+//! `interop-trust`, `interop-rooms` and `interop-info` are no measure. Run
+//! beside our side, they show that matrix-rust-sdk and ours speak the same
+//! encryption and decide the same notifications.
 //!
 //! The client uses matrix-sdk's SQLite store in DIR/rust, with its default
 //! settings, and the event cache that sync fills. `sync` keeps the session
@@ -323,8 +319,7 @@ fn show(event: &TimelineEvent) -> bool {
 }
 
 /// Bob in the small world's encrypted vault, doing a step for each line on
-/// stdin, beside `.audit/probes/sdk-harden/interop.sh`, which drives alice
-/// and the fake: `send` sends four messages; `read` prints every message
+/// stdin, beside alice on our side: `send` sends four messages; `read` prints every message
 /// in the vault with its session until four of alice's decrypted; `late`
 /// sends one more; `wait` prints alice's next message, which waits for its
 /// key; `retry` syncs and decrypts that message again; `quit` ends.
@@ -415,9 +410,8 @@ fn absorb(response: &matrix_sdk::sync::SyncResponse, room_id: &RoomId, bodies: &
     }
 }
 
-/// Bob, a step for each line on stdin, beside
-/// `.audit/probes/sdk-rooms/interop.sh`, which drives alice through
-/// `matrix-bench interop-rooms` and the fake: `create` makes an encrypted
+/// Bob, a step for each line on stdin, beside alice in
+/// `matrix-bench interop-rooms`: `create` makes an encrypted
 /// direct chat with alice, as `Client::create_dm` does; `accept ROOM` waits
 /// for alice's invite to ROOM and joins it; `send TEXT` syncs and sends
 /// TEXT to the room; `read TEXT` syncs until alice's TEXT decrypted there;
@@ -496,8 +490,7 @@ async fn interop_rooms(url: &str, dir: &Path) -> matrix_sdk::Result<()> {
     Ok(())
 }
 
-/// Bob, a step for each line on stdin, beside
-/// `.audit/probes/sdk-room-info/interop.sh`, which drives alice through
+/// Bob, a step for each line on stdin, beside alice in
 /// `matrix-bench interop-info`: `create` makes a room with power levels of
 /// bob's and invites alice; `accept ROOM` waits for alice's invite to ROOM,
 /// says who sent it, as `Room::invite_details` tells, joins, and reads the
@@ -1041,8 +1034,7 @@ async fn trust(counter: &Counter, url: &str, dir: &Path) -> matrix_sdk::Result<(
 }
 
 /// A device of USER in the small world, doing a step for each line on
-/// stdin, beside `.audit/probes/sdk-trust/interop.sh`, which drives the
-/// command-line client and the fake:
+/// stdin, beside our command-line client:
 ///
 /// - `bootstrap` makes the user's cross-signing keys, proving who the
 ///   user is with the password when the server asks;
