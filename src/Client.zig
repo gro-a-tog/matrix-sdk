@@ -1960,7 +1960,7 @@ fn applyState(client: *Client, r: *Room, e: Event, what: *Changes.What) !void {
         const algorithm = (try client.readStateFields(e.content)).algorithm orelse "unknown";
         if (try Room.setString(gpa, &r.encryption, algorithm)) what.state = true;
         r.encryption_settings = null;
-    }
+    } else what.other_state = true;
     try client.store.putState(r.store_id, t, state_key, e.raw);
 }
 

@@ -150,6 +150,7 @@ pub const Query = enum {
     put_state,
     add_state,
     load_members,
+    load_state,
     new_chunk,
     set_chunk_token,
     get_chunk_token,
@@ -249,6 +250,7 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     ,
     .add_state = "INSERT INTO state (room, type, state_key, json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT DO NOTHING",
     .load_members = "SELECT state_key, json FROM state WHERE room = ?1 AND type = 'm.room.member'",
+    .load_state = "SELECT state_key, json FROM state WHERE room = ?1 AND type = ?2 ORDER BY state_key",
     .new_chunk = "INSERT INTO chunk (room, prev_token) VALUES (?1, ?2) RETURNING id",
     .set_chunk_token = "UPDATE chunk SET prev_token = ?2 WHERE id = ?1",
     .get_chunk_token = "SELECT prev_token FROM chunk WHERE id = ?1",
@@ -881,6 +883,18 @@ pub fn getState(store: *Store, room: i64, event_type: []const u8, state_key: []c
     out.clearRetainingCapacity();
     try out.appendSlice(gpa, try s.getColumn([]const u8, 0));
     return true;
+}
+
+/// Calls `visitor.state(state_key, json)` for the current state event of
+/// `event_type` with each state key in `room`, in the order of the keys. The
+/// slices are valid during the call only.
+pub fn loadState(store: *Store, room: i64, event_type: []const u8, visitor: anytype) !void {
+    const s = try store.statement(.load_state);
+    defer s.reset();
+    try s.bindAll(.{ room, event_type });
+    while (try s.step(&store.diagnostics)) {
+        try visitor.state(try s.getColumn([]const u8, 0), try s.getColumn([]const u8, 1));
+    }
 }
 
 // End-to-end encryption.

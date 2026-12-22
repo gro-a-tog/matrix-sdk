@@ -63,7 +63,7 @@ pub const Changes = struct {
     };
 
     /// What changed in a room.
-    pub const What = bitpack struct(u16) {
+    pub const What = bitpack struct(u32) {
         /// The room is new to the client, or the user joined it.
         joined: bool = false,
         /// The user was invited.
@@ -101,13 +101,18 @@ pub const Changes = struct {
         /// Events that wait for their room key learnt anew why it is
         /// missing: a key came that reaches only later messages.
         missing: bool = false,
+        /// A state event came of a type that no other flag speaks for, such
+        /// as a room's image pack or its parent space. `Store.loadState`
+        /// reads those of one type.
+        other_state: bool = false,
+        _: u15 = 0,
 
         pub fn isEmpty(what: What) bool {
-            return @as(u16, @bitCast(what)) == 0;
+            return @as(u32, @bitCast(what)) == 0;
         }
 
         pub fn merge(a: What, b: What) What {
-            return @bitCast(@as(u16, @bitCast(a)) | @as(u16, @bitCast(b)));
+            return @bitCast(@as(u32, @bitCast(a)) | @as(u32, @bitCast(b)));
         }
 
         /// Writes the names of the flags that are set, joined by commas.

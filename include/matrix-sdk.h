@@ -191,7 +191,9 @@ enum {
     /* Events that wait for their room key learnt anew why: a key came
      * that reaches only later messages, and their item's missing says
      * MATRIX_MISSING_UNKNOWN_MESSAGE_INDEX. */
-    MATRIX_CHANGE_MISSING = 1u << 15
+    MATRIX_CHANGE_MISSING = 1u << 15,
+    /* A state event came of a type that no other flag speaks for. */
+    MATRIX_CHANGE_OTHER_STATE = 1u << 16
 };
 
 typedef struct matrix_change {

@@ -65,9 +65,13 @@ const Server = struct {
     /// Adds a state event to `room_id` from `sender`, as another device of
     /// theirs would send it.
     fn putState(s: *Server, room_id: []const u8, sender: []const u8, event_type: []const u8, content: []const u8) !void {
+        return s.putKeyedState(room_id, sender, event_type, "", content);
+    }
+
+    fn putKeyedState(s: *Server, room_id: []const u8, sender: []const u8, event_type: []const u8, state_key: []const u8, content: []const u8) !void {
         const world = s.hs.lock();
         defer s.hs.unlock();
-        _ = try world.addEvent(world.findRoom(room_id).?, .{ .type = event_type, .sender = sender, .state_key = "", .content = content });
+        _ = try world.addEvent(world.findRoom(room_id).?, .{ .type = event_type, .sender = sender, .state_key = state_key, .content = content });
     }
 
     fn say(s: *Server, room_id: []const u8, sender: []const u8, body: []const u8) !void {
@@ -291,6 +295,60 @@ test "a change of power levels reaches the next sync, and a sync without one kee
     try s.say(garden_id, carol, "@room look again");
     _ = try a.sync(.{});
     try expectEqual(highlights + 1, garden.push_highlight_count);
+}
+
+/// Writes each state event it visits as a line of its key, a tab and the
+/// `name` of its content.
+const StateList = struct {
+    out: *std.Io.Writer,
+
+    pub fn state(list: StateList, state_key: []const u8, json: []const u8) !void {
+        const parsed = try std.json.parseFromSlice(struct {
+            content: struct { name: []const u8 = "none" },
+        }, gpa, json, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try list.out.print("{s}\t{s}\n", .{ state_key, parsed.value.content.name });
+    }
+};
+
+test "the state events of one type list by key, after a restart and before the room loads" {
+    const s = try Server.start();
+    defer s.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buffer: [256]u8 = undefined;
+    const path = try std.mem.printSentinel(&path_buffer, ".zig-cache/tmp/{s}/alice.db", .{tmp.sub_path}, 0);
+    try s.putKeyedState(garden_id, alice, "org.example.pack", "cats", "{\"name\":\"Cats\"}");
+    try s.putKeyedState(garden_id, bob, "org.example.pack", "", "{\"name\":\"Room\"}");
+    try s.putKeyedState(garden_id, alice, "org.example.packs", "dogs", "{\"name\":\"Dogs\"}");
+    {
+        var a: Client = undefined;
+        try s.startClient(&a, "alice", "wonderland", path);
+        defer a.deinit();
+
+        try s.say(garden_id, bob, "nothing new");
+        _ = try a.sync(.{});
+        try expect(!changeOf(&a, garden_id).?.other_state);
+        try s.putState(garden_id, alice, "m.room.topic", "{\"topic\":\"Roses\"}");
+        _ = try a.sync(.{});
+        try expect(!changeOf(&a, garden_id).?.other_state);
+        // The key names one event, whose later content replaces it.
+        try s.putKeyedState(garden_id, alice, "org.example.pack", "cats", "{\"name\":\"Big cats\"}");
+        _ = try a.sync(.{});
+        const what = changeOf(&a, garden_id).?;
+        try expect(what.other_state);
+        try expect(!what.state);
+    }
+
+    var a: Client = try .init(gpa, io, .{ .store_path = path });
+    defer a.deinit();
+    var list: std.Io.Writer.Allocating = .init(gpa);
+    defer list.deinit();
+    try a.store.loadState(a.getRoom(garden_id).?.store_id, "org.example.pack", StateList{ .out = &list.writer });
+    try expectEqualStrings("\tRoom\ncats\tBig cats\n", list.written());
+    list.clearRetainingCapacity();
+    try a.store.loadState(a.getRoom(garden_id).?.store_id, "org.example.none", StateList{ .out = &list.writer });
+    try expectEqualStrings("", list.written());
 }
 
 test "a room without power levels gives its creator 100 and everyone else 0" {
