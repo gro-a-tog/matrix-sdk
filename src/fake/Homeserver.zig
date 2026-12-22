@@ -1,12 +1,9 @@
 //! A fake Matrix homeserver over HTTP, serving a `World` on 127.0.0.1: the
-//! part of the client-server API that the client speaks, end-to-end
-//! encryption's keys and to-device messages among it, and a few routes
-//! under `/_fake/` that a test or the benchmark drives it with.
-//!
-//! It runs one thread to accept connections and one for each connection,
-//! as std's own HTTP tests serve (`lib/std/http/test.zig`), and a lock
-//! guards the world. A sync with a timeout waits on a condition that any
-//! change of the world signals.
+//! part of the client-server API the client speaks, and a few routes under
+//! `/_fake/` that tests and the benchmark drive it with. One thread accepts
+//! connections and one serves each, as `lib/std/http/test.zig` serves, and a
+//! lock guards the world. A sync with a timeout waits on a condition that
+//! any change of the world signals.
 
 const Homeserver = @This();
 
@@ -42,9 +39,8 @@ request_log: ?*Io.Writer = null,
 /// The other users' devices of the encrypted benchmark world, which
 /// `POST /_fake/share-room-keys` sends room keys from.
 bots: ?*Bots = null,
-/// Whether the server lacks the authenticated media API of v1.11, as a
-/// server from before it does, and answers its routes with
-/// `M_UNRECOGNIZED`.
+/// Whether the server lacks the authenticated media API of v1.11 and
+/// answers its routes with `M_UNRECOGNIZED`.
 is_legacy_media: bool = false,
 /// How many files and thumbnails it has served.
 media_requests: u32 = 0,
@@ -529,7 +525,6 @@ fn handleLogin(hs: *Homeserver, request: *http.Server.Request, body: []const u8,
     return respond(request, w.buffered(), .ok);
 }
 
-/// What the client's filter asks of a sync.
 /// What a sync's filter asks of the response.
 const SyncFilter = struct {
     timeline_limit: u32 = 10,
@@ -793,9 +788,9 @@ fn isUserId(s: []const u8) bool {
 }
 
 /// `POST /rooms/{roomId}/forget`, for a room the user has left. The fake
-/// keeps no record of it: a sync names a room the user left only in the
-/// first sync after the leave, which Synapse sends after a forget too, and
-/// the fake takes no filter with `include_leave`, which would name it again.
+/// keeps no record of it: a sync names a left room only in the first sync
+/// after the leave, as Synapse does after a forget too, and the fake takes
+/// no filter with `include_leave`.
 fn handleForget(hs: *Homeserver, request: *http.Server.Request, session: World.Session, room_id: []const u8) HandleError!void {
     const world = hs.lock();
     defer hs.unlock();
@@ -1160,35 +1155,31 @@ fn handlePushRule(hs: *Homeserver, request: *http.Server.Request, target: Target
     };
 }
 
-/// The routes that drive the fake: `POST /_fake/inject?events=N&rooms=M`
-/// adds messages, `POST /_fake/drop-next-sync` cuts the next sync's
-/// response in half, `POST /_fake/corrupt-next-sync` breaks it after its
-/// device parts, and `POST /_fake/share-room-keys?user=ID` sends the
-/// room keys of the encrypted benchmark world to each device of the user
-/// that has uploaded its keys, `GET /_fake/to-device-count?sender=ID`
-/// counts the to-device messages the user has sent, and with `&user=ID`
-/// those it sent to one user, `GET /_fake/last-session?room=ID` names the
-/// Megolm session of the room's newest encrypted event,
-/// `GET /_fake/media-requests` counts the files and thumbnails it served,
-/// `POST /_fake/replay?room=ID` sends the room's newest message again
-/// under a new event id, as a hostile server may,
-/// `POST /_fake/hold-to-device?user=ID` keeps the user's to-device
-/// messages from now on out of every sync until
-/// `POST /_fake/release-to-device`,
-/// `POST /_fake/hide-keys?user=ID` leaves the user's devices out of
-/// `/keys/query` until `POST /_fake/show-keys?user=ID` puts them back and
-/// reports the change in the next syncs of those who share a room with
-/// the user, and
-/// `POST /_fake/rotation?room=ID&msgs=N` gives each Megolm session of the
-/// room N messages,
-/// `POST /_fake/event?room=ID` adds the event of its body, an object of
-/// `type`, `sender`, `content` and an optional `state_key`, and
-/// `PUT /_fake/account-data?user=ID&type=TYPE` sets the user's global
-/// account data of the type to its body. `GET /_fake/backup-count?user=ID`
-/// counts the room keys of the user's current key backup.
-/// `POST /_fake/limit-next` answers the next request that has an access
-/// token with 429 `M_LIMIT_EXCEEDED`. `POST /_fake/require-password` makes
-/// an upload of cross-signing keys ask for the user's password.
+/// The routes that drive the fake, under `/_fake/`:
+/// - `POST inject?events=N&rooms=M`: adds messages.
+/// - `POST drop-next-sync`, `POST corrupt-next-sync`: cut the next sync's
+///   response in half, or break it after its device parts.
+/// - `POST share-room-keys?user=ID`: sends the benchmark world's room keys
+///   to each device of the user that uploaded its keys.
+/// - `GET to-device-count?sender=ID[&user=ID]`: the to-device messages the
+///   sender sent, to anyone or to one user.
+/// - `GET last-session?room=ID`: the session of the newest encrypted event.
+/// - `GET media-requests`: the files and thumbnails served.
+/// - `POST replay?room=ID`: the newest message again under a new event id,
+///   as a hostile server may send it.
+/// - `POST hold-to-device?user=ID`, `POST release-to-device`: keep the
+///   user's to-device messages out of every sync, and let them through.
+/// - `POST hide-keys?user=ID`, `POST show-keys?user=ID`: leave the user's
+///   devices out of `/keys/query`, and put them back as a change.
+/// - `POST rotation?room=ID&msgs=N`: N messages per Megolm session.
+/// - `POST event?room=ID`: adds the event of the body, of `type`, `sender`,
+///   `content` and an optional `state_key`.
+/// - `PUT account-data?user=ID&type=TYPE`: sets the user's account data.
+/// - `GET backup-count?user=ID`: the room keys of the current backup.
+/// - `POST limit-next`: answers the next request with an access token 429
+///   `M_LIMIT_EXCEEDED`.
+/// - `POST require-password`: an upload of cross-signing keys asks for the
+///   user's password.
 fn handleFake(hs: *Homeserver, request: *http.Server.Request, target: Target, path: []const u8, body: []const u8) HandleError!void {
     var buffer: [32]u8 = undefined;
     if (std.mem.eql(u8, path, "/_fake/event")) {
