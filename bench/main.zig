@@ -690,6 +690,13 @@ const Bench = struct {
         try b.out.writeByte('\n');
     }
 
+    /// Alice, a step for each line on stdin, while the rival drives bob:
+    /// `create` makes an encrypted room that invites bob; `accept ROOM` waits
+    /// for bob's invite to ROOM and joins it; `send TEXT` syncs and sends
+    /// TEXT; `read TEXT` syncs until bob's TEXT decrypted, printing each
+    /// message of his it sees; `leave` leaves the room; `check TEXT` syncs and
+    /// says whether bob's TEXT decrypted; `quit` ends. Each step prints a line
+    /// that starts with "alice" when it is done.
     fn interopRooms(b: Bench, url: []const u8, dir: []const u8) !void {
         const bob = "@bob:fake.local";
         var path_buffer: [512]u8 = undefined;

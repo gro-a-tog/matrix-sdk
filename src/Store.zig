@@ -1,37 +1,13 @@
 //! What the client keeps between runs, in one SQLite database: the session,
-//! the sync token, the rooms with their state, and their events in chunks.
-//!
-//! A chunk is a run of events with no gap between them. A sync appends to
-//! the room's newest chunk, and a sync that the server cut short (a
-//! `limited` timeline) starts a new one whose `prev_token` pages back over
-//! the gap. Paging back prepends to the chunk with smaller indices, and when
-//! it reaches an event an older chunk holds, the two chunks become one.
-//!
-//! With end-to-end encryption on, the store also keeps the device's Olm
-//! account, its Olm sessions, the Megolm sessions of rooms with the
-//! fingerprints of the events each decrypted, the devices of the users it
-//! shares keys with, what each encrypted event decrypted to and from which
-//! device, and the sessions that events wait for. Each session is a libolm
-//! pickle, encrypted with the key the caller gives.
-//!
-//! The event table has the same columns with encryption as without, since
-//! each column costs every event, and most events come in the clear. What
-//! an event decrypted to is a row of its own in `event_clear`. An event
-//! that waits for a session costs no row and no index entry: the store
-//! keeps one row for each room and session that events wait for, with the
-//! first and the last row of those events, and looks between them only
-//! when that session comes. A room key from a device the client did not
-//! know yet is kept the same way, with the first and the last row of the
-//! events it decrypted, until the keys of its sender's devices come and
-//! name the device or refuse the key. It is a row of `value`, keyed by its
-//! sender and session, and not a table of its own, since SQLite reads the
-//! schema of every table at each open, and few keys wait so.
-//!
-//! Each statement is prepared the first time it runs and kept until the
-//! store closes, so that opening costs only the statements that run, and
-//! each sync writes in one transaction. Modelled on zig-sqlite3's `Database` and
-//! `Statement`, which it wraps, and on `std.enums.EnumArray` for the table
-//! of statements.
+//! the sync token, the rooms with their state, and their events in chunks,
+//! runs with no gap between them. A `limited` sync starts a new chunk whose
+//! `prev_token` pages back over the gap, and paging back merges chunks that
+//! meet. With encryption on, it also keeps libolm pickles encrypted with the
+//! caller's key, devices, and what events decrypted to. A waiting event
+//! costs no row: one row per room and session names the first and the last
+//! waiting event. Rare records are rows of `value`, since SQLite reads the
+//! schema of every table at each open. Statements are prepared on first use
+//! and kept until close. Modelled on zig-sqlite3's `Database` and `Statement`.
 
 const Store = @This();
 
@@ -138,9 +114,7 @@ const schema =
 ;
 
 /// The version of the schema in `PRAGMA user_version`, and the steps that
-/// bring an older store to it, one for each version. A store of version 0
-/// that has an event table was written before encryption; a new one gets
-/// every table from `schema` and needs no step. The steps run after
+/// bring an older store to it, one per version. The steps run after
 /// `schema`, so the tables it adds are there for them.
 const schema_version = 3;
 const migrations = [schema_version][:0]const u8{
@@ -327,13 +301,11 @@ const sql: std.enums.EnumArray(Query, []const u8) = .init(.{
     .get_waiting = "SELECT first_event, last_event FROM waiting_session WHERE room = ?1 AND session_id = ?2",
     .delete_waiting = "DELETE FROM waiting_session WHERE room = ?1 AND session_id = ?2",
     .load_waiting_sessions = "SELECT room, session_id FROM waiting_session",
-    // A room key from a device not known yet is the row of `value` whose
-    // key is "unchecked:", its sender, a unit separator and its session,
-    // and whose value is the room and the first and the last row of its
-    // events as a JSON array. The keys of one sender lie between its
-    // prefix ending in the separator and the same ending in a space, which
-    // SQLite searches by the table's key; one whose session holds a
-    // separator is another sender's whose id holds one.
+    // A room key from a device not known yet is the row of `value` keyed
+    // "unchecked:", its sender, a unit separator and its session, whose value
+    // is the room and the first and the last row of its events as a JSON
+    // array. A sender's keys lie between its prefix ending in the separator
+    // and the same ending in a space.
     .put_unchecked =
     \\INSERT INTO value (key, value) VALUES ('unchecked:' || ?1 || char(31) || ?2, json_array(?3, ?4, ?5))
     \\ON CONFLICT (key) DO UPDATE SET value = json_array(?3, min(value ->> '$[1]', ?4), max(value ->> '$[2]', ?5))
@@ -619,9 +591,8 @@ pub fn loadRooms(store: *Store, visitor: anytype) !void {
 /// Forgets the room `room` and all the store holds of it: its row, its
 /// state, its chunks and events with what they decrypted to, its receipts
 /// and account data, and the room keys from unknown devices and the
-/// sessions that its events wait for. The device's Megolm sessions stay,
-/// as matrix-rust-sdk keeps them when it forgets a room, so that the
-/// room's history reads again should the user come back to it.
+/// sessions that its events wait for. The device's Megolm sessions stay, as
+/// in matrix-rust-sdk, so the history reads again if the user comes back.
 pub fn deleteRoom(store: *Store, room: i64) Error!void {
     // What an event decrypted to goes before the event that names it.
     const queries = [_]Query{
@@ -919,14 +890,10 @@ pub fn getState(store: *Store, room: i64, event_type: []const u8, state_key: []c
 
 // End-to-end encryption.
 
-/// Writes the pickle of the Olm session `session_id` with the device whose
-/// identity key is `sender_key`.
 /// Copies the pickled Olm account into memory from `gpa` and returns it,
 /// or null when the store has none. It has a table of its own: at near
-/// 5 KiB it runs onto overflow pages, and in the value table, which keeps
-/// each row in the tree its lookups search, SQLite read all of it whenever
-/// a lookup of another key compared against it, as SQLite's page on
-/// tables without a rowid warns of large rows.
+/// 5 KiB it runs onto overflow pages, which SQLite reads whole whenever a
+/// lookup in a table without a rowid compares against it.
 pub fn getOlmAccount(store: *Store, gpa: std.mem.Allocator) (Error || std.mem.Allocator.Error)!?[]u8 {
     const s = (try store.first(.get_olm_account, .{})) orelse return null;
     defer s.reset();
@@ -937,6 +904,8 @@ pub fn putOlmAccount(store: *Store, pickle: []const u8) Error!void {
     return store.run(.put_olm_account, .{pickle});
 }
 
+/// Writes the pickle of the Olm session `session_id` with the device whose
+/// identity key is `sender_key`.
 pub fn putOlmSession(store: *Store, sender_key: []const u8, session_id: []const u8, pickle: []const u8, last_used: i64) Error!void {
     return store.run(.put_olm_session, .{ sender_key, session_id, pickle, last_used });
 }
@@ -1217,7 +1186,6 @@ test Store {
     const newer = try store.newChunk(room, "p2");
     const c = (try store.putEvent(room, newer, 0, "$c", "{\"event_id\":\"$c\"}", .{})).?;
     try std.testing.expect(c > b);
-    // Events wait between the first and the last row recorded.
     try store.putWaiting(room, "S", .{ .first_event = c, .last_event = c });
     try store.putWaiting(room, "S", .{ .first_event = b, .last_event = b });
     try std.testing.expectEqual(Waiting{ .first_event = b, .last_event = c }, (try store.getWaiting(room, "S")).?);
@@ -1248,7 +1216,6 @@ test Store {
     try store.loadEvents(newer, 1, 10, Visitor{ .list = &seen });
     try std.testing.expectEqualSlices(i64, &.{ 0, -1, -2 }, seen.items);
 
-    // A redaction forgets what the event decrypted to.
     try store.setEventJson(room, "$b", "{\"event_id\":\"$b\",\"content\":{}}");
     const Plain = struct {
         fn event(_: @This(), _: i64, _: i64, _: []const u8, decrypted: ?[]const u8, sender_device: ?[]const u8) !void {
@@ -1433,7 +1400,6 @@ test "a store of version 1 moves what events decrypted to out of the event table
         }
     };
     try store.loadEvents(1, 10, 10, Visitor{});
-    // The columns are gone, and with them their cost to each event.
     try std.testing.expectError(error.SqlLogic, store.db.exec("SELECT missing_session FROM event", null));
     try std.testing.expectEqual(@as(i32, schema_version), try store.db.getUserVersion(&store.diagnostics));
 }
@@ -1457,7 +1423,6 @@ test "a store of version 2 moves the Olm account out of the value table" {
     const next_batch = (try store.getValue(gpa, "next_batch")).?;
     defer gpa.free(next_batch);
     try std.testing.expectEqualStrings("s1", next_batch);
-    // A new pickle takes the old one's place.
     try store.putOlmAccount("b");
     const replaced = (try store.getOlmAccount(gpa)).?;
     defer gpa.free(replaced);

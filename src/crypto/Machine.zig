@@ -1,46 +1,12 @@
 //! What a device needs for end-to-end encryption, apart from the requests
-//! that carry it: its Olm account, its Olm sessions with other devices, the
-//! Megolm sessions that decrypt each room's events, the session it sends
-//! with in each room and whom that session went to, and the devices of the
-//! users it shares keys with. `Client` makes the requests, and hands this
-//! what they bring.
-//!
-//! Each session lives in the store as a libolm pickle, encrypted with the
-//! key the caller gives, and in memory once it is first needed: a store
-//! opens without reading a session, and a room's events decrypt with the
-//! sessions they name. What the device trusts, from cross-signing and
-//! verification, is `trust`, which `Trust` keeps and decides.
-//!
-//! A Megolm session remembers, for each message index it decrypted, a
-//! fingerprint of the event that carried it, so that a server that sends
-//! an old message again under another id is refused. A room key counts
-//! only when the Olm session it came over and the Ed25519 key it claims
-//! are those of the sending device, once its keys are known. An Olm
-//! message that does not decrypt marks its sender's session as wedged,
-//! which the client mends with a new session and an `m.dummy`.
-//!
-//! A room's encrypted events decrypt in batches (`Batch`): their messages
-//! are read, each session's signatures are checked together in one
-//! multi-scalar check (`olm.megolm.decryptBatch`), and each event is then
-//! checked as it would be alone, in order, so that replays and failures
-//! come out as one decryption after another gives them. A message whose
-//! signature fails fails alone.
-//!
-//! A room key from a device whose keys the machine does not know yet
-//! decrypts, and its events say that the device is unknown. The client
-//! asks for the keys of such a sender's devices after the sync
-//! (`queries`), and once they come it checks each such key again
-//! (`checkSession`): a match names the device, and a mismatch refuses the
-//! key.
-//!
-//! What a transaction changes in memory must not outlive it, so `rollback`
-//! undoes the transaction and forgets every session, which the next use
-//! reads from the store again; `commit` writes the fingerprints the
-//! transaction gathered and commits.
-//!
-//! Modelled on `std.http.Client` for a type that owns state and takes an
-//! allocator and an `Io`, with `std.hash_map.Auto` and
-//! `std.hash_map.String` keeping what it has loaded.
+//! that carry it: its Olm account and sessions, the Megolm sessions that
+//! decrypt each room and the one it sends with, and the devices of the users
+//! it shares keys with. Sessions live in the store as libolm pickles,
+//! encrypted with the caller's key, and are read into memory when first
+//! needed. A Megolm session keeps a fingerprint of the event at each message
+//! index it decrypted, so a replayed message is refused. `rollback` forgets
+//! every session, so memory holds no ratchet the store lacks. Modelled on
+//! `std.http.Client`.
 
 const Machine = @This();
 
@@ -72,10 +38,9 @@ curve25519: EncodedKey = undefined,
 ed25519: EncodedKey = undefined,
 /// Whether the server has the device's keys.
 has_uploaded: bool = false,
-/// When the account was made, in milliseconds since the epoch as this
-/// machine's clock read, or null for an account a store kept from before
-/// stores noted it. An event sent before then found no device to share
-/// its room key with.
+/// When the account was made, in milliseconds since the epoch by this
+/// machine's clock, or null when the store does not know. An event sent
+/// before then found no device to share its room key with.
 account_since_ms: ?i64 = null,
 /// How many one-time keys the server holds for the device, as the latest
 /// sync or upload said, or null before either.
@@ -183,11 +148,8 @@ pub const GroupSession = struct {
     /// Whether it came forwarded rather than from its sender.
     is_imported: bool,
     /// The message indices the session decrypted, in order, each with a
-    /// fingerprint of the event that carried it. Read from the store when
-    /// the session first decrypts in a transaction, and let go when the
-    /// transaction commits, so that memory holds no fingerprints between
-    /// syncs. The entries the store lacks, which the commit writes as one
-    /// batch, say so.
+    /// fingerprint of the event that carried it. Read from the store on first
+    /// use in a transaction and let go at commit; entries the store lacks say so.
     seen: std.ArrayList(Seen) = .empty,
     /// Whether `seen` holds what the store keeps, as for a session new to
     /// the store, which has decrypted nothing.
@@ -843,8 +805,7 @@ pub fn receiveToDevice(m: *Machine, store: *Store, e: Event) !?RoomKey {
     };
 }
 
-/// Whether `err` is one the store fails with, which the caller must see,
-/// as `src/c.zig` sorts errors by their set.
+/// Whether `err` is one the store fails with, which the caller must see.
 fn isStoreError(err: anyerror) bool {
     const names = @typeInfo(Store.Error).error_set.error_names orelse return false;
     for (names) |name| {
@@ -1432,12 +1393,10 @@ pub fn sessionKey(text: []const u8) ?EncodedKey {
     return canonical_json.encodeKey(id);
 }
 
-/// The encrypted events of a timeline, a page, or the events that waited
-/// for a room key, as `beginBatch` and `decryptAt` decrypt them together:
-/// up to `max_items` messages at a time are read, their signatures are
-/// checked one session at a time in one batch each, and their plaintexts
-/// go into buffers that keep their capacity, so that a batch allocates
-/// nothing for each message, and nothing at all once warm.
+/// The encrypted events that `beginBatch` and `decryptAt` decrypt together:
+/// up to `max_items` messages are read, each session's signatures are
+/// checked in one batch, and the plaintexts go into buffers that keep their
+/// capacity, so that a warm batch allocates nothing.
 pub const Batch = struct {
     room_id: []const u8 = "",
     events: []const Event = &.{},
@@ -1712,8 +1671,7 @@ const key_request_prefix = "key_request:";
 /// session, whose value is the request's id.
 pub const KeyRequestKey = [key_request_prefix.len + @sizeOf(EncodedKey)]u8;
 
-/// The store's key of the request for the session `session_id`, as
-/// `trust.zig` keys its requests for secrets.
+/// The store's key of the request for the session `session_id`.
 pub fn keyRequestKey(session_id: *const EncodedKey) KeyRequestKey {
     var key: KeyRequestKey = undefined;
     @memcpy(key[0..key_request_prefix.len], key_request_prefix);
@@ -1844,8 +1802,6 @@ pub fn getUser(m: *Machine, store: *Store, user_id: []const u8) !*User {
     return user;
 }
 
-/// Follows the devices of each of `user_ids`, as members of an encrypted
-/// room. A user new to the device has an out-of-date list.
 /// Whether memory tells that the client follows the device list of every
 /// user of `user_ids`, so that `trackUsers` would write nothing.
 pub fn isTracking(m: *const Machine, user_ids: []const []const u8) bool {
@@ -1856,6 +1812,8 @@ pub fn isTracking(m: *const Machine, user_ids: []const []const u8) bool {
     return true;
 }
 
+/// Follows the devices of each of `user_ids`, as members of an encrypted
+/// room. A user new to the device has an out-of-date list.
 pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
         const user = try m.getUser(store, user_id);
@@ -1866,15 +1824,11 @@ pub fn trackUsers(m: *Machine, store: *Store, user_ids: []const []const u8) !voi
     }
 }
 
-/// Marks the device lists of the users a sync names in
-/// `device_lists.changed` or `left` as out of date, and puts among
-/// `queries` those the client follows, whose trust it notes first so that
-/// the answer can tell whether it changed, and those from whom a room key
-/// waits for its check, since the change may be the device it came from.
-/// A list already out of date, as a new member's is, holds no trust that
-/// an answer could change: it waits, as before, for the query the client
-/// makes when it needs the devices. So does a user named twice, whose list
-/// the first name put out of date.
+/// Marks out of date the device lists of the users a sync names in
+/// `device_lists.changed` or `left`, and puts among `queries` those the
+/// client follows, noting their trust first so that the answer can tell
+/// whether it changed, and those from whom a room key waits for its check.
+/// A list already out of date waits for the query made when it is needed.
 pub fn markChanged(m: *Machine, store: *Store, user_ids: []const []const u8) !void {
     for (user_ids) |user_id| {
         const has_unchecked = try store.hasUnchecked(user_id);
@@ -2043,10 +1997,6 @@ fn readDeviceKeys(object: []const u8, device_id: []const u8, arena: Allocator) j
 
 // Sharing a room's key.
 
-/// The room's Megolm session for sending: the one it has, or a new one
-/// when there is none, when the old one has sent `rotation_period_msgs`
-/// messages or lived `rotation_period_ms`, or when a device it went to is
-/// no longer among `recipients`, as when its user left.
 /// The outbound Megolm session of `room_id` in memory when it encrypts for
 /// `recipients` without a rotation, so that `outboundSession` would write
 /// nothing, or null.
@@ -2055,6 +2005,10 @@ pub fn currentOutbound(m: *Machine, room_id: []const u8, settings: RoomSettings,
     return if (m.mustRotate(out, settings, recipients)) null else out;
 }
 
+/// The room's Megolm session for sending: the one it has, or a new one
+/// when there is none, when the old one has sent `rotation_period_msgs`
+/// messages or lived `rotation_period_ms`, or when a device it went to is
+/// no longer among `recipients`, as when its user left.
 pub fn outboundSession(m: *Machine, store: *Store, room_id: []const u8, settings: RoomSettings, recipients: []const Recipient) !*Outbound {
     const gpa = m.gpa;
     const current = m.outbound.get(room_id) orelse try m.loadOutbound(store, room_id);
