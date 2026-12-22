@@ -26,6 +26,16 @@ The project follows Zig master, as zui does. `/home/wizard/projects/zig/zui/AGEN
 - Values are snake_case, and types are TitleCase.
 - Pass context: no global client, no global `io`.
 
+## Comments
+
+Comments follow std's. A doc comment states the contract in one to three
+lines: what the declaration does or returns, who owns memory, what its
+errors mean. An inline comment says why when the code cannot: a
+specification section, a constraint of a platform or library, an
+invariant. History, dates, incidents and the paths of notes outside the
+code belong in commit messages, since a reader of the code cannot use
+them.
+
 ## Libraries
 
 Libraries come from the owner's forge, `https://github.com/gro-a-tog`. It has `sqlite` and `zig-sqlite3`. Fetch a library by commit, and prove in a scratch directory that it builds with the installed compiler before you depend on it. Ask the owner before a library from anywhere else.
