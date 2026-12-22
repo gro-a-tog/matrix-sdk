@@ -1,6 +1,5 @@
-//! What a room tells of its people, against the fake homeserver: who sent
-//! an invite, the power levels and what they allow, and profiles, the
-//! user's own and others'. Each test starts a fresh world of
+//! What a room tells of its people, against the fake homeserver: inviters,
+//! power levels and profiles. Each test starts a fresh world of
 //! `fake.World.initSmall`, with alice, bob and carol.
 
 const std = @import("std");
@@ -141,10 +140,8 @@ test "an invite names who sent it, in the sync of the one invited and after a re
     try expectEqual(Room.Membership.invite, party.membership);
     try expectEqualStrings(carol, a.getInviter(party) orelse no_one);
     try expectEqualStrings(carol, party.members.get(alice).?.sender orelse no_one);
-    // A room alice joined has no inviter.
     try expectEqual(@as(?[]const u8, null), a.getInviter(a.getRoom(garden_id).?));
 
-    // Alice makes a room and invites carol, whose sync names her.
     const den = try a.createRoom(.{ .name = "Den", .is_encrypted = false });
     const den_id = try gpa.dupe(u8, den.id);
     defer gpa.free(den_id);
@@ -158,7 +155,6 @@ test "an invite names who sent it, in the sync of the one invited and after a re
         try expectEqual(Room.Membership.invite, invited.membership);
         try expectEqualStrings(alice, c.getInviter(invited) orelse no_one);
     }
-    // The store keeps it: a restart reads it with the room's members.
     var c = try Client.init(gpa, io, .{ .store_path = path });
     defer c.deinit();
     const stored = c.getRoom(den_id).?;
@@ -166,7 +162,6 @@ test "an invite names who sent it, in the sync of the one invited and after a re
     try c.load(stored);
     try expectEqualStrings(alice, c.getInviter(stored) orelse no_one);
 
-    // Once carol joins, she changed her membership herself.
     _ = try c.join(den_id, .{});
     try expectEqual(@as(?[]const u8, null), c.getInviter(stored));
     try expectEqual(@as(?[]const u8, null), stored.members.get(carol).?.sender);
@@ -211,8 +206,8 @@ test "power levels a room's creator sets give each member the level and rights t
     var b: Client = undefined;
     try s.startClient(&b, "bob", "builder", ":memory:");
     defer b.deinit();
-    // A room of version 11, whose creator the levels name, as rooms made
-    // before version 12 do; a room of version 12 has a test of its own below.
+    // A room of version 11, whose levels name its creator; version 12 has a
+    // test of its own below.
     const den = try a.createRoom(.{
         .name = "Den",
         .invite = &.{ bob, carol },
@@ -226,8 +221,6 @@ test "power levels a room's creator sets give each member the level and rights t
     _ = try b.sync(.{});
     _ = try a.sync(.{});
 
-    // Each client reads the same levels: alice's from her room, and bob's
-    // from his.
     for ([_]struct { *Client, *Room }{ .{ &a, den }, .{ &b, room } }) |pair| {
         const levels = try pair[0].getPowerLevels(pair[1]);
         try expect(levels.has_event);
@@ -269,7 +262,6 @@ test "a change of power levels reaches the next sync, and a sync without one kee
     try expectEqual(@as(i64, 0), before.getUserLevel(carol));
     try expect(!before.allows(carol, .{ .notify = "room" }));
 
-    // A sync that brings no power levels leaves them be.
     try s.say(garden_id, bob, "nothing new");
     _ = try a.sync(.{});
     try expect(!changeOf(&a, garden_id).?.power_levels);
@@ -283,7 +275,6 @@ test "a change of power levels reaches the next sync, and a sync without one kee
     _ = try a.sync(.{});
     try expectEqual(highlights, garden.push_highlight_count);
 
-    // Alice raises carol and the level of everyone else.
     try s.putState(garden_id, alice, "m.room.power_levels",
         \\{"users":{"@alice:fake.local":100,"@carol:fake.local":75},"users_default":20,"kick":60}
     );
@@ -297,7 +288,6 @@ test "a change of power levels reaches the next sync, and a sync without one kee
     try expect(!after.allows(bob, .{ .kick = carol }));
     try expect(after.allows(carol, .{ .notify = "room" }));
 
-    // Now her `@room` highlights, as the push rules read the new levels.
     try s.say(garden_id, carol, "@room look again");
     _ = try a.sync(.{});
     try expectEqual(highlights + 1, garden.push_highlight_count);
@@ -402,8 +392,7 @@ test "the user's own profile follows their display-name change, and the store ke
         try expectEqualStrings("alice", a.profile.profile.display_name.?);
         try expectEqual(@as(?[]const u8, null), a.profile.profile.avatar_url);
 
-        // Alice renames herself on another device: each of her rooms
-        // tells, and the client takes it once.
+        // Each of her rooms tells of the rename, and the client takes it once.
         try s.setProfile(alice, "Alice Liddell", "mxc://fake.local/alice");
         _ = try a.sync(.{});
         try expect(a.changes.has_profile);
@@ -411,18 +400,15 @@ test "the user's own profile follows their display-name change, and the store ke
         try expectEqualStrings("mxc://fake.local/alice", a.profile.profile.avatar_url.?);
         try expectEqualStrings("Alice Liddell", a.getRoom(garden_id).?.members.get(alice).?.display_name.?);
 
-        // A sync that brings nothing of hers changes nothing.
         try s.say(garden_id, bob, "hello");
         _ = try a.sync(.{});
         try expect(!a.changes.has_profile);
 
-        // A profile call for her own takes what the server says.
         s.renameQuietly(alice, "Alice");
         try expectEqualStrings("Alice", (try a.fetchProfile(alice)).display_name.?);
         try expectEqualStrings("Alice", a.profile.profile.display_name.?);
     }
-    // The store keeps it for the next start, and an older join does not
-    // undo it.
+    // An older join does not undo what the store keeps.
     var a = try Client.init(gpa, io, .{ .store_path = path });
     defer a.deinit();
     try expectEqualStrings("Alice", a.profile.profile.display_name.?);
@@ -432,7 +418,6 @@ test "the user's own profile follows their display-name change, and the store ke
     try expect(!a.changes.has_profile);
     try expectEqualStrings("Alice", a.profile.profile.display_name.?);
 
-    // Logging out forgets it.
     try a.logout();
     try expectEqual(@as(?[]const u8, null), a.profile.profile.display_name);
 }

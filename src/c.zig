@@ -1,17 +1,10 @@
-//! The C API of `include/matrix-sdk.h`, over `Client`. Each function here
-//! has a Zig name and is exported under the header's name, which carries
-//! the library's prefix, as `lib/c.zig` of Zig's own libc exports its
-//! functions with `@export` under their C names. Unlike `lib/c.zig`, the
-//! symbols are strong and visible, since they are the library's interface.
-//!
-//! A `matrix_client` is a `Handle`: the client, the `Io` it runs on, and
-//! the buffers that hold the strings it lends to C.
-//!
-//! Each struct the library writes into starts with its size, which the
-//! caller sets and `writeSized` reads before it writes, as Linux reads the
-//! `size` of `perf_event_attr` and `sched_attr` (`std.os.linux`): a struct
-//! grows at its end, and a program built with an older header keeps
-//! working with a newer library, and the other way round.
+//! The C API of `include/matrix-sdk.h`, over `Client`. Each function has a
+//! Zig name and is exported under the header's prefixed name, as Zig's
+//! `lib/c.zig` exports libc, but strong and visible. A `matrix_client` is a
+//! `Handle`: the client, its `Io`, and the buffers that hold the strings it
+//! lends to C. Each struct the library writes into starts with its size, as
+//! Linux's `perf_event_attr` does, so that a program built with an older
+//! header keeps working with a newer library, and the other way round.
 
 const std = @import("std");
 const Io = std.Io;
@@ -244,12 +237,9 @@ fn identityKeys(h: *Handle, curve25519: ?*String, ed25519: ?*String) callconv(.c
     return .ok;
 }
 
-/// Copies `value` into the caller's `out`: no more bytes than the
-/// caller's `size`, which names the size of the struct it was built with,
-/// and `size` set to how many, as Linux copies a `perf_event_attr` back.
-/// A caller built with an older header passes a smaller struct, whose end
-/// this leaves alone; one built with a newer header learns from `size`
-/// which of its fields this library wrote.
+/// Copies `value` into the caller's `out`, no more bytes than the `size`
+/// it starts with, and sets `size` to how many, as Linux copies a
+/// `perf_event_attr` back.
 fn writeSized(comptime T: type, out: *T, value: T) Status {
     const size = out.size;
     if (size < @sizeOf(usize)) return .invalid_argument;

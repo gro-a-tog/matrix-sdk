@@ -1,24 +1,11 @@
 //! One verification by emoji between this device and another, as the
-//! specification's "Key verification framework" and `m.sas.v1` give it:
-//! a request, its ready, a start, its accept, the two keys, the two MACs
-//! and the two dones, or a cancel at any step.
-//!
-//! The flow runs to-device, between two devices, with the transaction id
-//! as its id, or in a room, between two users, with the id of the request
-//! event. It knows nothing of how its events travel: each step writes the
-//! content it sends into an `Outbox`, which `Trust` hands to the client,
-//! and the caller hands it each event that arrives. It reads the clock
-//! the caller gives, so that the timeouts of the specification, ten
-//! minutes for a request and for SAS five minutes in all and one between
-//! events as matrix-rust-sdk keeps them, end the flow with `m.timeout`.
-//!
-//! The strings it MACs and derives its short authentication string from
-//! are those of matrix-rust-sdk's `verification/sas/helpers.rs`, which the
-//! specification gives too, so that both show the same seven emoji.
-//!
-//! Modelled on `std.http.Client.Request` for a value that walks through
-//! the states of one exchange, with the owner's `olm.sas` doing the
-//! cryptography.
+//! specification's "Key verification framework" and `m.sas.v1` give it. A
+//! flow runs to-device, with its transaction id as its id, or in a room,
+//! with the request event's id. Each step writes what it sends into an
+//! `Outbox`, and the caller hands it each event that arrives and the time.
+//! Timeouts end the flow with `m.timeout`: ten minutes for a request, and for
+//! SAS five minutes in all and one between events, as matrix-rust-sdk keeps
+//! them. Modelled on `std.http.Client.Request`.
 
 const Verification = @This();
 
