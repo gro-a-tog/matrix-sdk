@@ -2,11 +2,11 @@
     .name = .matrix_sdk,
     .version = "0.0.0",
     .fingerprint = 0x2717062bb29fff07, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.18.0-dev.1375+c37d733de",
+    .minimum_zig_version = "0.18.0-dev.2031+82a9aa7f7",
     .dependencies = .{
         .sqlite_bindings = .{
-            .url = "git+https://github.com/gro-a-tog/zig-sqlite3#bb9f02e8db162f8c076b2edb848bafe871e84339",
-            .hash = "sqlite-0.0.0-Pshd0ig-BwArrk6P07Si2YR2k2TpOGboNcbrLjmnS-wq",
+            .url = "git+https://github.com/gro-a-tog/zig-sqlite3#21b7f494c600a6a2c048d76c6f874879c14a21fb",
+            .hash = "sqlite-0.0.0-Pshd0nMpBwB_JEZKC5bGxOgojNco4jqIbBi8iLxWAPbV",
         },
         // The owner's Olm library, which lives beside this repository and
         // is not on the forge yet.

@@ -657,7 +657,7 @@ pub fn sendSecret(client: *Client, method: std.http.Method, body: anytype, auth:
         // The count made room for every byte.
         error.WriteFailed => unreachable,
     };
-    std.lang.assert(w.end == bytes.len);
+    std.safety.assert(w.end == bytes.len);
     try client.sendAs(method, bytes, auth, .secret);
 }
 
@@ -2120,7 +2120,7 @@ fn beginBatch(client: *Client, r: *const Room, events: []const Event) void {
 /// next events. A caller files an event that came in the clear, as most
 /// do, without this call, which copies the event.
 fn decryptAt(client: *Client, r: *const Room, e: Event, index: usize) !Decrypting {
-    std.lang.assert(e.hasCiphertext());
+    std.safety.assert(e.hasCiphertext());
     const m = if (client.crypto) |*m| m else {
         // The event waits for a client that decrypts.
         var d: Decrypting = .{ .clear = .{ .encryption = .missing_session, .missing = .unknown_session } };

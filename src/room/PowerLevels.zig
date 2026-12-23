@@ -266,7 +266,7 @@ fn pack(gpa: Allocator, parts: *const Parts) Allocator.Error!*PowerLevels {
         at += list.len;
     }
     for (parts.creators.items, creators) |c, *dest| dest.* = takeString(&strings, c);
-    std.lang.assert(strings.len == 0);
+    std.safety.assert(strings.len == 0);
     levels.users = packed_lists[0];
     levels.events = packed_lists[1];
     levels.notifications = packed_lists[2];
@@ -288,8 +288,8 @@ fn blockSize(level_count: usize, creator_count: usize, string_bytes: usize) usiz
 
 // The lists follow the header, and the creators the lists, without a gap.
 comptime {
-    std.lang.assert(@sizeOf(PowerLevels) % @alignOf(Level) == 0);
-    std.lang.assert(@sizeOf(Level) % @alignOf([]const u8) == 0);
+    std.safety.assert(@sizeOf(PowerLevels) % @alignOf(Level) == 0);
+    std.safety.assert(@sizeOf(Level) % @alignOf([]const u8) == 0);
 }
 
 /// Frees the block `parse` made.

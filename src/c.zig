@@ -258,15 +258,15 @@ pub const Change = extern struct {
 
 comptime {
     // The header's MATRIX_CHANGE_ flags are the bits of `What`.
-    std.lang.assert(@as(u32, @bitCast(What{ .joined = true })) == 1 << 0);
-    std.lang.assert(@as(u32, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
-    std.lang.assert(@as(u32, @bitCast(What{ .account_data = true })) == 1 << 10);
-    std.lang.assert(@as(u32, @bitCast(What{ .decrypted = true })) == 1 << 11);
-    std.lang.assert(@as(u32, @bitCast(What{ .withheld = true })) == 1 << 12);
-    std.lang.assert(@as(u32, @bitCast(What{ .checked = true })) == 1 << 13);
-    std.lang.assert(@as(u32, @bitCast(What{ .power_levels = true })) == 1 << 14);
-    std.lang.assert(@as(u32, @bitCast(What{ .missing = true })) == 1 << 15);
-    std.lang.assert(@as(u32, @bitCast(What{ .other_state = true })) == 1 << 16);
+    std.safety.assert(@as(u32, @bitCast(What{ .joined = true })) == 1 << 0);
+    std.safety.assert(@as(u32, @bitCast(What{ .timeline_reset = true })) == 1 << 4);
+    std.safety.assert(@as(u32, @bitCast(What{ .account_data = true })) == 1 << 10);
+    std.safety.assert(@as(u32, @bitCast(What{ .decrypted = true })) == 1 << 11);
+    std.safety.assert(@as(u32, @bitCast(What{ .withheld = true })) == 1 << 12);
+    std.safety.assert(@as(u32, @bitCast(What{ .checked = true })) == 1 << 13);
+    std.safety.assert(@as(u32, @bitCast(What{ .power_levels = true })) == 1 << 14);
+    std.safety.assert(@as(u32, @bitCast(What{ .missing = true })) == 1 << 15);
+    std.safety.assert(@as(u32, @bitCast(What{ .other_state = true })) == 1 << 16);
 }
 
 fn sync(h: *Handle, timeout_ms: u32) callconv(.c) Status {
