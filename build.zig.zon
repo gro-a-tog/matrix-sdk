@@ -8,7 +8,10 @@
             .url = "git+https://github.com/gro-a-tog/zig-sqlite3#ee6f63bfe65fc5f0269ab626295d42804b03321e",
             .hash = "sqlite-0.0.0-Pshd0sVYBgDaRJwNsUNGj70yuXryieTtBfltG1YaA5Wq",
         },
-        .olm = .{ .path = "../olm" },
+        .olm = .{
+            .url = "git+https://github.com/gro-a-tog/olm#9536aba8692afc45cc7c002311c67308517b3f58",
+            .hash = "olm-0.1.0-gMiA6azMDQAdqCm1AOjt5ftndcWDQogvnyANaq0SwEfn",
+        },
     },
     .paths = .{
         "build.zig",
