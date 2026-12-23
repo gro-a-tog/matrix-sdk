@@ -18,13 +18,14 @@ the newest build on ziglang.org on 2026-12-22. Builds from
 0.18.0-dev.1977 on renamed `std.lang.assert`, so this version does
 not build with them yet. It also needs:
 
-- **olm.** A clone of [olm](https://github.com/gro-a-tog/olm) beside this
-  repository, as [Install](#install) shows.
+- **olm.** The build compiles [olm](https://github.com/gro-a-tog/olm) from
+  source, pinned by commit.
 - **SQLite.** The build compiles SQLite 3.54.1 from source. It comes
   pinned by commit from [gro-a-tog/sqlite](https://github.com/gro-a-tog/sqlite),
   through the Zig bindings in
-  [gro-a-tog/zig-sqlite3](https://github.com/gro-a-tog/zig-sqlite3). The
-  first build fetches these packages.
+  [gro-a-tog/zig-sqlite3](https://github.com/gro-a-tog/zig-sqlite3).
+
+The first build fetches these packages.
 
 Building the library needs no tool but Zig. The test scripts and the
 benchmark assume Linux and need more tools:
@@ -80,22 +81,8 @@ the benchmark.
 
 ## Install
 
-`build.zig.zon` takes olm by the path `../olm`, so matrix-sdk cannot be
-fetched by URL with `zig fetch`. Clone both repositories side by side:
-
 ```sh
-git clone https://github.com/gro-a-tog/olm
-git clone https://github.com/gro-a-tog/matrix-sdk
-```
-
-Then take matrix-sdk by path in your program's `build.zig.zon`. The path
-is relative to that file. This one assumes that your program sits beside
-the two clones:
-
-```zig
-.dependencies = .{
-    .matrix_sdk = .{ .path = "../matrix-sdk" },
-},
+zig fetch --save git+https://github.com/gro-a-tog/matrix-sdk#<commit>
 ```
 
 ```zig
@@ -105,6 +92,9 @@ exe.root_module.addImport("matrix", matrix_sdk.module("matrix"));
 ```
 
 The `matrix` module links libc and compiles SQLite into your program.
+
+To build against your own checkout of olm, add `--fork=../olm` to
+`zig build`.
 
 ## Usage
 

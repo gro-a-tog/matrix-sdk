@@ -8,7 +8,6 @@
             .url = "git+https://github.com/gro-a-tog/zig-sqlite3#ee6f63bfe65fc5f0269ab626295d42804b03321e",
             .hash = "sqlite-0.0.0-Pshd0sVYBgDaRJwNsUNGj70yuXryieTtBfltG1YaA5Wq",
         },
-        // The owner's Olm library, which lives beside this repository.
         .olm = .{ .path = "../olm" },
     },
     .paths = .{

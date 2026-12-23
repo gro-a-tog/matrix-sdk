@@ -12,9 +12,7 @@ pub fn build(b: *std.Build) void {
     // SQLite goes into the shared library too, so its objects must not
     // assume where they load.
     bindings.artifact("sqlite3").root_module.pic = true;
-    // Olm's Zig API, from the checkout beside this one (`../olm` in
-    // build.zig.zon). `zig build --fork` replaces only a dependency that has a
-    // hash, so to build against another olm, build a worktree of this one beside it.
+    // Olm's Zig API. `zig build --fork=<path>` builds against another olm.
     const olm = library.dependency("olm", .{ .target = target, .optimize = optimize }).module("olm");
 
     const matrix = b.addModule("matrix", .{
