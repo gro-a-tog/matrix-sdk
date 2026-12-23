@@ -52,7 +52,7 @@ pub const Ctr = struct {
     /// Writes `src` with the keystream applied into `dst`, which may be
     /// `src` itself, and moves past it.
     pub fn apply(c: *Ctr, dst: []u8, src: []const u8) void {
-        std.lang.assert(dst.len >= src.len);
+        std.safety.assert(dst.len >= src.len);
         var i: usize = 0;
         while (c.used < 16 and i < src.len) : (i += 1) {
             dst[i] = src[i] ^ c.keystream[c.used];
@@ -134,7 +134,7 @@ pub const Cipher = struct {
     writer: Io.Writer,
 
     pub fn init(out: *Io.Writer, key: Key, buffer: []u8) Cipher {
-        std.lang.assert(buffer.len != 0);
+        std.safety.assert(buffer.len != 0);
         return .{
             .out = out,
             .ctr = .init(key),

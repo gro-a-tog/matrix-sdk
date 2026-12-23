@@ -178,7 +178,7 @@ pub const Seen = struct {
     };
 
     comptime {
-        std.lang.assert(@sizeOf(Seen) == entry_length);
+        std.safety.assert(@sizeOf(Seen) == entry_length);
     }
 
     fn order(index: u32, s: Seen) std.math.Order {
@@ -1462,7 +1462,7 @@ pub fn beginBatch(m: *Machine, room_id: []const u8, events: []const Event) void 
 /// stays valid until the next batch.
 pub fn decryptAt(m: *Machine, store: *Store, index: usize) !?Decryption {
     const b = &m.batch;
-    std.lang.assert(index >= b.start and index < b.events.len);
+    std.safety.assert(index >= b.start and index < b.events.len);
     if (index >= b.end) try m.readBatch(store, index);
     const e = &b.events[index];
     return switch (b.slots.items[index - b.start]) {

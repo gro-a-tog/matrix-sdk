@@ -2,15 +2,15 @@
     .name = .matrix_sdk,
     .version = "0.0.0",
     .fingerprint = 0x2717062bb29fff07, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.18.0-dev.1936+475c4cee8",
+    .minimum_zig_version = "0.18.0-dev.2031+82a9aa7f7",
     .dependencies = .{
         .sqlite_bindings = .{
-            .url = "git+https://github.com/gro-a-tog/zig-sqlite3#ee6f63bfe65fc5f0269ab626295d42804b03321e",
-            .hash = "sqlite-0.0.0-Pshd0sVYBgDaRJwNsUNGj70yuXryieTtBfltG1YaA5Wq",
+            .url = "git+https://github.com/gro-a-tog/zig-sqlite3#1535a4a3a870b3d5a2f93ec7eae4a5009628bb1c",
+            .hash = "sqlite-0.0.0-Pshd0tVYBgAh3FyjJM3qamEhPYO-PewDws7Bqty9C6I8",
         },
         .olm = .{
-            .url = "git+https://github.com/gro-a-tog/olm#9536aba8692afc45cc7c002311c67308517b3f58",
-            .hash = "olm-0.1.0-gMiA6azMDQAdqCm1AOjt5ftndcWDQogvnyANaq0SwEfn",
+            .url = "git+https://github.com/gro-a-tog/olm#87b19d44497c6514178cafd9a1542fcb4bee3ca2",
+            .hash = "olm-0.1.0-gMiA6fTMDQDZJ1JeDtS5H2TKCViRZW6ZqAKQZ6yatzIZ",
         },
     },
     .paths = .{

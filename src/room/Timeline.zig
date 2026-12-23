@@ -198,7 +198,7 @@ pub const Item = struct {
     flags: Flags,
 
     comptime {
-        std.lang.assert(@sizeOf(Item) == 112);
+        std.safety.assert(@sizeOf(Item) == 112);
     }
 };
 
@@ -320,7 +320,7 @@ pub fn append(timeline: *Timeline, gpa: Allocator, e: Event, relation: Relation,
 /// the oldest event, with the positions that `positions` gives each and
 /// what `clears` says each encrypted one decrypted to.
 pub fn prepend(timeline: *Timeline, gpa: Allocator, events: []const Event, relations: []const Relation, positions: []const Position, clears: []const Clear) Allocator.Error!void {
-    std.lang.assert(events.len == relations.len and events.len == positions.len and events.len == clears.len);
+    std.safety.assert(events.len == relations.len and events.len == positions.len and events.len == clears.len);
     timeline.page.clearRetainingCapacity();
     try timeline.page.ensureTotalCapacity(gpa, events.len);
     var i = events.len;
