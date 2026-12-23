@@ -2,7 +2,7 @@
     .name = .matrix_sdk,
     .version = "0.0.0",
     .fingerprint = 0x2717062bb29fff07, // Changing this has security and trust implications.
-    .minimum_zig_version = "0.18.0-dev.1375+c37d733de",
+    .minimum_zig_version = "0.18.0-dev.1936+475c4cee8",
     .dependencies = .{
         .sqlite_bindings = .{
             .url = "git+https://github.com/gro-a-tog/zig-sqlite3#bb9f02e8db162f8c076b2edb848bafe871e84339",

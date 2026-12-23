@@ -363,7 +363,7 @@ fn handle(hs: *Homeserver, request: *http.Server.Request, response: *Io.Writer.A
     const body: []u8 = if (method == .POST or method == .PUT) read: {
         const reader = request.readerExpectContinue(&body_buffer) catch return error.ConnectionDropped;
         break :read reader.allocRemaining(hs.gpa, .limited(if (is_upload) max_upload else 1 << 20)) catch |err| switch (err) {
-            error.StreamTooLong => return respondError(request, .payload_too_large, "M_TOO_LARGE", "The request is too large"),
+            error.StreamTooLong => return respondError(request, .content_too_large, "M_TOO_LARGE", "The request is too large"),
             error.ReadFailed => return error.ConnectionDropped,
             error.OutOfMemory => |e| return e,
         };
