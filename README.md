@@ -12,8 +12,11 @@ the store. The program can show them before the first sync returns.
 
 ## Requirements
 
-matrix-sdk requires Zig master. `build.zig.zon` names the oldest compiler
-that builds it. It also needs:
+matrix-sdk follows Zig master. This version is tested with 0.18.0-dev.1936
+([x86_64 Linux](https://ziglang.org/builds/zig-x86_64-linux-0.18.0-dev.1936+475c4cee8.tar.xz)),
+the newest build on ziglang.org on 2026-12-22. Builds from
+0.18.0-dev.1977 on renamed `std.lang.assert`, so this version does
+not build with them yet. It also needs:
 
 - **olm.** A clone of [olm](https://github.com/gro-a-tog/olm) beside this
   repository, as [Install](#install) shows.
